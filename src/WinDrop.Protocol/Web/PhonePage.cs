@@ -295,6 +295,19 @@ public sealed class PhonePageServer(PhonePageOptions options)
                 await RespondAssetAsync(connection, "page.js", "text/javascript; charset=utf-8", isHead, ct);
                 return true;
 
+            // The logo's typefaces, served with the page so the phone fetches nothing from elsewhere.
+            case "fonts/display.woff":
+                await RespondAssetAsync(connection, "display.woff", "font/woff", isHead, ct);
+                return true;
+
+            case "fonts/text.woff":
+                await RespondAssetAsync(connection, "text.woff", "font/woff", isHead, ct);
+                return true;
+
+            case "fonts/mono.ttf":
+                await RespondAssetAsync(connection, "mono.ttf", "font/ttf", isHead, ct);
+                return true;
+
             case "info":
                 await RespondJsonAsync(connection, 200, "OK", Info(), close: false, ct);
                 return true;
@@ -756,7 +769,7 @@ public sealed class PhonePageServer(PhonePageOptions options)
         .Set("X-Frame-Options", "DENY");
 
     private const string PageSecurityPolicy =
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; " +
         "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
     private static async Task RespondAssetAsync(HttpConnection connection, string name, string contentType, bool isHead, CancellationToken ct)

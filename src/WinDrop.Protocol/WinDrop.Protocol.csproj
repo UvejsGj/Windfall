@@ -11,6 +11,9 @@
     <EmbeddedResource Include="Web\page.html" LogicalName="WinDrop.Protocol.Web.page.html" />
     <EmbeddedResource Include="Web\page.css" LogicalName="WinDrop.Protocol.Web.page.css" />
     <EmbeddedResource Include="Web\page.js" LogicalName="WinDrop.Protocol.Web.page.js" />
+    <EmbeddedResource Include="Web\fonts\display.woff" LogicalName="WinDrop.Protocol.Web.display.woff" />
+    <EmbeddedResource Include="Web\fonts\text.woff" LogicalName="WinDrop.Protocol.Web.text.woff" />
+    <EmbeddedResource Include="Web\fonts\mono.ttf" LogicalName="WinDrop.Protocol.Web.mono.ttf" />
   </ItemGroup>
 
 </Project>

@@ -4,37 +4,71 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F3F5EA" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0F1511" media="(prefers-color-scheme: dark)">
 <meta name="referrer" content="no-referrer">
-<title>WinDrop</title>
+<title>Windfall</title>
 <link rel="stylesheet" href="page.css">
 <script src="page.js" defer></script>
 </head>
 <body>
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <defs>
+    <mask id="gust" maskUnits="userSpaceOnUse" x="-20" y="-20" width="140" height="140">
+      <rect x="-20" y="-20" width="140" height="140" fill="#fff"/>
+      <path d="M-20 43H47M-20 60H35" fill="none" stroke="#000" stroke-width="8" stroke-linecap="round"/>
+    </mask>
+    <symbol id="apple" viewBox="0 0 100 100">
+      <g mask="url(#gust)">
+        <path class="apple-body" transform="translate(51 50) rotate(12) scale(0.9) translate(-50 -48)" d="M50 31C45 25 37 23 30 25C19 28 12 38 12 50C12 67 23 87 36 88C42 88.5 46 86 50 86C54 86 58 88.5 64 88C77 87 88 67 88 50C88 38 81 28 70 25C63 23 55 25 50 31Z"/>
+      </g>
+      <g class="apple-leaf" transform="translate(51 50) rotate(12) scale(0.9) translate(-50 -48)">
+        <rect x="48" y="12" width="7" height="22" rx="3.5" transform="rotate(14 51.5 30)"/>
+        <path d="M53 23C56 13 66 8 78 9C76 19 66 26 53 23Z"/>
+      </g>
+    </symbol>
+  </defs>
+</svg>
+
 <main>
-  <header>
-    <p class="eyebrow">WinDrop</p>
-    <h1 id="pc-name">This PC</h1>
-    <p class="lede">Send files both ways over this Wi-Fi. No app needed.</p>
+  <header class="rise">
+    <p class="brand"><svg class="mark" aria-hidden="true"><use href="#apple"/></svg><span>Windfall<b>.</b></span></p>
+    <p class="eyebrow">Connected to</p>
+    <h1 id="pc-name">this PC</h1>
+    <p class="lede">Send files both ways over this Wi‑Fi. No app needed.</p>
   </header>
 
-  <section class="card" aria-labelledby="send-title">
+  <section class="card rise" aria-labelledby="send-title">
     <h2 id="send-title">Send to <span class="pc">this PC</span></h2>
-    <label class="button primary" for="picker">Choose photos or files</label>
+
+    <label class="drop" for="picker">
+      <svg class="drop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-5 5m5-5 5 5M5 20h14"/></svg>
+      <span class="drop-title">Choose photos or files</span>
+      <span class="drop-detail">They go straight to <span class="pc">this PC</span></span>
+    </label>
     <input id="picker" class="visually-hidden" type="file" multiple>
+
     <ul id="chosen" class="files"></ul>
     <button id="send-button" class="button primary" type="button" hidden>Send</button>
+
+    <!-- Where the send has got to, in the protocol's words: the PC is asked, then the files go up. -->
+    <ol id="route" class="route" hidden aria-hidden="true">
+      <li data-step="ask"><span class="station"></span>/Ask</li>
+      <li data-step="upload"><span class="station"></span>/Upload</li>
+      <li data-step="saved"><span class="station"></span>Saved</li>
+    </ol>
     <div id="progress" class="progress" hidden><div id="bar" class="bar"></div></div>
     <p id="send-status" class="status" role="status" aria-live="polite"></p>
   </section>
 
-  <section id="receive" class="card" aria-labelledby="receive-title" hidden>
+  <section id="receive" class="card rise" aria-labelledby="receive-title" hidden>
     <h2 id="receive-title">From <span class="pc">this PC</span></h2>
     <ul id="offered" class="files"></ul>
     <p class="note">Downloads go to the Files app. To put a photo in Photos, open it there and tap Share, then Save Image.</p>
   </section>
 
-  <footer>
-    <p>Files go straight to the PC over your Wi-Fi, and the PC asks before saving anything. Use this on a network you trust: the connection is not encrypted beyond the Wi-Fi itself.</p>
+  <footer class="rise">
+    <p>Files go straight to the PC over your Wi‑Fi, and the PC asks before saving anything. Use this on a network you trust: the connection is not encrypted beyond the Wi‑Fi itself.</p>
   </footer>
 </main>
 </body>

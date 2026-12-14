@@ -120,6 +120,17 @@ public class PhonePageTests : IDisposable
 
         Assert.Equal(HttpStatusCode.OK, (await page.Client.GetAsync("page.js")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await page.Client.GetAsync("page.css")).StatusCode);
+
+        // The page's typefaces come from the PC too, and the policy lets only those in.
+        Assert.Contains("font-src 'self'", response.Headers.GetValues("Content-Security-Policy").Single());
+
+        foreach (var (path, type) in new[] { ("fonts/display.woff", "font/woff"), ("fonts/text.woff", "font/woff"), ("fonts/mono.ttf", "font/ttf") })
+        {
+            HttpResponseMessage font = await page.Client.GetAsync(path);
+            Assert.Equal(HttpStatusCode.OK, font.StatusCode);
+            Assert.Equal(type, font.Content.Headers.ContentType!.MediaType);
+            Assert.True((await font.Content.ReadAsByteArrayAsync()).Length > 1000);
+        }
     }
 
     [Fact]

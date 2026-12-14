@@ -1,0 +1,29 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Windfall at night: the dark logo's ink-green ground, pale cream type, a lighter apple. -->
+
+  <SolidColorBrush x:Key="Paper"        Color="#0F1511"/>
+  <SolidColorBrush x:Key="Surface"      Color="#18211B"/>
+  <SolidColorBrush x:Key="SurfaceHover" Color="#222D25"/>
+  <SolidColorBrush x:Key="Sheet"        Color="#151D18"/>
+  <SolidColorBrush x:Key="Hairline"     Color="#24E8EDDD"/>
+  <SolidColorBrush x:Key="Rule"         Color="#38E8EDDD"/>
+
+  <SolidColorBrush x:Key="Label"          Color="#E8EDDD"/>
+  <SolidColorBrush x:Key="SecondaryLabel" Color="#A4AE9F"/>
+  <SolidColorBrush x:Key="TertiaryLabel"  Color="#7F8A80"/>
+
+  <SolidColorBrush x:Key="Accent"     Color="#EF6A5F"/>
+  <SolidColorBrush x:Key="AccentSoft" Color="#26EF6A5F"/>
+  <SolidColorBrush x:Key="Leaf"       Color="#8CC57C"/>
+
+  <SolidColorBrush x:Key="PrimaryFill"  Color="#E8EDDD"/>
+  <SolidColorBrush x:Key="PrimaryHover" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="PrimaryText"  Color="#0F1511"/>
+
+  <SolidColorBrush x:Key="Scrim"     Color="#B3070A08"/>
+  <SolidColorBrush x:Key="ToastFill" Color="#E8EDDD"/>
+  <SolidColorBrush x:Key="ToastText" Color="#0F1511"/>
+
+</ResourceDictionary>

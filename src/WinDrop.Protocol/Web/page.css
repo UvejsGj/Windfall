@@ -1,25 +1,70 @@
+/*
+  Windfall's phone page. The palette and type are the logo's: cream paper, forest ink, an
+  apple-red accent and its leaf green, set in Bricolage Grotesque (titles), Instrument Sans
+  (text) and IBM Plex Mono (sizes, the route). The fonts are served by the PC with the
+  page, so a phone asks nothing of anyone else to show it.
+*/
+
+@font-face {
+  font-family: "Windfall Display";
+  src: url("fonts/display.woff") format("woff");
+  font-weight: 200 800;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Windfall Text";
+  src: url("fonts/text.woff") format("woff");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Windfall Mono";
+  src: url("fonts/mono.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+}
+
 :root {
-  --bg: #f2f2f7;
-  --card: #ffffff;
-  --text: #1c1c1e;
-  --secondary: #6c6c70;
-  --line: #e5e5ea;
-  --accent: #0a84ff;
-  --accent-text: #ffffff;
-  --ok: #248a3d;
-  --bad: #d70015;
+  --paper: #f3f5ea;
+  --surface: #e7ebdd;
+  --card: #f8f9f2;
+  --ink: #18211b;
+  --secondary: #556057;
+  --muted: #6e786f;
+  --line: rgb(24 33 27 / 0.14);
+  --rule: rgb(24 33 27 / 0.24);
+  --accent: #bf2e2a;
+  --accent-soft: rgb(191 46 42 / 0.1);
+  --leaf: #37722f;
+  --primary: #18211b;
+  --primary-text: #f3f5ea;
+
+  --display: "Windfall Display", "Arial Narrow", system-ui, sans-serif;
+  --text: "Windfall Text", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "Windfall Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
   color-scheme: light dark;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #000000;
-    --card: #1c1c1e;
-    --text: #f2f2f7;
-    --secondary: #98989f;
-    --line: #38383a;
-    --ok: #30d158;
-    --bad: #ff453a;
+    --paper: #0f1511;
+    --surface: #18211b;
+    --card: #151d18;
+    --ink: #e8eddd;
+    --secondary: #a4ae9f;
+    --muted: #7f8a80;
+    --line: rgb(232 237 221 / 0.12);
+    --rule: rgb(232 237 221 / 0.22);
+    --accent: #ef6a5f;
+    --accent-soft: rgb(239 106 95 / 0.12);
+    --leaf: #8cc57c;
+    --primary: #e8eddd;
+    --primary-text: #0f1511;
   }
 }
 
@@ -32,63 +77,133 @@ html { -webkit-text-size-adjust: 100%; }
 
 body {
   margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font: 17px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  font: 17px/1.45 var(--text);
+  -webkit-font-smoothing: antialiased;
 }
+
+.defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
 main {
   max-width: 560px;
   margin: 0 auto;
-  padding: max(24px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom));
+  padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom));
 }
 
-header { padding: 8px 4px 20px; }
+/* ---- header ------------------------------------------------------------ */
+
+header { padding: 4px 4px 24px; }
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 28px;
+  font: 800 26px/1 var(--display);
+  font-stretch: 75%;
+  letter-spacing: -0.01em;
+}
+
+.brand b { color: var(--accent); font-weight: inherit; }
+
+.mark { width: 30px; height: 30px; flex: none; }
+.apple-body { fill: var(--accent); }
+.apple-leaf { fill: var(--leaf); }
 
 .eyebrow {
   margin: 0;
-  color: var(--secondary);
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  color: var(--muted);
+  font: 13px/1.4 var(--mono);
 }
 
 h1 {
-  margin: 2px 0 6px;
-  font-size: 32px;
-  line-height: 1.15;
+  margin: 2px 0 8px;
+  font: 800 40px/1.05 var(--display);
+  font-stretch: 75%;
+  letter-spacing: -0.01em;
   overflow-wrap: anywhere;
 }
 
-h2 { margin: 0 0 14px; font-size: 20px; overflow-wrap: anywhere; }
+h2 {
+  margin: 0 0 16px;
+  font: 700 22px/1.2 var(--display);
+  font-stretch: 75%;
+  overflow-wrap: anywhere;
+}
 
 .lede { margin: 0; color: var(--secondary); }
 
+/* ---- cards ------------------------------------------------------------- */
+
 .card {
   background: var(--card);
-  border-radius: 18px;
-  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 20px;
   margin-bottom: 16px;
 }
+
+/* The picker: a dashed tray, like the PC's, that takes the whole width a thumb needs. */
+.drop {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 24px 16px;
+  border: 1.5px dashed var(--rule);
+  border-radius: 14px;
+  background: var(--surface);
+  text-align: center;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 160ms var(--ease), background-color 160ms var(--ease), transform 120ms var(--ease);
+}
+
+.drop:hover { border-color: var(--accent); }
+.drop:active { transform: scale(0.98); background-color: var(--accent-soft); border-color: var(--accent); }
+
+#picker:focus-visible + .drop,
+.drop:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.drop-icon {
+  width: 28px;
+  height: 28px;
+  margin-bottom: 4px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.drop-title { font-weight: 600; }
+.drop-detail { color: var(--secondary); font-size: 14px; }
+
+.drop.disabled { opacity: 0.45; pointer-events: none; }
+
+/* ---- buttons ----------------------------------------------------------- */
 
 .button {
   display: block;
   width: 100%;
   border: 0;
-  border-radius: 14px;
-  padding: 15px 18px;
+  border-radius: 12px;
+  padding: 16px 18px;
   font: inherit;
   font-weight: 600;
   text-align: center;
   cursor: pointer;
-  background: var(--line);
-  color: var(--text);
+  background: var(--surface);
+  color: var(--ink);
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 120ms var(--ease), opacity 160ms var(--ease);
 }
 
-.button.primary { background: var(--accent); color: var(--accent-text); }
-.button + .button, .files + .button { margin-top: 12px; }
-.button:disabled, .button.disabled { opacity: 0.45; cursor: default; }
+.button.primary { background: var(--primary); color: var(--primary-text); }
+.button:active { transform: scale(0.98); }
+.button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.files + .button { margin-top: 16px; }
+.button:disabled { opacity: 0.45; cursor: default; transform: none; }
 
 .visually-hidden {
   position: absolute;
@@ -99,36 +214,132 @@ h2 { margin: 0 0 14px; font-size: 20px; overflow-wrap: anywhere; }
   white-space: nowrap;
 }
 
+/* ---- file lists -------------------------------------------------------- */
+
 .files { list-style: none; margin: 12px 0 0; padding: 0; }
 .files:empty { display: none; }
 
 .files li {
   display: flex;
+  align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 0;
+  padding: 12px 0;
   border-top: 1px solid var(--line);
+  animation: rise 280ms var(--ease) both;
 }
 
 .files li:first-child { border-top: 0; }
 .files .name { overflow-wrap: anywhere; }
-.files a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
-.files .size { color: var(--secondary); white-space: nowrap; }
+
+.files a {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
+.files .size {
+  color: var(--muted);
+  font: 13px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- progress ------------------------------------------------------------ */
+
+/* The README banner's route: hollow stations on a dashed line, filled as each is passed. */
+.route {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font: 13px/1 var(--mono);
+}
+
+.route li { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+.route li + li::before {
+  content: "";
+  width: 20px;
+  margin-right: 2px;
+  border-top: 1.5px dashed var(--rule);
+}
+
+.station {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--rule);
+  background: var(--card);
+  transition: background-color 200ms var(--ease), border-color 200ms var(--ease);
+}
+
+.route .done { color: var(--secondary); }
+.route .done .station { background: var(--ink); border-color: var(--ink); }
+.route .current { color: var(--ink); }
+.route .current .station { background: var(--accent); border-color: var(--accent); }
+.route .failed { color: var(--accent); }
+.route .failed .station { border-color: var(--accent); }
+.route.finished li { color: var(--leaf); }
+.route.finished .station { background: var(--leaf); border-color: var(--leaf); }
 
 .progress {
-  height: 6px;
-  margin-top: 14px;
-  border-radius: 3px;
+  height: 4px;
+  margin-top: 12px;
+  border-radius: 2px;
   background: var(--line);
   overflow: hidden;
 }
 
-.bar { width: 0; height: 100%; background: var(--accent); transition: width 0.2s; }
+.bar {
+  height: 100%;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 200ms linear, background-color 200ms var(--ease);
+}
 
-.status { margin: 12px 0 0; min-height: 1.4em; color: var(--secondary); }
-.status.ok { color: var(--ok); font-weight: 600; }
-.status.bad { color: var(--bad); }
+.bar.ok { background: var(--leaf); }
 
-.note { color: var(--secondary); font-size: 15px; }
+.status { margin: 12px 0 0; min-height: 1.45em; color: var(--secondary); }
+.status:empty { margin-top: 0; min-height: 0; }
+.status.ok { color: var(--leaf); font-weight: 600; }
+.status.bad { color: var(--accent); }
 
-footer { padding: 4px; color: var(--secondary); font-size: 13px; }
+.note { margin: 12px 0 0; color: var(--secondary); font-size: 15px; }
+
+footer { padding: 4px; color: var(--muted); font-size: 13px; }
+footer p { margin: 0; }
+
+/* ---- motion -------------------------------------------------------------- */
+
+/* One entrance: the page rises in, a beat apart, and the apple drops into the wordmark. */
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes fall {
+  0% { opacity: 0; transform: translateY(-14px) rotate(-14deg); }
+  60% { opacity: 1; transform: translateY(1px) rotate(0); }
+  80% { transform: translateY(-2px); }
+  100% { transform: none; }
+}
+
+.rise { animation: rise 420ms var(--ease) both; }
+section.rise { animation-delay: 60ms; }
+#receive.rise { animation-delay: 120ms; }
+footer.rise { animation-delay: 180ms; }
+
+.mark { animation: fall 640ms var(--ease) 120ms both; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

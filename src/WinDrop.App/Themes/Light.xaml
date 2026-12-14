@@ -1,0 +1,33 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!--
+    Windfall on paper. Every value comes from the logo: the cream it is printed on, the
+    forest ink of the wordmark, the apple's red and its leaf. The chrome stays in the
+    paper-and-ink ramp; red is kept for the apple, progress, and a file held over the window.
+  -->
+
+  <SolidColorBrush x:Key="Paper"        Color="#F3F5EA"/>
+  <SolidColorBrush x:Key="Surface"      Color="#E7EBDD"/>
+  <SolidColorBrush x:Key="SurfaceHover" Color="#DCE1CF"/>
+  <SolidColorBrush x:Key="Sheet"        Color="#F8F9F2"/>
+  <SolidColorBrush x:Key="Hairline"     Color="#2418211B"/>
+  <SolidColorBrush x:Key="Rule"         Color="#3318211B"/>
+
+  <SolidColorBrush x:Key="Label"          Color="#18211B"/>
+  <SolidColorBrush x:Key="SecondaryLabel" Color="#556057"/>
+  <SolidColorBrush x:Key="TertiaryLabel"  Color="#6E786F"/>
+
+  <SolidColorBrush x:Key="Accent"     Color="#BF2E2A"/>
+  <SolidColorBrush x:Key="AccentSoft" Color="#1FBF2E2A"/>
+  <SolidColorBrush x:Key="Leaf"       Color="#37722F"/>
+
+  <SolidColorBrush x:Key="PrimaryFill"  Color="#18211B"/>
+  <SolidColorBrush x:Key="PrimaryHover" Color="#2C3830"/>
+  <SolidColorBrush x:Key="PrimaryText"  Color="#F3F5EA"/>
+
+  <SolidColorBrush x:Key="Scrim"     Color="#6618211B"/>
+  <SolidColorBrush x:Key="ToastFill" Color="#18211B"/>
+  <SolidColorBrush x:Key="ToastText" Color="#F3F5EA"/>
+
+</ResourceDictionary>
