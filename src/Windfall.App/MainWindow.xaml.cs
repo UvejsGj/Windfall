@@ -7,7 +7,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using Microsoft.Win32;
-using Windfall.App.Glass;
 using Windfall.Protocol;
 using Windfall.Protocol.Discovery;
 using Windfall.Protocol.Tls;
@@ -21,8 +20,15 @@ public partial class MainWindow : Window
 
     // The radar's centre in window coordinates. See the layer notes in MainWindow.xaml.
     private const double RadarX = 220;
-    private const double RadarY = 300;
+    private const double RadarY = 316;
     private const double PeerOrbit = 150;
+
+    // The tile is 120 wide, with the centre of its disc 38 down from its top.
+    private const double TileHalfWidth = 60;
+    private const double TileDiscCentre = 38;
+
+    private static readonly IEasingFunction Ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+    private static readonly IEasingFunction EaseIn = new CubicEase { EasingMode = EasingMode.EaseIn };
 
     // Top of the orbit first, then spreading down both sides, so the first few people land
     // where the eye already is and nobody sits on top of this device's own label.
@@ -67,12 +73,19 @@ public partial class MainWindow : Window
         // The HWND does not exist until SourceInitialized.
         SourceInitialized += (_, _) =>
         {
-            WindowBackdrop.Apply(this);
+            WindowBackdrop.Apply(this, App.IsDark);
             _dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
         };
 
+        Action onTheme = () => WindowBackdrop.SetDark(this, App.IsDark);
+        App.ThemeChanged += onTheme;
+
         Loaded += OnLoaded;
-        Closed += (_, _) => _shutdown.Cancel();
+        Closed += (_, _) =>
+        {
+            App.ThemeChanged -= onTheme;
+            _shutdown.Cancel();
+        };
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -86,9 +99,6 @@ public partial class MainWindow : Window
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         StartSceneMotion();
-
-        if (!LiquidGlassEffect.IsAvailable)
-            SetStatus($"Plain glass: {LiquidGlassEffect.UnavailableReason}");
 
         _downloadDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Windfall");
@@ -114,44 +124,63 @@ public partial class MainWindow : Window
             _ = BrowseLoopAsync(_shutdown.Token);
             _ = ReceiveLoopAsync(record, flags, _shutdown.Token);
 
-            DiscoverabilityText.Text = "Visible to everyone nearby";
+            SetDiscoverable(true, "Visible to everyone nearby");
         }
         catch (Exception ex)
         {
-            DiscoverabilityText.Text = "Not discoverable";
+            SetDiscoverable(false, "Not discoverable");
             SetStatus($"Could not start: {ex.Message}");
         }
+
     }
 
     // ---- scene -------------------------------------------------------------
 
+    /// <summary>
+    /// The window's one entrance: the apple falls into the middle of the radar and settles,
+    /// which is the name of the thing. After that, only what is live moves: rings leaving
+    /// the apple while Windfall looks for people, and the dot that says it can be found.
+    /// </summary>
     private void StartSceneMotion()
     {
-        Drift(AmbientA, 80, 60, 17);
-        Drift(AmbientB, -70, -80, 21);
-        Drift(AmbientC, 60, -50, 26);
+        var fall = TimeSpan.FromMilliseconds(620);
 
-        var pulses = new[] { PulseA, PulseB, PulseC };
+        AppleDrop.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-56, 0, fall)
+        {
+            BeginTime = TimeSpan.FromMilliseconds(120),
+            EasingFunction = new BounceEase { Bounces = 1, Bounciness = 5, EasingMode = EasingMode.EaseOut },
+        });
+        AppleTilt.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(-14, 0, fall)
+        {
+            BeginTime = TimeSpan.FromMilliseconds(120),
+            EasingFunction = Ease,
+        });
+        CentreApple.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200))
+        {
+            BeginTime = TimeSpan.FromMilliseconds(120),
+        });
+
+        var pulses = new[] { PulseA, PulseB };
+        var period = TimeSpan.FromSeconds(6);
 
         for (int i = 0; i < pulses.Length; i++)
         {
             var scale = new ScaleTransform(0.2, 0.2);
             pulses[i].RenderTransform = scale;
 
-            var begin = TimeSpan.FromSeconds(i * 1.5);
-            var duration = TimeSpan.FromSeconds(4.5);
+            var begin = TimeSpan.FromSeconds(1 + i * 3);
 
-            var grow = new DoubleAnimation(0.18, 1.0, duration)
+            var grow = new DoubleAnimation(0.2, 1.0, period)
             {
                 BeginTime = begin,
                 RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
+                EasingFunction = Ease,
             };
 
             scale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
             scale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
 
-            pulses[i].BeginAnimation(OpacityProperty, new DoubleAnimation(0.7, 0, duration)
+            pulses[i].BeginAnimation(OpacityProperty, new DoubleAnimation(0.9, 0, period)
             {
                 BeginTime = begin,
                 RepeatBehavior = RepeatBehavior.Forever,
@@ -159,26 +188,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private static void Drift(UIElement element, double dx, double dy, double seconds)
+    private void SetDiscoverable(bool visible, string text)
     {
-        var offset = new TranslateTransform();
-        element.RenderTransform = offset;
+        DiscoverabilityText.Text = text;
+        LiveDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, visible ? "Leaf" : "Accent");
 
-        var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
-
-        offset.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, dx, TimeSpan.FromSeconds(seconds))
+        if (!visible)
         {
-            AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = ease,
-        });
+            LiveHalo.BeginAnimation(OpacityProperty, null);
+            LiveHalo.Opacity = 0;
+            return;
+        }
 
-        offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, dy, TimeSpan.FromSeconds(seconds * 1.37))
-        {
-            AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = ease,
-        });
+        var breath = TimeSpan.FromSeconds(2.4);
+        var grow = new DoubleAnimation(0.5, 1, breath) { RepeatBehavior = RepeatBehavior.Forever, EasingFunction = Ease };
+
+        LiveHaloScale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+        LiveHaloScale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+        LiveHalo.BeginAnimation(OpacityProperty, new DoubleAnimation(0.45, 0, breath) { RepeatBehavior = RepeatBehavior.Forever });
     }
-
-    private void OnPointerMoved(object sender, MouseEventArgs e) =>
-        GlassPanel.LightPosition = e.GetPosition(Scene);
 
     private void LayoutPeers()
     {
@@ -188,9 +216,8 @@ public partial class MainWindow : Window
             double radius = firstOrbit ? PeerOrbit : PeerOrbit + 50;
             double angle = (PeerAngles[i % PeerAngles.Length] + (firstOrbit ? 0 : 22)) * Math.PI / 180;
 
-            // The tile is 120 wide with the bubble's centre 42 down from its top.
-            _peers[i].X = RadarX + radius * Math.Cos(angle) - 60;
-            _peers[i].Y = RadarY + radius * Math.Sin(angle) - 42;
+            _peers[i].X = RadarX + radius * Math.Cos(angle) - TileHalfWidth;
+            _peers[i].Y = RadarY + radius * Math.Sin(angle) - TileDiscCentre;
         }
     }
 
@@ -255,7 +282,7 @@ public partial class MainWindow : Window
             if (result is not null)
             {
                 await Dispatcher.InvokeAsync(() =>
-                    SetStatus($"Saved {result.Files.Count} item(s) to Downloads › Windfall"));
+                    SetStatus($"Saved {Items(result.Files.Count)} to Downloads › Windfall"));
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -273,7 +300,21 @@ public partial class MainWindow : Window
     /// of the whole protocol — TLS authenticates nobody — so it blocks the transfer until
     /// a person actually answers, rather than defaulting either way on a timeout.
     /// </summary>
-    private async Task<bool> AskUserAsync(AirDropAskRequest request, CancellationToken ct)
+    private Task<bool> AskUserAsync(AirDropAskRequest request, CancellationToken ct)
+    {
+        // Every name here is the sender's choice. WPF acts on no escape sequences, but it
+        // does honour direction overrides, which would let "photo", U+202E, "gpj.exe" sit on
+        // this sheet reading as "photoexe.jpg".
+        string names = string.Join(", ", request.Files.Select(f => PeerText.Printable(f.FileName)));
+
+        string detail = request.Files.Count == 1
+            ? $"wants to share “{names}”"
+            : $"wants to share {request.Files.Count} items · {names}";
+
+        return AskAsync(PeerText.Printable(request.SenderComputerName), detail, () => PreviewForAskAsync(request), ct);
+    }
+
+    private async Task<bool> AskAsync(string title, string detail, Func<Task<FilePreview?>> previewFor, CancellationToken ct)
     {
         await _consentGate.WaitAsync(ct);
 
@@ -284,21 +325,14 @@ public partial class MainWindow : Window
             // Ready before the sheet opens, so the prompt appears whole instead of an image
             // popping in once the user has started reading. Every step is time-boxed, so a
             // slow or hostile preview can hold the prompt back by seconds, not indefinitely.
-            FilePreview? preview = await PreviewForAskAsync(request);
+            FilePreview? preview = await previewFor();
 
             await Dispatcher.InvokeAsync(() =>
             {
                 _pendingConsent = completion;
 
-                // Every name here is the sender's choice. WPF acts on no escape sequences, but
-                // it does honour direction overrides, which would let "photo", U+202E,
-                // "gpj.exe" sit on this sheet reading as "photoexe.jpg".
-                string names = string.Join(", ", request.Files.Select(f => PeerText.Printable(f.FileName)));
-
-                ConsentTitle.Text = PeerText.Printable(request.SenderComputerName);
-                ConsentDetail.Text = request.Files.Count == 1
-                    ? $"wants to share “{names}”"
-                    : $"wants to share {request.Files.Count} items · {names}";
+                ConsentTitle.Text = title;
+                ConsentDetail.Text = detail;
 
                 ConsentPreview.ItemsSource = preview is null ? null : PreviewItem.Stack([preview], ConsentPreviewBox);
                 ConsentPreview.Visibility = preview is null ? Visibility.Collapsed : Visibility.Visible;
@@ -348,36 +382,41 @@ public partial class MainWindow : Window
         SetStatus(accepted ? "Receiving…" : "Declined");
     }
 
-    private void ShowConsentSheet()
-    {
-        ConsentSheet.Visibility = Visibility.Visible;
+    private void ShowConsentSheet() =>
+        ShowSheet(ConsentSheet, ConsentScrim, ConsentCard, ConsentSlide);
 
-        ConsentScrim.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260)));
-
-        ConsentSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(480, 0, TimeSpan.FromMilliseconds(560))
-        {
-            EasingFunction = new BackEase { Amplitude = 0.22, EasingMode = EasingMode.EaseOut },
-        });
-    }
-
-    private void HideConsentSheet()
-    {
-        var slide = new DoubleAnimation(520, TimeSpan.FromMilliseconds(320))
-        {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
-        };
-
-        slide.Completed += (_, _) =>
+    private void HideConsentSheet() =>
+        HideSheet(ConsentScrim, ConsentCard, ConsentSlide, () =>
         {
             // Another request may have opened the sheet again while this one slid away.
             if (_pendingConsent is not null) return;
 
             ConsentSheet.Visibility = Visibility.Collapsed;
             ConsentPreview.ItemsSource = null;
-        };
+        });
 
-        ConsentSlide.BeginAnimation(TranslateTransform.YProperty, slide);
-        ConsentScrim.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(320)));
+    /// <summary>A sheet rises a short way into place as the paper behind it dims.</summary>
+    private static void ShowSheet(UIElement sheet, UIElement scrim, UIElement card, TranslateTransform slide)
+    {
+        sheet.Visibility = Visibility.Visible;
+
+        var enter = TimeSpan.FromMilliseconds(280);
+
+        scrim.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200)));
+        card.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, enter) { EasingFunction = Ease });
+        slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(32, 0, enter) { EasingFunction = Ease });
+    }
+
+    private static void HideSheet(UIElement scrim, UIElement card, TranslateTransform slide, Action hidden)
+    {
+        var leave = TimeSpan.FromMilliseconds(180);
+
+        var fade = new DoubleAnimation(0, leave) { EasingFunction = EaseIn };
+        fade.Completed += (_, _) => hidden();
+
+        card.BeginAnimation(OpacityProperty, fade);
+        slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(24, leave) { EasingFunction = EaseIn });
+        scrim.BeginAnimation(OpacityProperty, new DoubleAnimation(0, leave));
     }
 
     // ---- sending -----------------------------------------------------------
@@ -385,14 +424,12 @@ public partial class MainWindow : Window
     private async void OnPeerClicked(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: PeerViewModel peer }) return;
-
-        if (_files.Count == 0)
-        {
-            SetStatus("Choose files first, or drop them onto the window");
-            return;
-        }
-
         if (peer.State == PeerState.Sending) return;
+
+        // Clicking someone with nothing chosen means "send them something": ask what, then
+        // send it, rather than explaining that files come first.
+        if (_files.Count == 0 && !ChooseFiles($"Choose files to send to {peer.DisplayName}")) return;
+        if (_files.Count == 0) return;
 
         await SendToAsync(peer);
     }
@@ -407,7 +444,10 @@ public partial class MainWindow : Window
 
         peer.State = PeerState.Sending;
         peer.Progress = 0;
-        peer.Status = "Waiting…";
+        peer.Status = "Connecting";
+
+        _routeOwner = peer;
+        SetRoute(peer, RouteStep.Discover);
 
         try
         {
@@ -416,6 +456,9 @@ public partial class MainWindow : Window
             await using var session = new AirDropSenderSession(ssl, peer.Peer.Flags);
 
             await session.DiscoverAsync(_shutdown.Token);
+
+            peer.Status = "Waiting";
+            SetRoute(peer, RouteStep.Ask);
 
             var ask = new AirDropAskRequest(
                 Environment.MachineName,
@@ -430,14 +473,18 @@ public partial class MainWindow : Window
                 peer.State = PeerState.Declined;
                 peer.Status = "Declined";
                 peer.Progress = 0;
+                SetRoute(peer, RouteStep.Ask, failed: true);
                 return;
             }
 
-            peer.Status = "Sending…";
+            peer.Status = "0%";
+            SetRoute(peer, RouteStep.Upload);
 
             var progress = new Progress<long>(sent =>
             {
-                if (total > 0) peer.Progress = Math.Min(1.0, (double)sent / total);
+                if (total <= 0) return;
+                peer.Progress = Math.Min(1.0, (double)sent / total);
+                peer.Status = $"{peer.Progress * 100:0}%";
             });
 
             await session.UploadAsync(outgoing, progress, _shutdown.Token);
@@ -445,25 +492,94 @@ public partial class MainWindow : Window
             peer.Progress = 1;
             peer.State = PeerState.Sent;
             peer.Status = "Sent";
+            SetRoute(peer, RouteStep.Done);
         }
         catch (Exception ex)
         {
+            RouteStep reached = _route;
             peer.State = PeerState.Failed;
             peer.Status = "Failed";
             peer.Progress = 0;
+            SetRoute(peer, reached, failed: true);
             SetStatus($"Send failed: {PeerText.Printable(ex.Message)}");
         }
     }
 
+    // ---- the route of a send ------------------------------------------------
+
+    private enum RouteStep { Discover, Ask, Upload, Done }
+
+    // The strip follows the most recent send; an older one still finishing does not take it back.
+    private PeerViewModel? _routeOwner;
+    private RouteStep _route;
+    private int _routeVersion;
+
+    private void SetRoute(PeerViewModel peer, RouteStep step, bool failed = false)
+    {
+        if (!ReferenceEquals(peer, _routeOwner)) return;
+
+        _route = step;
+        int version = ++_routeVersion;
+
+        var stations = new[] { (StationDiscover, LabelDiscover), (StationAsk, LabelAsk), (StationUpload, LabelUpload) };
+
+        for (int i = 0; i < stations.Length; i++)
+        {
+            var (dot, label) = stations[i];
+
+            // Passed stations are filled ink, the current one red, the rest hollow.
+            // A finished route turns leaf green end to end.
+            string stroke, fill, text;
+
+            if (step == RouteStep.Done)
+                (stroke, fill, text) = ("Leaf", "Leaf", "Leaf");
+            else if (i < (int)step)
+                (stroke, fill, text) = ("Label", "Label", "SecondaryLabel");
+            else if (i == (int)step)
+                (stroke, fill, text) = ("Accent", failed ? "Paper" : "Accent", failed ? "Accent" : "Label");
+            else
+                (stroke, fill, text) = ("Rule", "Paper", "TertiaryLabel");
+
+            dot.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, stroke);
+            dot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, fill);
+            label.SetResourceReference(TextBlock.ForegroundProperty, text);
+        }
+
+        if (RouteStrip.Opacity < 1 || step == RouteStep.Discover)
+        {
+            RouteStrip.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(200)));
+            RouteSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(6, 0, TimeSpan.FromMilliseconds(280)) { EasingFunction = Ease });
+        }
+
+        if (step == RouteStep.Done || failed)
+            _ = HideRouteAsync(version);
+    }
+
+    private async Task HideRouteAsync(int version)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(2.4));
+
+        // A new send started in the meantime; the strip is its now.
+        if (version != _routeVersion) return;
+
+        RouteStrip.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(240)));
+        _routeOwner = null;
+    }
+
     // ---- file selection ----------------------------------------------------
 
-    private void OnChooseFiles(object sender, RoutedEventArgs e)
+    private void OnChooseFiles(object sender, RoutedEventArgs e) => ChooseFiles("Choose files to share");
+
+    private bool ChooseFiles(string title)
     {
-        var dialog = new OpenFileDialog { Multiselect = true, Title = "Choose files to share" };
-        if (dialog.ShowDialog(this) != true) return;
+        var dialog = new OpenFileDialog { Multiselect = true, Title = title };
+        if (dialog.ShowDialog(this) != true) return false;
 
         SetFiles(dialog.FileNames);
+        return true;
     }
+
+    private void OnClearFiles(object sender, RoutedEventArgs e) => SetFiles([]);
 
     private void OnDragOver(object sender, DragEventArgs e)
     {
@@ -494,16 +610,16 @@ public partial class MainWindow : Window
             SetFiles(paths);
     }
 
+    /// <summary>Files held over the window: the tray's dashed edge turns red and says what letting go does.</summary>
     private void SetDropTargetActive(bool active)
     {
-        var spring = new DoubleAnimation(active ? 1.04 : 1.0, TimeSpan.FromMilliseconds(450))
-        {
-            EasingFunction = new BackEase { Amplitude = 0.5, EasingMode = EasingMode.EaseOut },
-        };
+        var duration = TimeSpan.FromMilliseconds(active ? 120 : 200);
+        double on = active ? 1 : 0;
 
-        TrayScale.BeginAnimation(ScaleTransform.ScaleXProperty, spring);
-        TrayScale.BeginAnimation(ScaleTransform.ScaleYProperty, spring);
-        Tray.BeginAnimation(GlassPanel.HighlightProperty, new DoubleAnimation(active ? 1 : 0, TimeSpan.FromMilliseconds(250)));
+        TrayActive.BeginAnimation(OpacityProperty, new DoubleAnimation(on, duration));
+        TrayEdgeActive.BeginAnimation(OpacityProperty, new DoubleAnimation(on, duration));
+        DropHint.BeginAnimation(OpacityProperty, new DoubleAnimation(on, duration));
+        TrayContent.BeginAnimation(OpacityProperty, new DoubleAnimation(1 - on, duration));
     }
 
     private void SetFiles(IEnumerable<string> paths)
@@ -531,12 +647,14 @@ public partial class MainWindow : Window
         {
             _fileIcon = Task.FromResult<byte[]?>(null);
             ChooseButton.Content = "Choose";
+            ClearButton.Visibility = Visibility.Collapsed;
             FilesHeadline.Text = "Drop files to share";
             FilesDetail.Text = "or choose them from this PC";
             return;
         }
 
         ChooseButton.Content = "Change";
+        ClearButton.Visibility = Visibility.Visible;
 
         // The protocol carries one preview for the whole request, taken from the first
         // item — the same choice opendrop makes. Started now rather than at send time, so
@@ -554,8 +672,8 @@ public partial class MainWindow : Window
             : $"{_files.Count} items";
 
         FilesDetail.Text = missing > 0
-            ? $"{FormatSize(bytes)} · {missing} missing · tap someone to send"
-            : $"{FormatSize(bytes)} · tap someone to send";
+            ? $"{FormatSize(bytes)} · {missing} missing"
+            : $"{FormatSize(bytes)} · pick someone above";
     }
 
     private async Task ShowSelectionPreviewAsync(int selection, IReadOnlyList<string> paths)
@@ -588,6 +706,8 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string Items(int count) => count == 1 ? "1 item" : $"{count} items";
+
     private static string FormatSize(long bytes) => bytes switch
     {
         < 1024 => $"{bytes} bytes",
@@ -607,15 +727,29 @@ public partial class MainWindow : Window
 
     private void OnClose(object sender, RoutedEventArgs e) => Close();
 
-    /// <summary>Shows a short message in a glass capsule that slides in and fades away.</summary>
+    /// <summary>
+    /// Esc declines an incoming share. Nothing on the keyboard accepts one: saving a
+    /// stranger's files takes a deliberate click.
+    /// </summary>
+    private void OnKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+
+        if (ConsentSheet.Visibility != Visibility.Visible || _pendingConsent is null) return;
+
+        ResolveConsent(false);
+        e.Handled = true;
+    }
+
+    /// <summary>Shows a short message under the header that drops in a few pixels and fades away.</summary>
     private void SetStatus(string text)
     {
         ToastText.Text = text;
 
-        Toast.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(220)));
-        ToastSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-14, 0, TimeSpan.FromMilliseconds(480))
+        Toast.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(200)));
+        ToastSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-8, 0, TimeSpan.FromMilliseconds(280))
         {
-            EasingFunction = new BackEase { Amplitude = 0.4, EasingMode = EasingMode.EaseOut },
+            EasingFunction = Ease,
         });
 
         _toastTimer?.Cancel();

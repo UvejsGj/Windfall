@@ -8,10 +8,7 @@ namespace Windfall.App;
 /// Window chrome from DWM: dark border, rounded corners, and a shadow, on a window that
 /// has no system title bar.
 ///
-/// The window paints its own backdrop now. An earlier design asked DWM for acrylic, but
-/// WPF cannot read the pixels DWM composites behind a window, so nothing drawn inside could
-/// refract them — glass panels over it could only ever be tinted rectangles. The scene is
-/// opaque and in-process instead, which is what lets the glass bend it.
+/// The window paints its own opaque paper; DWM supplies only the frame around it.
 /// </summary>
 public static class WindowBackdrop
 {
@@ -35,14 +32,14 @@ public static class WindowBackdrop
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     /// <summary>Call from SourceInitialized: the HWND does not exist before it.</summary>
-    public static void Apply(Window window)
+    public static void Apply(Window window, bool dark)
     {
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
         if (hwnd == IntPtr.Zero) return;
 
         // Every call degrades quietly: on a build without an attribute it returns a failure
         // HRESULT, ignored, and the window is merely square-cornered.
-        Set(hwnd, DwmwaUseImmersiveDarkMode, 1);
+        SetDark(window, dark);
         Set(hwnd, DwmwaWindowCornerPreference, CornerRound);
         Set(hwnd, DwmwaSystemBackdropType, BackdropNone);
 
@@ -50,6 +47,13 @@ public static class WindowBackdrop
         // into the client area gives it one; the opaque scene then covers what DWM draws.
         var sheet = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
         DwmExtendFrameIntoClientArea(hwnd, ref sheet);
+    }
+
+    /// <summary>The frame's border follows the palette: a dark rim on paper looks like a mistake.</summary>
+    public static void SetDark(Window window, bool dark)
+    {
+        IntPtr hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd != IntPtr.Zero) Set(hwnd, DwmwaUseImmersiveDarkMode, dark ? 1 : 0);
     }
 
     private static int Set(IntPtr hwnd, int attribute, int value) =>

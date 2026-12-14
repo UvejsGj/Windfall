@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
-using System.Windows.Media;
 using Windfall.Protocol;
 using Windfall.Protocol.Discovery;
 
@@ -9,9 +8,9 @@ namespace Windfall.App;
 public enum PeerState { Idle, Sending, Sent, Failed, Declined }
 
 /// <summary>
-/// One peer tile. Mirrors AirDrop's share sheet: a circular avatar with initials, the
-/// name beneath, and — during a transfer — a ring that fills around the avatar, which is
-/// the one bit of motion that makes the thing feel like AirDrop rather than a file list.
+/// One peer tile: a disc with initials, the name beneath, and during a transfer a ring
+/// that fills around the disc. Colours for each state live in the tile's XAML triggers,
+/// so they follow the light or dark palette.
 /// </summary>
 public sealed class PeerViewModel : INotifyPropertyChanged
 {
@@ -56,8 +55,9 @@ public sealed class PeerViewModel : INotifyPropertyChanged
             if (_state == value) return;
             _state = value;
             Notify();
-            Notify(nameof(RingBrush));
             Notify(nameof(ShowRing));
+            Notify(nameof(IsWaiting));
+            Notify(nameof(Hint));
         }
     }
 
@@ -68,8 +68,10 @@ public sealed class PeerViewModel : INotifyPropertyChanged
         set
         {
             if (Math.Abs(_progress - value) < 0.0005) return;
+            bool waited = IsWaiting;
             _progress = value;
             Notify();
+            if (waited != IsWaiting) Notify(nameof(IsWaiting));
         }
     }
 
@@ -81,24 +83,15 @@ public sealed class PeerViewModel : INotifyPropertyChanged
 
     public bool ShowRing => State is PeerState.Sending or PeerState.Sent;
 
-    /// <summary>
-    /// State is signalled by value, not hue — there is no green or red to reach for.
-    /// Success is full white, in progress slightly held back, and a failure recedes
-    /// rather than shouting. The status text carries the words; this carries the weight.
-    /// </summary>
-    public Brush RingBrush => State switch
-    {
-        PeerState.Sent => Frozen(1.0),
-        PeerState.Failed or PeerState.Declined => Frozen(0.28),
-        _ => Frozen(0.8),
-    };
+    /// <summary>Sending, but nothing has moved yet: the other side has not answered.</summary>
+    public bool IsWaiting => State == PeerState.Sending && _progress <= 0;
 
-    private static Brush Frozen(double opacity)
+    /// <summary>What a click on the tile will do, shown on hover.</summary>
+    public string Hint => State switch
     {
-        var brush = new SolidColorBrush(Colors.White) { Opacity = opacity };
-        brush.Freeze();
-        return brush;
-    }
+        PeerState.Sending => $"Sending to {DisplayName}",
+        _ => $"Send to {DisplayName}",
+    };
 
     /// <summary>
     /// Instance names carry a disambiguating suffix that is noise to a human reader —
