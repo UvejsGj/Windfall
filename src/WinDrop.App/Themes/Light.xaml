@@ -26,7 +26,7 @@
   <SolidColorBrush x:Key="PrimaryHover" Color="#2C3830"/>
   <SolidColorBrush x:Key="PrimaryText"  Color="#F3F5EA"/>
 
-  <SolidColorBrush x:Key="Scrim"     Color="#6618211B"/>
+  <SolidColorBrush x:Key="Scrim"     Color="#F3F5EA"/>
   <SolidColorBrush x:Key="ToastFill" Color="#18211B"/>
   <SolidColorBrush x:Key="ToastText" Color="#F3F5EA"/>
 
