@@ -5,17 +5,19 @@
 
 # Windfall
 
-**Experimental Windows AirDrop support.** This branch aims to put a Windows
-PC in the iPhone's **Share → AirDrop** list without an iPhone app. Discovery
-and file transfer with a real iPhone still need testing on Windows.
+**One iPhone photo reached Windows through Share → AirDrop** on 14 December
+2026. The test used a dedicated TP-Link Archer T2U with WinUSB. The PC's
+Intel Wi-Fi stayed online. No iPhone app or Linux bridge was needed.
+This is an experimental build. Repeatability and support for other adapters
+remain untested.
 
 | What we checked | Result |
 |---|---|
-| TP-Link Archer T2U, USB ID `2357:011F` | Windows detected the disconnected adapter and found both WinUSB and the original Wi-Fi driver. The check made no changes. |
+| TP-Link Archer T2U, USB ID `2357:011F` | Windows switched the dedicated adapter to WinUSB. Host-side transmit and receive calibration passed. |
 | Two simulated radios | A dropped upload left no files. A decline and a fresh 65,537-byte transfer both worked on the same simulated link. |
 | Independent software endpoints | Windfall and a Rust peer sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
 | Windfall automated tests | 320 passed. The two radio simulations run separately. |
-| Physical Archer with WinUSB and an iPhone | Untested in both directions. |
+| Physical Archer with WinUSB and an iPhone | The tester confirmed a photo arrived and the Windows inbox gained one file. Windows → iPhone is unverified. |
 
 [Try the simulation](#archer-t2u-on-windows) · [Use an existing AWDL interface](docs/windows-awdl.md) · [Use Safari for transfers now](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
@@ -26,7 +28,7 @@ and file transfer with a real iPhone still need testing on Windows.
 | [`main`](https://github.com/UvejsGj/Windfall/tree/main) | Core protocol, Windows app and CLI | Ordinary Windows Wi-Fi supports LAN peers. Native iPhone discovery needs an AWDL radio. |
 | [`linux`](https://github.com/UvejsGj/Windfall/tree/linux) | AirDrop with Linux and OWL | Real iPhone → Linux transfers succeeded intermittently. The reverse direction is unverified. |
 | [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | QR code and Safari over a trusted local network | A real iPhone sent and received files through the browser. |
-| `codex/archer-t2u` (this branch) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | Simulated transfers passed. A real iPhone test is pending. |
+| `codex/archer-t2u` (this branch) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | One iPhone photo reached Windows with the Archer. |
 
 ## Archer T2U on Windows
 
@@ -72,9 +74,13 @@ the setup tool again and enter `RESTORE`. Confirm the original
 `netrtwlanu.inf` driver with `--check`. Keep Windows security protections on.
 
 After WinUSB access has been confirmed, use a normal PowerShell session.
-Set `$radio` as above, then publish and launch the desktop app.
+Set `$radio` as above and close other copies of Windfall. The first command
+starts and calibrates the Archer, then exits before discovery. Continue
+only if it reports `calibrated`.
 
 ```powershell
+& $radio --radio-check
+if ($LASTEXITCODE -ne 0) { throw "Archer calibration failed" }
 dotnet publish src/Windfall.App -c Release -o .\publish\t2u
 Copy-Item -LiteralPath $radio -Destination .\publish\t2u
 .\publish\t2u\Windfall.exe --t2u
@@ -130,7 +136,7 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 | AirDrop from Windfall → iPhone | **untested**. The sender is proven only against opendrop |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) needs a live iPhone test. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
+| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) received a photo from an iPhone through the Archer. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the

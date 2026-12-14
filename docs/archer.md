@@ -1,9 +1,9 @@
 # Test the Archer T2U preview
 
-The goal is to send and receive files through the iPhone's **Share → AirDrop**
-menu. The Windows USB path still needs a physical iPhone test. The results in
-the [README](../README.md#archer-t2u-on-windows) cover software and read-only
-hardware detection.
+On 14 December 2026 a tester sent one photo through **Share → AirDrop**
+on an iPhone and confirmed it arrived on Windows. The inbox gained one
+file. We did not inspect the private photo or compare its bytes.
+The [README](../README.md#archer-t2u-on-windows) covers the test setup.
 
 ## Start without changing the driver
 
@@ -34,7 +34,9 @@ driver. Verify internet access on a separate adapter before proceeding.
    only if the displayed device is correct. The Archer will stay in WinUSB
    mode until restored, including after a reboot. A USB interface identifier
    can remain registered after restoration.
-3. Check that the tool confirmed access. Run `--probe` again, then launch
+3. Check that the tool confirmed access. Run `windfall-t2u.exe --probe`
+   again. Run `windfall-t2u.exe --radio-check` to start the radio and test
+   calibration without opening discovery. If it reports `calibrated`, launch
    `Windfall.exe --t2u` as a normal user. Use the matching helper in the same
    directory. No Linux bridge or radio service is used in this mode.
 4. Enable Wi-Fi and Bluetooth on the iPhone. Open **Share → AirDrop** for
@@ -52,6 +54,19 @@ Keep enough free space for a temporary compressed copy of outgoing files.
 Windfall prepares it before connecting so the upload can include its size
 and the transfer ID used in the offer. The temporary file is opened for
 deletion when closed. Closing Windfall stops the radio helper.
+
+## Calibration troubleshooting
+
+Earlier helpers could stop at `timeout: firmware IQ calibration completion`.
+The Archer accepted the mailbox command without returning the expected
+completion event. The updated Windows helper runs the RTL8821AU calibration
+on the host for this adapter at 20 MHz. It checks for repeatable transmit
+and receive measurements before starting discovery. The routine follows
+[Linux rtw88](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/realtek/rtw88/rtw8821a.c)
+and uses the separate TX and RX mask registers from
+[Realtek PHYDM](https://github.com/aircrack-ng/rtl8812au/blob/v5.6.4.2/hal/phydm/halrf/rtl8821a/halrf_iqk_8821a_ce.c).
+If calibration fails, record the error and stop. Keep the matching app
+and helper together. A successful check alone cannot verify discovery.
 
 ## Restore normal Wi-Fi
 

@@ -308,10 +308,10 @@ index 0000000..2d25062
 +}
 diff --git a/crates/app/src/bin/windfall-t2u.rs b/crates/app/src/bin/windfall-t2u.rs
 new file mode 100644
-index 0000000..1b7bee3
+index 0000000..f985146
 --- /dev/null
 +++ b/crates/app/src/bin/windfall-t2u.rs
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,359 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Local radio companion for Windfall. No driver installer, LAN sockets or file receiver.
 +use airdrop_stack::mdns::MdnsConfig;
@@ -537,7 +537,7 @@ index 0000000..1b7bee3
 +        );
 +        return Ok(());
 +    }
-+    if mode != "--t2u" && mode != "--simulate" && mode != "--interop" {
++    if mode != "--t2u" && mode != "--simulate" && mode != "--interop" && mode != "--radio-check" {
 +        return Err("Use --probe, --simulate, --interop or --t2u.".into());
 +    }
 +    let folder = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -574,6 +574,10 @@ index 0000000..1b7bee3
 +            ..PhyConfig::default()
 +        };
 +        let phy = Rtl8812auPhy::open_info(info, None, cfg).map_err(|e| e.to_string())?;
++        if mode == "--radio-check" {
++            emit(json!({"event":"calibrated","mode":mode}));
++            return Ok(());
++        }
 +        let mac = phy.mac_addr();
 +        launch(Box::new(phy), mac, false, folder.path())?
 +    };
@@ -865,3 +869,358 @@ index e5d9922..b34829f 100644
                  EngineCommand::NudgePeer => {
                      self.extend_awake(now);
                      self.stack.send_mdns_query();
+diff --git a/crates/rtl8812au-winusb/src/driver.rs b/crates/rtl8812au-winusb/src/driver.rs
+index 2653a60..197f531 100644
+--- a/crates/rtl8812au-winusb/src/driver.rs
++++ b/crates/rtl8812au-winusb/src/driver.rs
+@@ -54,9 +54,11 @@ impl Rtl8812auPhy {
+         Self::with_transport(io, chip, cfg)
+     }
+     pub fn open_info(info: nusb::DeviceInfo, interface: Option<u8>, cfg: PhyConfig) -> Result<Self> {
++        let archer = (info.vendor_id(), info.product_id()) == (0x2357, 0x011f)
++            && cfg.width == ChannelWidth::Bw20;
+         let io = UsbTransport::open_info(info, interface)?;
+         let chip = io.chip;
+-        Self::with_transport(io, chip, cfg)
++        Self::initialize(io, chip, cfg, archer)
+     }
+     pub fn open_device_interface(
+         vid: u16,
+@@ -79,7 +81,10 @@ fn fallback_mac() -> [u8; 6] {
+     mac
+ }
+ impl<T: Transport> Rtl8812auPhy<T> {
+-    pub fn with_transport(mut io: T, chip: Chip, cfg: PhyConfig) -> Result<Self> {
++    pub fn with_transport(io: T, chip: Chip, cfg: PhyConfig) -> Result<Self> {
++        Self::initialize(io, chip, cfg, false)
++    }
++    fn initialize(mut io: T, chip: Chip, cfg: PhyConfig, archer: bool) -> Result<Self> {
+         let tuning = Tuning::new(cfg.channel, cfg.width)?;
+         let fw = firmware::payload(chip, cfg.firmware.as_deref().unwrap_or(chip.firmware()))?;
+         if cfg.mac_addr.is_some_and(|addr| !valid_mac(addr)) {
+@@ -112,6 +117,7 @@ impl<T: Transport> Rtl8812auPhy<T> {
+             channel::tune(&mut io, &b, tuning)?;
+             match chip {
+                 Chip::Rtl8812au => crate::iqk::calibrate(&mut io, &b, tuning)?,
++                Chip::Rtl8821au if archer => crate::iqk::archer::calibrate(&mut io, &b, tuning)?,
+                 Chip::Rtl8821au => firmware::calibrate_8821a(&mut io, &b, tuning)?,
+             }
+             Ok((b, mac))
+diff --git a/crates/rtl8812au-winusb/src/driver/tests.rs b/crates/rtl8812au-winusb/src/driver/tests.rs
+index b78cf95..bc3bbbe 100644
+--- a/crates/rtl8812au-winusb/src/driver/tests.rs
++++ b/crates/rtl8812au-winusb/src/driver/tests.rs
+@@ -436,6 +436,42 @@ fn host_iqk_restores_registers_when_no_ready_bit_arrives() {
+                      Err(DriverError::Disconnected)));
+ }
+ 
++#[test]
++fn archer_uses_measured_tx_for_rx_then_restores_on_error() {
++    let mut io = mock(Rtl8821au, 0xff, 0xff);
++    let mut handle = io.hook.take().unwrap();
++    io.hook = Some(Box::new(move |mem, rx, reg, data| {
++        handle(mem, rx, reg, data);
++        if reg == 0xcb8 && data.len() == 4 {
++            let coefficient = match data[3] {
++                2 => 507, 4 => 0x7f2,
++                6 | 8 => {
++                    assert_ne!(mem[&0x97b] & 0x80, 0);
++                    assert_eq!(mem[&0x97f] & 0x80, 0);
++                    if data[3] == 6 { 516 } else { 4 }
++                }
++                _ => 0,
++            };
++            put32(mem, 0xd00, (coefficient << 16) | (1 << 10));
++        }
++    }));
++    let mut p = Rtl8812auPhy::initialize(io, Rtl8821au, PhyConfig::default(), true).unwrap();
++    assert!(p.io.writes_to(0x1d0).is_empty());
++    assert_eq!(p.io.get32(0xcd4) & 0x7ff, 507);
++    assert_eq!(p.io.get32(0xccc) & 0x7ff, 0x7f2);
++    assert_eq!(p.io.get32(0xc10) & 0x03ff03ff, (2 << 16) | 258);
++    p.io.hook = None;
++    p.io.set32(0x520, 0x12345678);
++    p.io.set32(0xc60, 0x11223344);
++    p.io.set32(0xd00, 0);
++    assert!(matches!(crate::iqk::archer::calibrate(&mut p.io, &p.board, p.tuned.unwrap()),
++        Err(DriverError::Timeout(_))));
++    assert_eq!(p.io.get32(0x520), 0x12345678);
++    assert_eq!(p.io.get32(0xc60), 0x11223344);
++    assert_eq!(p.io.get32(REG_CCASEL) >> 31, 0);
++    assert_eq!(p.io.get32(0xcb8), 0);
++}
++
+ #[test]
+ fn rtl8821au_requires_an_iqk_completion_from_the_firmware() {
+     let p = phy(Rtl8821au);
+diff --git a/crates/rtl8812au-winusb/src/iqk.rs b/crates/rtl8812au-winusb/src/iqk.rs
+index b5afadc..7f662d7 100644
+--- a/crates/rtl8812au-winusb/src/iqk.rs
++++ b/crates/rtl8812au-winusb/src/iqk.rs
+@@ -6,6 +6,8 @@ use crate::{
+     efuse::Board, io::RegIo, regs::*, DriverError, Result,
+ };
+ 
++pub(crate) mod archer;
++
+ const MAC_BB: [u16; 9] = [
+     0x520, REG_BCN_CTRL, REG_RXPSEL, REG_CCK_RX, 0x90c,
+     REG_3WIRE_SWA, REG_3WIRE_SWB, REG_CCA2ND, REG_CCASEL,
+@@ -104,12 +106,21 @@ pub(crate) fn calibrate(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()>
+ }
+ 
+ fn measure(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()> {
++    prepare_mac(io)?;
++    measure_paths(io, b, t)
++}
++
++fn prepare_mac(io: &mut impl RegIo) -> Result<()> {
+     page(io, false)?;
+     io.write8(REG_TXPAUSE, 0x3f)?;
+     io.write32_clr(REG_BCN_CTRL, 0x0808)?;
+     io.write8(REG_RXPSEL, 0)?;
+     io.write32_mask(REG_CCA2ND, 0xf, 0xc)?;
+     io.write8(REG_CCK_RX + 3, 0xf)?;
++    Ok(())
++}
++
++fn measure_paths(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()> {
+     for path in 0..b.paths {
+         let off = offset(path);
+         io.write32(0xc60 + off, 0x77777777)?;
+diff --git a/crates/rtl8812au-winusb/src/iqk/archer.rs b/crates/rtl8812au-winusb/src/iqk/archer.rs
+new file mode 100644
+index 0000000..7d65084
+--- /dev/null
++++ b/crates/rtl8812au-winusb/src/iqk/archer.rs
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++// RTL8821AU USB, 20 MHz. Register sequence adapted from Linux rtw88/rtw8821a.c.
++// Copyright(c) 2024 Realtek Corporation.
++use super::*;
++
++type Pair = (i32, i32);
++
++fn consensus(samples: &[Pair], tolerance: u32) -> Option<(u32, u32)> {
++    for (i, &(x, y)) in samples.iter().enumerate() {
++        for &(a, b) in &samples[..i] {
++            if x.abs_diff(a) < tolerance && y.abs_diff(b) < tolerance {
++                return Some((((x + a) / 2) as u32 & 0x7ff, ((y + b) / 2) as u32 & 0x7ff));
++            }
++        }
++    }
++    None
++}
++
++fn shot(io: &mut impl RegIo) -> Result<u32> {
++    io.write32(RFE_CTL, 0x00100000)?;
++    io.write32(0x980, 0xfa000000)?;
++    io.write32(0x980, 0xf8000000)?;
++    // The 8821A ready bit is unreliable. Use the documented settling time
++    // and require repeatable, valid measurements before enabling the radio.
++    io.delay_us(10000);
++    io.write32(RFE_CTL, 0)?;
++    match io.read32(IQK_END[0])? {
++        u32::MAX => Err(DriverError::Disconnected),
++        value => Ok(value),
++    }
++}
++
++fn sample(io: &mut impl RegIo, rx: bool) -> Result<Option<Pair>> {
++    let (selector, fail) = if rx { (6, RX_FAILED) } else { (2, TX_FAILED) };
++    if shot(io)? & fail != 0 {
++        return Ok(None);
++    }
++    let mut read = |sel: u32| -> Result<i32> {
++        io.write32(RFE_CTL, sel << 24)?;
++        let report = io.read32(IQK_END[0])?;
++        if report == u32::MAX {
++            return Err(DriverError::Disconnected);
++        }
++        let bits = (report >> 16) & 0x7ff;
++        Ok(((bits << 21) as i32) >> 21)
++    };
++    let (x, y) = (read(selector)?, read(selector + 2)?);
++    Ok(((0x100..=0x300).contains(&x) && y.abs() < 0x100).then_some((x, y)))
++}
++
++fn setup_tx(io: &mut impl RegIo, b: &Board, t: Tuning, lok: bool) -> Result<()> {
++    write_rf(io, 0, 0xef, if lok { 0x80002 } else { 0x80000 })?;
++    // The channel is already tuned to 20 MHz before IQK.
++    for (reg, val) in [
++        (0x30, 0x20000),
++        (0x31, 0x3f),
++        (0x32, 0xf3fc3),
++        (0x65, 0x931d5),
++        (0x8f, 0x8a001),
++    ] {
++        write_rf(io, 0, reg, val)?;
++    }
++    if !lok {
++        write_rf(io, 0, 0xef, 0)?;
++    }
++    io.write32(0x90c, 0x8000)?;
++    io.write32_set(0xc94, 1)?;
++    io.write32(IQK_TX, 0x29002000)?;
++    io.write32(0x97c, 0xa9002000)?;
++    io.write32(IQK_AGC, if lok { 0x00462910 } else { 0x0046a910 })?;
++    page(io, true)?;
++    let tx = if b.amps & 8 != 0 {
++        0x821403f7
++    } else if lok {
++        0x821403f4
++    } else {
++        0x821403e3
++    };
++    let rx = if lok { 0x28163e96 } else { 0x00163e96 };
++    io.write32(TX_PI, tx)?;
++    io.write32(RX_PI, rx | if t.center > 14 { 1 << 30 } else { 0 })?;
++    io.write32(TONE_TX, 0x18008c10)?;
++    io.write32(TONE_RX, 0x38008c10)
++}
++
++fn setup_rx(io: &mut impl RegIo, (x, y): Pair) -> Result<()> {
++    page(io, false)?;
++    for (reg, val) in [
++        (0xef, 0x80000),
++        (0x30, 0x30000),
++        (0x31, 0x2f),
++        (0x32, 0xfffbb),
++        (0x8f, 0x88001),
++        (0x65, 0x931d8),
++        (0xef, 0),
++    ] {
++        write_rf(io, 0, reg, val)?;
++    }
++    io.write32_mask(IQK_TX, 0x03ff8000, x as u32 & 0x7ff)?;
++    io.write32_mask(IQK_TX, 0x7ff, y as u32 & 0x7ff)?;
++    // PHYDM halrf_iqk_8821a_ce.c: retain the measured TX correction
++    // in COM00 and clear the RX mask in COM32 for the receive shot.
++    io.write32_set(IQK_TX, 1 << 31)?;
++    io.write32_clr(0x97c, 1 << 31)?;
++    io.write32(0x90c, 0x8000)?;
++    io.write32(IQK_AGC, 0x0046a911)?;
++    page(io, true)?;
++    io.write32(TONE_TX, 0x38008c10)?;
++    io.write32(TONE_RX, 0x18008c10)?;
++    io.write32(TX_PI, 0x02140119)?;
++    io.write32(RX_PI, 0x28160d00)
++}
++
++fn measure_usb(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()> {
++    prepare_mac(io)?;
++    let (mut tx, mut rx) = (Vec::new(), Vec::new());
++    for _ in 0..3 {
++        page(io, false)?;
++        io.write32(0xc60, 0x77777777)?;
++        io.write32(0xc64, 0x77777777)?;
++        io.write32(0xc68, 0x19791979)?;
++        io.write32_mask(REG_3WIRE_SWA, 0xf, 4)?;
++        io.write32_mask(0xc5c, 0x07000000, 7)?;
++        setup_tx(io, b, t, true)?;
++        shot(io)?;
++        page(io, false)?;
++        let lok = read_rf(io, b, 0, 0x08)?;
++        let txmod = read_rf(io, b, 0, 0x58)?;
++        write_rf(io, 0, 0x58, (txmod & !0x7fe00) | ((lok & 0xffc00) >> 1))?;
++        setup_tx(io, b, t, false)?;
++        if let Some(pair) = sample(io, false)? {
++            tx.push(pair);
++            setup_rx(io, pair)?;
++            for _ in 0..10 {
++                if let Some(pair) = sample(io, true)? {
++                    rx.push(pair);
++                    break;
++                }
++            }
++        }
++    }
++    let (Some((tx_x, tx_y)), Some((rx_x, rx_y))) = (consensus(&tx, 3), consensus(&rx, 4)) else {
++        return Err(DriverError::Timeout(format!(
++            "Archer IQ calibration did not converge (TX {tx:?}, RX {rx:?})"
++        )));
++    };
++    page(io, true)?;
++    io.write32_mask(0xccc, 0x7ff, tx_y)?;
++    io.write32_mask(0xcd4, 0x7ff, tx_x)?;
++    page(io, false)?;
++    io.write32_mask(0xc10, 0x3ff, rx_x >> 1)?;
++    io.write32_mask(0xc10, 0x03ff0000, rx_y >> 1)
++}
++
++pub(crate) fn calibrate(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()> {
++    const MAC: [u16; 8] = [
++        0x520,
++        REG_BCN_CTRL,
++        REG_RXPSEL,
++        REG_CCK_RX,
++        0x90c,
++        REG_3WIRE_SWA,
++        REG_CCA2ND,
++        REG_CCASEL,
++    ];
++    const ANALOG: [u16; 4] = [0xc5c, 0xc60, 0xc64, 0xc68];
++    page(io, false)?;
++    let mac = backup(io, MAC)?;
++    let afe = backup(io, ANALOG)?;
++    let mut rf = [0; 3];
++    for (reg, value) in RF.into_iter().zip(&mut rf) {
++        *value = read_rf(io, b, 0, reg)?;
++    }
++    let txmod = read_rf(io, b, 0, 0x58)?;
++    let result = measure_usb(io, b, t);
++    // Always leave the measurement mode before unpausing the MAC.
++    let cleanup = (|| -> Result<()> {
++        page(io, false)?;
++        write_rf(io, 0, 0xef, 0)?;
++        if result.is_err() {
++            write_rf(io, 0, 0x58, txmod)?;
++        }
++        for (reg, val) in RF.into_iter().zip(rf) {
++            write_rf(io, 0, reg, val)?;
++        }
++        for (reg, val) in ANALOG.into_iter().zip(afe) {
++            io.write32(reg, val)?;
++        }
++        page(io, true)?;
++        for (reg, val) in [
++            (TONE_TX, 0),
++            (TONE_RX, 0),
++            (TX_PI, 0),
++            (RX_PI, 0x3c000000),
++            (0xc90, 0x80),
++            (0xc94, 0),
++            (0xcc4, 0x20040000),
++            (0xcc8, 0x20000000),
++            (RFE_CTL, 0),
++        ] {
++            io.write32(reg, val)?;
++        }
++        Ok(())
++    })();
++    page(io, false)?;
++    for (reg, val) in MAC.into_iter().zip(mac).rev() {
++        io.write32(reg, val)?;
++    }
++    cleanup?;
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn rejects_insufficient_and_unstable_readings() {
++        assert_eq!(consensus(&[], 3), None);
++        assert_eq!(consensus(&[(512, 0)], 3), None);
++        assert_eq!(consensus(&[(512, 0), (515, 0), (512, 3)], 3), None);
++    }
++    #[test]
++    fn averages_signed_pairs_and_ignores_an_outlier() {
++        assert_eq!(
++            consensus(&[(511, -2), (550, 12), (513, 0)], 3),
++            Some((512, 0x7ff))
++        );
++        assert_eq!(consensus(&[(512, 0), (515, 0)], 4), Some((513, 0)));
++    }
++}
