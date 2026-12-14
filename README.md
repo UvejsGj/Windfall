@@ -5,31 +5,86 @@
 
 # Windfall
 
-**Windows AWDL preview** · This build can use an active Windows `awdl0` interface.
-An external radio provider is required. The built-in Intel driver alone does not
-provide this interface. No driver is included or installed. See the
-[setup, recovery and test notes](docs/windows-awdl.md).
+**Experimental Windows AirDrop support.** This branch aims to put a Windows
+PC in the iPhone's **Share → AirDrop** list without an iPhone app. Discovery
+and file transfer with a real iPhone still need testing on Windows.
 
-An AirDrop implementation for Windows, built from scratch by reverse-engineering the
-protocol. Learning project: understanding over shortcuts, no wrapping of existing tools.
+| What we checked | Result |
+|---|---|
+| TP-Link Archer T2U, USB ID `2357:011F` | Windows detected it with the stock Wi-Fi driver. The check left the driver in place. |
+| Two simulated radios | Discovered the peer, completed TLS, handled a decline and transferred a 65,537-byte file byte for byte. |
+| Windfall automated tests | 316 passed in the Windows preview build. The simulated radio test runs separately. |
+| Physical Archer with WinUSB and an iPhone | Untested in both directions. |
 
-A windfall is an apple the wind has dropped from the tree. The project was called WinDrop
-until October 2026; the old name outgrew itself once the code ran on Linux as well.
+[Try the simulation](#archer-t2u-on-windows) · [Use an existing AWDL interface](docs/windows-awdl.md) · [Use Safari for transfers now](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Branches
 
-The project is kept on three branches. `main` is the base. The other two build on it and
-are not merged back, and each has its own README.
+| Branch | Use it for | What has been tested |
+|---|---|---|
+| [`main`](https://github.com/UvejsGj/Windfall/tree/main) | Core protocol, Windows app and CLI | Ordinary Windows Wi-Fi supports LAN peers. Native iPhone discovery needs an AWDL radio. |
+| [`linux`](https://github.com/UvejsGj/Windfall/tree/linux) | AirDrop with Linux and OWL | Real iPhone → Linux transfers succeeded intermittently. The reverse direction is unverified. |
+| [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | QR code and Safari over a trusted local network | A real iPhone sent and received files through the browser. |
+| `codex/archer-t2u` (this branch) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | Simulated transfers passed. A real iPhone test is pending. |
 
-| Branch | What it is |
-|---|---|
-| `main` (this preview) | Protocol library, desktop app and CLI. The new Windows AWDL path needs a live iPhone test. |
-| [`linux`](https://github.com/UvejsGj/Windfall/tree/linux) | The same code, worked on as a Linux command-line tool. Linux with OWL is the one setup that reaches an iPhone today, and every iPhone transfer recorded below ran on it. Adds a Linux build and a README that starts from Linux |
-| [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | A separate route between an iPhone and a Windows PC, which is not AirDrop: the phone scans a code on the PC and sends files both ways in Safari, over ordinary Wi-Fi. No extra hardware and no Linux |
+## Archer T2U on Windows
 
-To receive from an iPhone today, clone `linux`:
-`git clone -b linux https://github.com/UvejsGj/Windfall.git`. Changes to the shared protocol
-code belong here on `main`, and the other branches take them from it.
+### Run the simulation first
+
+Use the .NET 8 SDK, Rust with the MSVC toolchain and the Windows SDK. Run these
+PowerShell commands from the root of the `codex/archer-t2u` checkout. They build
+the [separate GPL-2.0 radio helper](docs/archer.md) in a sibling directory.
+The simulation uses no physical radio and changes no drivers.
+
+```powershell
+dotnet test Windfall.sln -c Release
+$patch = (Resolve-Path .\docs\archer-radio.patch).Path
+git clone https://github.com/khy1414khy/WinDrop.git ..\Windfall-radio
+git -C ..\Windfall-radio checkout --detach 45a25904e599caec3cc8c39058e9fcad154f018f
+git -C ..\Windfall-radio apply --check $patch
+git -C ..\Windfall-radio apply $patch
+cargo build --manifest-path ..\Windfall-radio\Cargo.toml --release --locked --bin windfall-t2u --bin ArcherSetup
+$radio = (Resolve-Path ..\Windfall-radio\target\release\windfall-t2u.exe).Path
+dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio
+```
+
+The last command should report a declined transfer and an identical 65,537-byte
+file. To check an attached Archer without changing its driver, run
+`& $radio --probe`. A result of `"ready":false` is expected with the stock
+Wi-Fi driver. Detection alone tells you nothing about iPhone compatibility.
+
+### Before testing the physical adapter
+
+**Switching the Archer to WinUSB removes its normal Wi-Fi connection until
+you restore the driver, even across reboots.** Keep internet access on a
+different adapter. This build targets a single Archer with ID `2357:011F`.
+Other revisions with the same product name may use different hardware.
+
+The separate `ArcherSetup.exe` has a read-only `--check` mode. Review its
+[source](docs/archer-radio.patch) before any privileged operation. Changing
+drivers requires administrator access and an interactive confirmation.
+`USB` selects Microsoft WinUSB. To return to Wi-Fi, close Windfall, run
+the setup tool again and enter `RESTORE`. Confirm the original
+`netrtwlanu.inf` driver with `--check`. Keep Windows security protections on.
+
+After WinUSB access has been confirmed, use a normal PowerShell session.
+Set `$radio` as above, then publish and launch the desktop app.
+
+```powershell
+dotnet publish src/Windfall.App -c Release -o .\publish\t2u
+Copy-Item -LiteralPath $radio -Destination .\publish\t2u
+.\publish\t2u\Windfall.exe --t2u
+```
+
+For a first test, open **Share → AirDrop** on the iPhone with a non-sensitive
+photo. If the PC appears, select it, verify the request on Windows and check
+the received file in `Downloads\Windfall`. Only accept requests you expect.
+
+The USB helper has its own network stack. The separate `--awdl` option uses
+an existing Windows `awdl0` interface. The `check-awdl` command checks that
+interface only. For CLI use, place the helper beside the CLI executable
+and add `--t2u` to `browse`, `receive` or `send`. The USB receiver uses port
+8770. Choose one transport per run and keep consent prompts enabled.
 
 ## Status
 
@@ -47,20 +102,14 @@ Test the current checkout with `dotnet test`. The automated suite does not measu
 
 ## The one thing to understand first
 
-AirDrop's discovery runs over **AWDL**, a second Wi-Fi link layer that time-slices the
-radio against your normal AP connection on a schedule synchronised across every Apple
-device in range. Windows' NDIS stack exposes no way to drive the 802.11 MAC that way,
-and iOS implements no alternative — it has never supported Wi-Fi Direct, and binds
-AirDrop's browser to `awdl0` with no override.
+Windfall uses Apple Wireless Direct Link (AWDL) for nearby AirDrop discovery
+and file transfer. Bluetooth can wake a nearby peer. The Wi-Fi radio must
+still provide the AWDL link. Sharing a router alone is enough for the
+[Safari phone page](https://github.com/UvejsGj/Windfall/tree/phone-page). AirDrop requires a separate setup.
 
-This was argued structurally in [ADR-001](docs/adr-001-transport-selection.md) and then
-confirmed by measurement: the captured beacon is 18 bytes, every one of them accounted
-for, with no field in which to name a channel, an address or a transport. **The beacon
-cannot redirect a peer anywhere.** It can only mean "wake AWDL".
-
-Windows' stock network stack still lacks an AWDL transport for this adapter. A separate radio
-provider can expose AWDL through a virtual IPv6 interface. This build can bind exclusively
-to that interface, even when a separate connection provides Internet access.
+In the recorded iPhone tests, [OWL](https://github.com/seemoo-lab/owl) provided
+the Linux interface `awdl0`. See [the transport decision](docs/adr-001-transport-selection.md)
+for the original design and [the Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) for the USB work.
 
 ## Where it stands with an iPhone
 
@@ -72,12 +121,12 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 
 | | |
 |---|---|
-| iPhone → Windfall | **works**, verified on real devices. A share arrives whole or not at all; a failed one leaves nothing behind |
+| iPhone → Windfall on Linux | **works**, verified on real devices. A share arrives whole or not at all; a failed one leaves nothing behind |
 | Reliability | **about one transfer in three** recently: 3 of 10 in session 10, none of 17 at another place in sessions 11–12, then 3 of 10 there in session 13. Every recent success finished within about 15 s, and whether small files fare better is the open question |
-| Windfall → iPhone | **untested**. The sender is proven only against opendrop |
+| AirDrop from Windfall → iPhone | **untested**. The sender is proven only against opendrop |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows | Stock Wi-Fi cannot reach an iPhone over AirDrop. A local AWDL provider is experimental. |
+| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) needs a live iPhone test. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the
@@ -103,8 +152,8 @@ dotnet run --project src/Windfall.Cli -- send path\to\file.jpg
 dotnet run --project src/Windfall.Cli -- browse
 ```
 
-`receive` takes `--dir <path>`, `--yes` (skip the consent prompt — it is the only real
-security boundary in the protocol, so only for scripted testing) and `--no-early-ask`.
+`receive` accepts `--dir <path>` and `--no-early-ask`. Both `--awdl` and `--t2u`
+reject `--yes` so incoming transfers require approval.
 
 **Early-ask is on by default.** Over AWDL the `/Ask` request is slow, mostly the preview
 image iOS attaches, and iOS gives up on it before a normal answer arrives, reporting a
@@ -113,13 +162,12 @@ is not read until they say yes, so an unapproved sender gets no more than the `/
 it already had to send. A "no" is answered the moment the upload starts, without reading
 any of it. `--no-early-ask` restores the classic order.
 
-**Who this reaches from Windows:** another Windfall instance, opendrop, or a Mac started
+**Default LAN mode on Windows** reaches another Windfall instance, opendrop, or a Mac started
 with `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`.
 
-**Reaching an iPhone** has been demonstrated with the receiver on Linux alongside OWL.
-On Linux, `awdl0` is an ordinary interface, so the
-CLI works there unchanged. The runbook is [bridge-hardware-setup.md](docs/bridge-hardware-setup.md),
-and the [`linux` branch](https://github.com/UvejsGj/Windfall/tree/linux) is set up for exactly this.
+**AirDrop with an iPhone** has been demonstrated from iPhone to Linux using
+[OWL](https://github.com/seemoo-lab/owl). See the [Linux setup](https://github.com/UvejsGj/Windfall/tree/linux#running-it-on-linux)
+and [hardware notes](docs/bridge-hardware-setup.md).
 
 ### Bridge transport
 
