@@ -5,16 +5,34 @@
 
 # Windfall
 
-An AirDrop implementation for Windows, built from scratch by reverse-engineering the
-protocol. Learning project: understanding over shortcuts, no wrapping of existing tools.
+**Send files between an iPhone and a Windows PC using Safari.** This branch
+serves a local web page on the PC. The iPhone needs no extra app, and the PC
+needs no special Wi-Fi adapter. Open the link with the camera's QR scanner.
+Transfers use Safari, so the PC won’t appear in the iPhone’s AirDrop list.
 
-A windfall is an apple the wind has dropped from the tree. The project was called WinDrop
-until October 2026. On this branch the files and commands still carry the old name
-(`WinDrop.sln`, `src/WinDrop.Cli`); so far only `main` has been renamed.
+## Transfer a file
 
-For an iPhone and a Windows PC today, there is also the [phone page](docs/phone-page.md):
-the iPhone scans a code on the PC and sends files both ways in Safari, over ordinary
-Wi-Fi. It is not AirDrop, but it needs no extra hardware and no Linux.
+1. Connect both devices to the same trusted local network. Keep the QR code
+   private. The link contains an access token and the page uses unencrypted HTTP.
+2. On Windows with the .NET 8 SDK, run `dotnet run --project src/WinDrop.App`
+   from this branch. The projects here use Windfall's original name, WinDrop.
+3. To offer files from the PC, select them in the app. Click the phone button
+   in the header, scan the QR code with the iPhone camera and open it in Safari.
+4. Download the offered files or upload a file from the phone. Check the request
+   on the PC before accepting it. Close the app when you're finished.
+
+For a terminal session, run `dotnet run --project src/WinDrop.Cli -- link`.
+Press **Ctrl+C** to stop it. See the [phone page guide](docs/phone-page.md)
+for connection troubleshooting and the security model.
+
+## Branches
+
+| Branch | Use it for | What has been tested |
+|---|---|---|
+| [`main`](https://github.com/UvejsGj/Windfall/tree/main) | Core protocol, Windows app and CLI | Ordinary Windows Wi-Fi supports LAN peers. Native iPhone discovery needs an AWDL radio. |
+| [`linux`](https://github.com/UvejsGj/Windfall/tree/linux) | AirDrop with Linux and OWL | Real iPhone → Linux transfers succeeded intermittently. The reverse direction is unverified. |
+| `phone-page` (this branch) | QR code and Safari over a trusted local network | A real iPhone sent and received files through the browser. |
+| [`codex/archer-t2u`](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | Simulated transfers passed. A real iPhone test is pending. |
 
 ## Status
 
@@ -29,24 +47,18 @@ Wi-Fi. It is not AirDrop, but it needs no extra hardware and no Linux.
 | 6. Reaching an iPhone over AirDrop | **working, slowly and intermittently** — real iPhones on iOS 26.6, 27.0 and 27.0.1 have AirDropped files to Windfall, arriving intact. Over Linux + OWL, at 12–27 KB/s and roughly one transfer in three in recent sessions, on the hardware tested. See [where it stands](#where-it-stands-with-an-iphone) |
 | 7. The phone page: iPhone ↔ Windows over ordinary Wi-Fi, not AirDrop | **working with a real iPhone**: on iOS 27.0.1 the camera read the code, one photo and then five in one send arrived intact on plain Windows, a decline reached the phone as "Declined", and five images and a video downloaded from the PC to the phone. No Linux and no extra hardware. See [phone-page.md](docs/phone-page.md) |
 
-386 tests, all passing.
+Run `dotnet test` on Windows to check this branch. The automated suite does not test a physical iPhone.
 
 ## The one thing to understand first
 
-AirDrop's discovery runs over **AWDL**, a second Wi-Fi link layer that time-slices the
-radio against your normal AP connection on a schedule synchronised across every Apple
-device in range. Windows' NDIS stack exposes no way to drive the 802.11 MAC that way,
-and iOS implements no alternative — it has never supported Wi-Fi Direct, and binds
-AirDrop's browser to `awdl0` with no override.
+Windfall uses Apple Wireless Direct Link (AWDL) for nearby AirDrop discovery
+and file transfer. Bluetooth can wake a nearby peer. The Wi-Fi radio must
+still provide the AWDL link. Sharing a router alone is enough for the
+[Safari phone page](https://github.com/UvejsGj/Windfall/tree/phone-page). AirDrop requires a separate setup.
 
-This was argued structurally in [ADR-001](docs/adr-001-transport-selection.md) and then
-confirmed by measurement: the captured beacon is 18 bytes, every one of them accounted
-for, with no field in which to name a channel, an address or a transport. **The beacon
-cannot redirect a peer anywhere.** It can only mean "wake AWDL".
-
-So everything above the link layer is built, tested and working, and has been proven
-against a real iPhone. The link layer is what limits it, and that is a hardware question,
-not a software one.
+In the recorded iPhone tests, [OWL](https://github.com/seemoo-lab/owl) provided
+the Linux interface `awdl0`. See [the transport decision](docs/adr-001-transport-selection.md)
+for the original design and [the Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) for the USB work.
 
 ## Where it stands with an iPhone
 
@@ -58,12 +70,12 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 
 | | |
 |---|---|
-| iPhone → Windfall | **works**, verified on real devices. A share arrives whole or not at all; a failed one leaves nothing behind |
+| iPhone → Windfall on Linux | **works**, verified on real devices. A share arrives whole or not at all; a failed one leaves nothing behind |
 | Reliability | **about one transfer in three** recently: 3 of 10 in session 10, none of 17 at another place in sessions 11–12, then 3 of 10 there in session 13. Every recent success finished within about 15 s, and whether small files fare better is the open question |
-| Windfall → iPhone | **untested**. The sender is proven only against opendrop |
+| AirDrop from Windfall → iPhone | **untested**. The sender is proven only against opendrop |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows alone | **cannot AirDrop with an iPhone** (see above). The radio has to be Linux: booted directly, or later a bridge. The [phone page](docs/phone-page.md) reaches an iPhone from Windows alone, as a web page rather than as AirDrop |
+| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) needs a live iPhone test. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the
@@ -98,7 +110,7 @@ is not read until they say yes, so an unapproved sender gets no more than the `/
 it already had to send. A "no" is answered the moment the upload starts, without reading
 any of it. `--no-early-ask` restores the classic order.
 
-**Who this reaches from Windows:** another Windfall instance, opendrop, or a Mac started
+**Default LAN mode on Windows** reaches another Windfall instance, opendrop, or a Mac started
 with `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`.
 
 **The phone page** reaches any phone on the same Wi-Fi, an iPhone included. In the app,
@@ -108,9 +120,9 @@ anything, and to download files the PC offers. It uses plain HTTP with a secret 
 the address, so it is meant for trusted networks; [phone-page.md](docs/phone-page.md) has
 the reasoning, the security model and what is still untested.
 
-**Reaching an iPhone** means running the receiver on Linux alongside OWL, which is how
-every iPhone transfer so far was made. On Linux, `awdl0` is an ordinary interface, so the
-CLI works there unchanged. The runbook is [bridge-hardware-setup.md](docs/bridge-hardware-setup.md).
+**AirDrop with an iPhone** has been demonstrated from iPhone to Linux using
+[OWL](https://github.com/seemoo-lab/owl). See the [Linux setup](https://github.com/UvejsGj/Windfall/tree/linux#running-it-on-linux)
+and [hardware notes](docs/bridge-hardware-setup.md).
 
 ### Bridge transport
 
@@ -173,44 +185,13 @@ share sheet on an iPhone and tap AirDrop while it runs. `contact-hash` tests whe
 contact identifier reproduces a hash prefix seen in a beacon — it runs entirely locally
 and prints only digest prefixes, so an identifier never has to leave the machine.
 
-## Environment prerequisite: Smart App Control
+## Windows development environment
 
-**Smart App Control (SAC) must be off on the development machine.**
+Use the .NET 8 SDK. Keep Smart App Control, Secure Boot and driver signature
+checks enabled. If application control blocks a local build, use a trusted
+build or a separate development environment.
 
-SAC allows binaries by cloud reputation. A freshly compiled assembly has no reputation,
-so it is blocked at load with:
-
-```
-System.IO.FileLoadException: ... An Application Control policy has blocked this file. (0x800711C7)
-```
-
-Every rebuild produces a new hash, so this recurs unpredictably — one build runs, the
-next does not. Check the current state with:
-
-```powershell
-(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy').VerifiedAndReputablePolicyState
-# 0 = Off, 1 = Enforced, 2 = Evaluation
-```
-
-Turn it off under: Settings > Privacy & security > Windows Security >
-App & browser control > Smart App Control settings > Off.
-
-**This is a one-way door.** Windows does not allow SAC to be re-enabled afterwards
-without resetting or reinstalling Windows. Microsoft's own guidance is that SAC is not
-intended for machines used to build software. The alternatives are worse for this
-project specifically: code-signing with a certificate SAC already trusts needs a
-reputation-bearing commercial cert, and moving development into a VM cuts off the
-Bluetooth and Wi-Fi radio access that every milestone here depends on.
-
-Ruled out as a workaround: driving the WinRT BLE APIs from Windows PowerShell 5.1 to
-avoid compiling anything. PowerShell's in-box WinRT projection cannot subscribe to WinRT
-events at all (`Register-ObjectEvent` fails with "Windows PowerShell cannot subscribe to
-Windows RT events"), and `BluetoothLEAdvertisementWatcher.Start()` refuses to run
-without a `Received` handler. `Add-Type` would compile an assembly and hit the same SAC
-block.
-
-Python 3.12 is also needed to regenerate the bplist test fixtures, but not to run the
-tests — the fixtures are committed.
+Python 3.12 is only needed to regenerate the committed binary plist fixtures.
 
 ## Layout
 
