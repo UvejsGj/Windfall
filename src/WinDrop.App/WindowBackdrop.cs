@@ -44,9 +44,11 @@ public static class WindowBackdrop
         Set(hwnd, DwmwaSystemBackdropType, BackdropNone);
 
         // A borderless window has no frame for DWM to hang a shadow on. Extending the frame
-        // into the client area gives it one; the opaque scene then covers what DWM draws.
-        var sheet = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-        DwmExtendFrameIntoClientArea(hwnd, ref sheet);
+        // one pixel into the client area gives it one. Only one pixel: DWM blends whatever
+        // part of the client the frame covers with the desktop behind it, and the whole
+        // window extended (-1) let the wallpaper show through the paper.
+        var edge = new Margins { Left = 0, Right = 0, Top = 0, Bottom = 1 };
+        DwmExtendFrameIntoClientArea(hwnd, ref edge);
     }
 
     /// <summary>The frame's border follows the palette: a dark rim on paper looks like a mistake.</summary>
