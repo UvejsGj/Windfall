@@ -11,9 +11,10 @@ and file transfer with a real iPhone still need testing on Windows.
 
 | What we checked | Result |
 |---|---|
-| TP-Link Archer T2U, USB ID `2357:011F` | Windows detected it with the stock Wi-Fi driver. The check left the driver in place. |
-| Two simulated radios | Discovered the peer, completed TLS, handled a decline and transferred a 65,537-byte file byte for byte. |
-| Windfall automated tests | 316 passed in the Windows preview build. The simulated radio test runs separately. |
+| TP-Link Archer T2U, USB ID `2357:011F` | Windows detected the disconnected adapter and found both WinUSB and the original Wi-Fi driver. The check made no changes. |
+| Two simulated radios | A dropped upload left no files. A decline and a fresh 65,537-byte transfer both worked on the same simulated link. |
+| Independent software endpoints | Windfall and a Rust peer sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
+| Windfall automated tests | 320 passed. The two radio simulations run separately. |
 | Physical Archer with WinUSB and an iPhone | Untested in both directions. |
 
 [Try the simulation](#archer-t2u-on-windows) · [Use an existing AWDL interface](docs/windows-awdl.md) · [Use Safari for transfers now](https://github.com/UvejsGj/Windfall/tree/phone-page)
@@ -48,10 +49,13 @@ $radio = (Resolve-Path ..\Windfall-radio\target\release\windfall-t2u.exe).Path
 dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio
 ```
 
-The last command should report a declined transfer and an identical 65,537-byte
-file. To check an attached Archer without changing its driver, run
-`& $radio --probe`. A result of `"ready":false` is expected with the stock
-Wi-Fi driver. Detection alone tells you nothing about iPhone compatibility.
+Expect four PASS messages for interruption, decline, a small file and a
+two-file round trip. The helper and Windfall must come from the same build.
+Run `& $radio --probe` to inspect an attached Archer. A result of
+`"ready":false` is expected with the stock Wi-Fi driver. For a read-only
+check of both driver choices and link state, run
+`..\Windfall-radio\target\release\ArcherSetup.exe --check`.
+See the [test and recovery guide](docs/archer.md) before changing drivers.
 
 ### Before testing the physical adapter
 

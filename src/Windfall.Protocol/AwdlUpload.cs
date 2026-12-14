@@ -1,0 +1,105 @@
+using System.Globalization;
+using Windfall.Protocol.Archive;
+using Windfall.Protocol.Compression;
+using Windfall.Protocol.Discovery;
+using Windfall.Protocol.Http;
+
+namespace Windfall.Protocol;
+
+/// <summary>One immutable selection for the Archer. Know the compressed length before
+/// establishing a connection, then use one transfer ID for the offer and body.</summary>
+public sealed class AwdlUpload : IAsyncDisposable
+{
+    private readonly FileStream _spool;
+    private readonly AirDropOutgoingFile[] _selection;
+    private readonly string _host;
+    private readonly string _transferId = Guid.NewGuid().ToString("D").ToUpperInvariant();
+    public long Length => _spool.Length;
+
+    private AwdlUpload(FileStream spool, AirDropOutgoingFile[] files, AirDropPeer peer)
+    {
+        _spool = spool;
+        _selection = files;
+        _host = $"[{new System.Net.IPAddress(peer.EndPoint.Address.GetAddressBytes())}]:{peer.EndPoint.Port}";
+    }
+
+    public static async Task<AwdlUpload> PrepareAsync(IReadOnlyList<AirDropOutgoingFile> files,
+        AirDropPeer peer, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!peer.EndPoint.Address.IsIPv6LinkLocal || peer.EndPoint.Port == 0)
+            throw new ArgumentException("Expected an AWDL peer.", nameof(peer));
+        var selected = files.ToArray();
+        if (selected.Length == 0 || selected.Select(f => f.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != selected.Length)
+            throw new ArgumentException("Select files with distinct names.");
+        string path = Path.Combine(Path.GetTempPath(), $"windfall-{Guid.NewGuid():N}.tmp");
+        var spool = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            131072, FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+        try
+        {
+            await using var encoder = new DvZipWriteStream(spool, 128 * 1024);
+            var archive = new CpioWriter(encoder, odc: true);
+            await archive.WriteDirectoryAsync(".", ct);
+            foreach (var selection in selected)
+            {
+                if ((File.GetAttributes(selection.LocalPath) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Choose the actual file or folder instead of a link.");
+                foreach (var member in selection.EnumerateMembers())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (member.IsDirectory)
+                    {
+                        await archive.WriteDirectoryAsync(member.BomPath, ct);
+                        continue;
+                    }
+                    await using var source = File.OpenRead(member.LocalPath!);
+                    await archive.WriteFileAsync(member.BomPath, source, source.Length,
+                        modified: File.GetLastWriteTimeUtc(member.LocalPath!), ct: ct);
+                }
+            }
+            await archive.CompleteAsync(ct);
+            await encoder.CompleteAsync(ct);
+            spool.Position = 0;
+            return new AwdlUpload(spool, selected, peer);
+        }
+        catch
+        {
+            await spool.DisposeAsync();
+            throw;
+        }
+    }
+
+    internal Dictionary<string, object?> Offer(AirDropAskRequest request)
+    {
+        if (!request.Files.Select(f => f.FileName).SequenceEqual(_selection.Select(f => f.FileName)))
+            throw new InvalidOperationException("Offer does not match the prepared files.");
+        var body = request.ToPlist();
+        body["TransferID"] = new Dictionary<string, object?> { ["id"] = _transferId };
+        body["TransferType"] = new Dictionary<string, object?> { ["files"] = new Dictionary<string, object?>() };
+        return body;
+    }
+
+    internal HttpHeaders Headers() => new HttpHeaders().Set("Host", _host).Set("User-Agent", "AirDrop/1.0")
+        .Set("Accept", "*/*").Set("Accept-Encoding", "identity").Set("Connection", "keep-alive");
+
+    internal Task SendAsync(HttpConnection connection, IReadOnlyList<AirDropOutgoingFile> files,
+        IProgress<long>? progress, CancellationToken ct)
+    {
+        if (!_selection.SequenceEqual(files) || _spool.Position != 0)
+            throw new InvalidOperationException("This upload must use the original selection exactly once.");
+        var headers = Headers().Set("TransferID", _transferId)
+            .Set("TotalBytes", Length.ToString(CultureInfo.InvariantCulture)).Set("Content-Type", "application/x-dvzip");
+        return connection.WriteStreamingRequestAsync("POST", "/Upload", headers, async (body, token) =>
+        {
+            var buffer = new byte[64 * 1024];
+            int count;
+            while ((count = await _spool.ReadAsync(buffer, token)) > 0)
+            {
+                await body.WriteAsync(buffer.AsMemory(0, count), token);
+                progress?.Report(_spool.Position);
+            }
+        }, ct);
+    }
+
+    public ValueTask DisposeAsync() => _spool.DisposeAsync();
+}

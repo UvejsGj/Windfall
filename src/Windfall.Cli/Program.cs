@@ -64,7 +64,8 @@ catch (OperationCanceledException)
     Console.WriteLine("\nStopped.");
     return 0;
 }
-catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+catch (Exception ex) when (ex is InvalidOperationException or ArgumentException ||
+    ex is IOException && args.Contains("--t2u", StringComparer.OrdinalIgnoreCase))
 {
     Console.Error.WriteLine(PeerText.Printable(ex.Message));
     return 1;
@@ -157,7 +158,8 @@ static async Task<int> ReceiveAsync(string[] args, CancellationToken ct)
     // 8770. The SRV record carries the port, so browsers find it wherever it listens.
     int port = int.TryParse(ArgumentValue(args, "--port"), out int requested) ? requested : AirDropServiceRecord.DefaultPort;
 
-    string instance = $"{Environment.MachineName}-{Guid.NewGuid().ToString("N")[..6]}";
+    string instance = (transport as T2uTransport)?.InstanceId
+        ?? $"{Environment.MachineName}-{Guid.NewGuid().ToString("N")[..6]}";
     var record = new AirDropServiceRecord(instance, port, flags);
 
     await using IAsyncDisposable advertisement = await transport.AdvertiseAsync(record, ct);
@@ -413,21 +415,29 @@ static async Task<int> SendAsync(string[] args, CancellationToken ct)
     Console.WriteLine($"Sending to {PeerText.Printable(target.ToString())}");
 
     var files = paths.Select(AirDropOutgoingFile.FromPath).ToList();
+    var usb = transport as T2uTransport;
+    await using var prepared = usb is null ? null : await AwdlUpload.PrepareAsync(files, target, ct);
 
     using X509Certificate2 certificate = AirDropCertificate.CreateSelfSigned(Environment.MachineName);
 
     await using Stream raw = await transport.ConnectAsync(target, ct);
     await using var ssl = await AirDropTls.AuthenticateAsClientAsync(raw, certificate, ct);
-    await using var session = new AirDropSenderSession(ssl, target.Flags);
+    await using var session = new AirDropSenderSession(ssl, target.Flags, prepared: prepared);
 
     AirDropReceiverIdentity? identity = await session.DiscoverAsync(ct);
     if (identity is not null)
         Console.WriteLine($"Peer identifies as '{PeerText.Printable(identity.ComputerName)}' ({PeerText.Printable(identity.ModelName)})");
 
+    if (usb is not null)
+    {
+        if (string.IsNullOrWhiteSpace(identity?.ComputerName)) throw new IOException("Receiver did not return a name.");
+        Console.Write("Check the receiver name. Send to this device? [y/N] ");
+        if (!string.Equals(await Console.In.ReadLineAsync(ct), "y", StringComparison.OrdinalIgnoreCase)) return 1;
+    }
     var request = new AirDropAskRequest(
         Environment.MachineName,
         "Windows",
-        Guid.NewGuid().ToString(),
+        usb?.InstanceId ?? Guid.NewGuid().ToString(),
         AirDropAskRequest.FinderBundleId,
         files.Select(f => f.ToEntry()).ToList(),
         FileIcon: icon);
@@ -441,7 +451,7 @@ static async Task<int> SendAsync(string[] args, CancellationToken ct)
     }
 
     Console.WriteLine($"Accepted. Uploading via {(session.UsesDvZip ? "DVZip" : "gzip")}...");
-    long totalBytes = files.Sum(f => f.TotalBytes);
+    long totalBytes = prepared?.Length ?? files.Sum(f => f.TotalBytes);
     var progress = new Progress<long>(sent =>
     {
         if (totalBytes > 0) Console.Write($"\r  {sent * 100 / totalBytes,3}%");
@@ -460,7 +470,12 @@ static async Task<int> SendAsync(string[] args, CancellationToken ct)
 /// </summary>
 static IAirDropTransport CreateTransport(string[] args)
 {
-    if (args.Contains("--t2u", StringComparer.OrdinalIgnoreCase)) return new T2uTransport();
+    if (args.Contains("--t2u", StringComparer.OrdinalIgnoreCase))
+    {
+        var radio = new T2uTransport();
+        radio.Synchronized += () => Console.WriteLine("Archer synchronized with a nearby AWDL peer.");
+        return radio;
+    }
     if (args.Contains("--awdl", StringComparer.OrdinalIgnoreCase))
         return InfraWifiTransport.OnAwdl();
 

@@ -15,15 +15,17 @@ namespace Windfall.Protocol.Discovery;
 public sealed class T2uTransport : IAirDropTransport
 {
     public string Name => "Archer T2U";
-    public bool CanReachAppleDevices => !_simulate;
-    private readonly bool _simulate;
+    public string InstanceId { get; } = Convert.ToHexString(
+        System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+    public bool CanReachAppleDevices => _mode == "--t2u";
+    private readonly string _mode;
     private readonly Process _child;
     private readonly SemaphoreSlim _start = new(1), _send = new(1);
     private readonly CancellationTokenSource _stop = new();
     private readonly Channel<AirDropPeer> _peers = Channel.CreateBounded<AirDropPeer>(128);
     private readonly Channel<string> _incoming = Channel.CreateBounded<string>(12);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<string>> _pending = new();
-    private readonly string _host = $"windfall-{Guid.NewGuid():N}.local";
+    public event Action? Synchronized;
     private volatile AirDropServiceRecord? _ad;
     private long _id;
     private bool _started;
@@ -32,11 +34,12 @@ public sealed class T2uTransport : IAirDropTransport
     private ServiceAssembler _assembler = null!;
 
     public T2uTransport() : this(Path.Combine(AppContext.BaseDirectory, "windfall-t2u.exe"), false) { }
-    internal T2uTransport(string helper, bool simulate)
+    internal T2uTransport(string helper, bool simulate, bool interop = false)
     {
-        _simulate = simulate;
+        if (interop && !simulate) throw new ArgumentException("Interop is a simulation only.");
+        _mode = interop ? "--interop" : simulate ? "--simulate" : "--t2u";
         var utf8 = new UTF8Encoding(false);
-        _child = new Process { StartInfo = new ProcessStartInfo(Path.GetFullPath(helper), simulate ? "--simulate" : "--t2u")
+        _child = new Process { StartInfo = new ProcessStartInfo(Path.GetFullPath(helper), _mode)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, StandardInputEncoding = utf8, StandardOutputEncoding = utf8
@@ -63,8 +66,10 @@ public sealed class T2uTransport : IAirDropTransport
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(25));
             var msg = await NextAsync(timeout.Token);
+            if (!msg.TryGetProperty("protocol", out var version) || version.GetInt32() != 2)
+                throw new IOException("Use the matching windfall-t2u.exe from this Windfall build.");
             if (msg.GetProperty("event").GetString() != "ready" ||
-                msg.GetProperty("mode").GetString() != (_simulate ? "--simulate" : "--t2u") ||
+                msg.GetProperty("mode").GetString() != _mode ||
                 !IPAddress.TryParse(msg.GetProperty("address").GetString(), out var ip) || !ip.IsIPv6LinkLocal)
                 throw new IOException("Invalid USB radio response.");
             _link = new(Name, 0, ip);
@@ -81,12 +86,6 @@ public sealed class T2uTransport : IAirDropTransport
         finally { _send.Release(); }
     }
 
-    private Task SendAsync(DnsMessage msg, CancellationToken ct) =>
-        WriteAsync(new { op = "mdns", data = msg.ToBytes() }, ct);
-
-    private Task AnnounceAsync(AirDropServiceRecord record, CancellationToken ct) =>
-        SendAsync(AirDropRecords.BuildAnnouncement(record, _host, [_link.Address]), ct);
-
     private async Task PumpAsync()
     {
         var ct = _stop.Token;
@@ -97,14 +96,16 @@ public sealed class T2uTransport : IAirDropTransport
             {
                 var e = await NextAsync(ct);
                 string? kind = e.GetProperty("event").GetString();
+                if (kind == "synced")
+                {
+                    Synchronized?.Invoke();
+                    continue;
+                }
                 if (kind == "mdns")
                 {
                     DnsMessage msg;
                     try { msg = DnsMessage.Parse(e.GetProperty("data").GetBytesFromBase64()); }
                     catch (DnsFormatException) { continue; }
-                    if (_ad is { } record && (AirDropRecords.IsQueryForService(msg) ||
-                        AirDropRecords.AsksAboutInstance(msg, record, _host)))
-                        await AnnounceAsync(record, ct);
                     foreach (var peer in _assembler.Absorb(msg, 0)) _peers.Writer.TryWrite(peer);
                     continue;
                 }
@@ -137,7 +138,9 @@ public sealed class T2uTransport : IAirDropTransport
         await StartAsync(ct);
         _assembler.OwnInstance = record.InstanceName;
         _ad = record;
-        await AnnounceAsync(record, ct);
+        // Let the helper answer on the original source endpoint, including
+        // unicast queries. No host-network socket is opened by Windfall.
+        await WriteAsync(new { op = "advertise", name = record.InstanceName, flags = (int)record.Flags }, ct);
         return new Advertisement(this, record);
     }
 
@@ -145,8 +148,11 @@ public sealed class T2uTransport : IAirDropTransport
     {
         public async ValueTask DisposeAsync()
         {
-            if (Interlocked.CompareExchange(ref owner._ad, null, record) != record || owner._stop.IsCancellationRequested) return;
-            await AirDropRecords.SendGoodbyeAsync(AirDropRecords.BuildGoodbye(record, owner._host), owner.SendAsync);
+            if (!ReferenceEquals(Interlocked.CompareExchange(ref owner._ad, null, record), record)
+                || owner._stop.IsCancellationRequested) return;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await owner.WriteAsync(new { op = "withdraw" }, timeout.Token); }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException) { }
         }
     }
 
@@ -161,8 +167,7 @@ public sealed class T2uTransport : IAirDropTransport
             {
                 while (!token.IsCancellationRequested)
                 {
-                    await SendAsync(AirDropRecords.BuildQuery(), token);
-                    if (_ad is { } ad) await AnnounceAsync(ad, token);
+                    await WriteAsync(new { op = "browse" }, token);
                     await Task.Delay(3000, token);
                 }
             }

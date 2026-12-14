@@ -100,13 +100,17 @@ public sealed class AirDropSenderSession : IAsyncDisposable
     private readonly AirDropReceiverFlags _peerFlags;
     private bool _accepted;
 
-    public AirDropSenderSession(Stream tlsStream, AirDropReceiverFlags peerFlags, bool ownsStream = false)
+    private readonly AwdlUpload? _prepared;
+
+    public AirDropSenderSession(Stream tlsStream, AirDropReceiverFlags peerFlags, bool ownsStream = false,
+        AwdlUpload? prepared = null)
     {
         _connection = new HttpConnection(tlsStream, ownsStream);
         _peerFlags = peerFlags;
+        _prepared = prepared;
     }
 
-    public bool UsesDvZip => AirDropCompression.ShouldUseDvZip(_peerFlags);
+    public bool UsesDvZip => _prepared is not null || AirDropCompression.ShouldUseDvZip(_peerFlags);
 
     /// <summary>
     /// Optional identity exchange. In Contacts-Only mode this is where the two sides
@@ -132,7 +136,8 @@ public sealed class AirDropSenderSession : IAsyncDisposable
     /// <summary>Asks for consent. False means the user declined; the session cannot upload.</summary>
     public async Task<bool> AskAsync(AirDropAskRequest request, CancellationToken ct = default)
     {
-        await PostPlistAsync("/Ask", BinaryPlistWriter.Write(request.ToPlist()), ct);
+        _accepted = false;
+        await PostPlistAsync("/Ask", BinaryPlistWriter.Write(_prepared?.Offer(request) ?? request.ToPlist()), ct);
 
         HttpResponseHead response = await _connection.ReadResponseHeadAsync(ct);
         await _connection.ReadBodyAsync(response.Headers, 1024 * 1024, ct);
@@ -143,8 +148,8 @@ public sealed class AirDropSenderSession : IAsyncDisposable
 
     /// <summary>
     /// Streams the selection as cpio, compressed, in a chunked body. Nothing is buffered
-    /// whole: the archive is produced straight into the compressor, which writes into
-    /// the HTTP chunk writer as it goes.
+    /// whole in memory. The normal path compresses on demand. The dedicated USB
+    /// path uses a temporary archive to advertise the compressed length.
     /// </summary>
     public async Task UploadAsync(
         IReadOnlyList<AirDropOutgoingFile> files,
@@ -154,6 +159,22 @@ public sealed class AirDropSenderSession : IAsyncDisposable
         if (!_accepted)
             throw new InvalidOperationException("Upload attempted before /Ask was accepted.");
 
+        if (_prepared is not null)
+        {
+            _accepted = false;
+            await _prepared.SendAsync(_connection, files, progress, ct);
+        }
+        else await StreamArchiveAsync(files, progress, ct);
+
+        HttpResponseHead response = await _connection.ReadResponseHeadAsync(ct);
+        await _connection.ReadBodyAsync(response.Headers, 64 * 1024, ct);
+        if (!response.IsSuccess)
+            throw new AirDropHttpException($"Upload rejected: {response.StatusCode} {response.ReasonPhrase}");
+    }
+
+    private async Task StreamArchiveAsync(IReadOnlyList<AirDropOutgoingFile> files, IProgress<long>? progress,
+        CancellationToken ct)
+    {
         var headers = new HttpHeaders();
         headers.Set("Content-Type", "application/x-cpio");
 
@@ -204,17 +225,11 @@ public sealed class AirDropSenderSession : IAsyncDisposable
                 if (compressor is DvZipWriteStream dvzip)
                     await dvzip.CompleteAsync(token);
             }, ct);
-
-        HttpResponseHead response = await _connection.ReadResponseHeadAsync(ct);
-        await _connection.ReadBodyAsync(response.Headers, 64 * 1024, ct);
-
-        if (!response.IsSuccess)
-            throw new AirDropHttpException($"Upload rejected: {response.StatusCode} {response.ReasonPhrase}");
     }
 
     private Task PostPlistAsync(string target, byte[] body, CancellationToken ct)
     {
-        var headers = new HttpHeaders();
+        var headers = _prepared?.Headers() ?? new HttpHeaders();
         headers.Set("Content-Type", "application/octet-stream");
 
         return _connection.WriteRequestAsync("POST", target, headers, body, ct);

@@ -176,16 +176,25 @@ public partial class MainWindow : Window
                 await _radio.StartAsync(_shutdown.Token);
             }
             _transport = usb ? new T2uTransport() : awdl ? InfraWifiTransport.OnAwdl() : new InfraWifiTransport();
+            if (_transport is T2uTransport archer)
+            {
+                archer.Synchronized += () => Dispatcher.InvokeAsync(() =>
+                {
+                    if (!_shutdown.IsCancellationRequested)
+                        DiscoverabilityText.Text = "Archer · AWDL sync detected";
+                });
+            }
             Directory.CreateDirectory(_downloadDirectory);
             _certificate = AirDropCertificate.CreateSelfSigned(Environment.MachineName);
 
             var flags = AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
-            string instance = $"{Environment.MachineName}-{Guid.NewGuid().ToString("N")[..6]}";
+            string instance = (_transport as T2uTransport)?.InstanceId
+                ?? $"{Environment.MachineName}-{Guid.NewGuid().ToString("N")[..6]}";
             var record = new AirDropServiceRecord(instance, AirDropServiceRecord.DefaultPort, flags);
 
             _advertisement = await _transport.AdvertiseAsync(record, _shutdown.Token);
 
-            DiscoverabilityText.Text = usb ? "AirDrop · Archer T2U" : awdl ? "AirDrop · awdl0" : "Local network only";
+            DiscoverabilityText.Text = usb ? "Archer · listening" : awdl ? "AirDrop · awdl0" : "Local network only";
             if (awdl)
             {
                 DiscoveryHint.Text = "On iPhone, open Share → AirDrop to send. To receive, choose Everyone for 10 Minutes.";
@@ -512,24 +521,41 @@ public partial class MainWindow : Window
         // to pick different files while this one is still in flight.
         var outgoing = _files.Select(AirDropOutgoingFile.FromPath).ToList();
         Task<byte[]?> fileIcon = _fileIcon;
-        long total = outgoing.Sum(f => f.TotalBytes);
-
         peer.State = PeerState.Sending;
         peer.Progress = 0;
         peer.Status = "Waiting…";
 
         try
         {
-            await using Stream raw = await _transport!.ConnectAsync(peer.Peer, _shutdown.Token);
+            var transport = _transport ?? throw new IOException("The radio is offline.");
+            var usb = transport as T2uTransport;
+            if (usb is not null) peer.Status = "Preparing…";
+            await using var prepared = usb is null ? null : await Task.Run(
+                () => AwdlUpload.PrepareAsync(outgoing, peer.Peer, _shutdown.Token), _shutdown.Token);
+            long total = prepared?.Length ?? outgoing.Sum(f => f.TotalBytes);
+            peer.Status = "Connecting…";
+            await using Stream raw = await transport.ConnectAsync(peer.Peer, _shutdown.Token);
             await using var ssl = await AirDropTls.AuthenticateAsClientAsync(raw, _certificate!, _shutdown.Token);
-            await using var session = new AirDropSenderSession(ssl, peer.Peer.Flags);
-
-            await session.DiscoverAsync(_shutdown.Token);
+            await using var session = new AirDropSenderSession(ssl, peer.Peer.Flags, prepared: prepared);
+            var identity = await session.DiscoverAsync(_shutdown.Token);
+            if (usb is not null)
+            {
+                string name = PeerText.Printable(identity?.ComputerName ?? "");
+                if (string.IsNullOrWhiteSpace(name)) throw new IOException("The receiver did not return a name. Check AirDrop visibility.");
+                if (MessageBox.Show(this, $"Send {outgoing.Count} item(s) to {name}?\n\nThis name is supplied by the nearby device. Verify it before sending.",
+                    "Confirm AirDrop receiver", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                {
+                    peer.State = PeerState.Declined;
+                    peer.Status = "Cancelled";
+                    return;
+                }
+            }
+            peer.Status = "Waiting…";
 
             var ask = new AirDropAskRequest(
                 Environment.MachineName,
                 "Windows",
-                Guid.NewGuid().ToString(),
+                usb?.InstanceId ?? Guid.NewGuid().ToString(),
                 AirDropAskRequest.FinderBundleId,
                 outgoing.Select(f => f.ToEntry()).ToList(),
                 FileIcon: await fileIcon);

@@ -42,7 +42,7 @@ public static class CpioNewc
     internal const string Magic = "070701";
 
     /// <summary>
-    /// POSIX.1 "odc". Not what we write, but what opendrop writes — libarchive's format
+    /// POSIX.1 "odc". Used for the dedicated USB path and by opendrop. Libarchive's format
     /// name "cpio" selects odc, not newc, and opendrop takes that default. Since opendrop
     /// interoperates with real Apple devices, a receiver that rejects odc is stricter than
     /// the protocol actually is.
@@ -54,7 +54,7 @@ public static class CpioNewc
     internal static int PadTo4(long value) => (int)((4 - (value % 4)) % 4);
 }
 
-public sealed class CpioWriter(Stream output) : IAsyncDisposable
+public sealed class CpioWriter(Stream output, bool odc = false) : IAsyncDisposable
 {
     private static readonly byte[] Padding = new byte[4];
 
@@ -135,6 +135,25 @@ public sealed class CpioWriter(Stream output) : IAsyncDisposable
         byte[] nameBytes = Encoding.UTF8.GetBytes(name);
         int nameSize = nameBytes.Length + 1; // the format counts the terminator
 
+        if (odc)
+        {
+            static string Octal(long number, int width)
+            {
+                string digits = Convert.ToString(number, 8);
+                if (number < 0 || digits.Length > width)
+                    throw new CpioFormatException("Member is too large for the odc archive format.");
+                return digits.PadLeft(width, '0');
+            }
+            long time = Math.Max(0, (modified ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds());
+            string fields = CpioNewc.OdcMagic + "000000" + Octal(trailer ? 0 : _nextInode++, 6)
+                + Octal(mode, 6) + "000000000000000001000000" + Octal(time, 11)
+                + Octal(nameSize, 6) + Octal(size, 11);
+            await WriteAsync(Encoding.ASCII.GetBytes(fields), ct);
+            await WriteAsync(nameBytes, ct);
+            await WriteAsync(new byte[] { 0 }, ct);
+            return;
+        }
+
         var header = new StringBuilder(CpioNewc.HeaderLength);
         header.Append(CpioNewc.Magic);
         Field(header, trailer ? 0 : _nextInode++);
@@ -169,7 +188,7 @@ public sealed class CpioWriter(Stream output) : IAsyncDisposable
 
     private async ValueTask PadAsync(int count, CancellationToken ct)
     {
-        if (count > 0) await WriteAsync(Padding.AsMemory(0, count), ct);
+        if (!odc && count > 0) await WriteAsync(Padding.AsMemory(0, count), ct);
     }
 
     public async ValueTask DisposeAsync() => await CompleteAsync();
@@ -186,7 +205,7 @@ public sealed class CpioReader(Stream input)
     /// from the previous member is skipped, so a caller may ignore entries it does not
     /// want without corrupting the stream position.
     ///
-    /// Accepts both cpio variants. We write newc; opendrop writes odc, and odc is
+    /// Accepts both cpio variants. The default is newc. The USB sender uses odc, which is
     /// evidently acceptable to Apple since opendrop interoperates with real devices.
     /// The two differ in more than a magic number: newc uses hexadecimal fields in a
     /// 110-byte header and pads both the name and the data to four bytes, while odc
