@@ -110,6 +110,22 @@ public sealed class DvZipReadStream(Stream source, Action<string>? log = null) :
     private int _blocks;
     private int _stored;
     private bool _ended;
+    private bool _awaitingBlock;
+    private bool _inHeader;
+
+    /// <summary>
+    /// True while the decoder waits for the first byte of another block: every block that
+    /// arrived was read whole, and nothing of a next one has come. DVZip has no end marker,
+    /// so this is as near to a clean end as the stream itself can say. Read from outside
+    /// while a read is pending; see <see cref="UploadProgress"/>.
+    /// </summary>
+    internal bool AwaitingBlock => Volatile.Read(ref _awaitingBlock);
+
+    /// <summary>Where the stream stands, for the line logged when an upload fails.</summary>
+    internal string DescribeState() =>
+        _block is not null ? $"dvzip cut inside block {_blocks}"
+        : _inHeader ? $"dvzip cut inside the header of block {_blocks + 1}"
+        : $"dvzip ended cleanly after {_blocks} block(s)";
 
     // The first bytes of the first stored block, kept for its log line.
     private readonly byte[] _storedStart = new byte[8];
@@ -147,9 +163,26 @@ public sealed class DvZipReadStream(Stream source, Action<string>? log = null) :
     /// <summary>Reads the next block header. False at a clean end between blocks.</summary>
     private async Task<bool> BeginBlockAsync(CancellationToken ct)
     {
-        int read = await DvZip.ReadUpToAsync(source, _header, ct);
+        // The first byte is waited for apart from the rest, so that waiting between blocks
+        // can be told from waiting in the middle of a header.
+        int read;
+        Volatile.Write(ref _awaitingBlock, true);
+
+        try
+        {
+            read = await source.ReadAsync(_header, ct);
+        }
+        finally
+        {
+            Volatile.Write(ref _awaitingBlock, false);
+        }
+
         if (read == 0) return false;
+
+        _inHeader = true;
+        read += await DvZip.ReadUpToAsync(source, _header.AsMemory(read), ct);
         if (read < 4) throw new DvZipFormatException($"Truncated block length ({read} of 4 bytes).");
+        _inHeader = false;
 
         uint header = BinaryPrimitives.ReadUInt32BigEndian(_header);
         bool isStored = (header & DvZip.StoredFlag) != 0;

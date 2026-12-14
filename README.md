@@ -5,6 +5,11 @@
 
 # Windfall
 
+**Windows AWDL preview** · This build can use an active Windows `awdl0` interface.
+An external radio provider is required. The built-in Intel driver alone does not
+provide this interface. No driver is included or installed. See the
+[setup, recovery and test notes](docs/windows-awdl.md).
+
 An AirDrop implementation for Windows, built from scratch by reverse-engineering the
 protocol. Learning project: understanding over shortcuts, no wrapping of existing tools.
 
@@ -18,7 +23,7 @@ are not merged back, and each has its own README.
 
 | Branch | What it is |
 |---|---|
-| `main` (this one) | AirDrop for Windows: the protocol library, the desktop app and the command line. Everything above the radio is built and tested; reaching an iPhone from Windows is what remains |
+| `main` (this preview) | Protocol library, desktop app and CLI. The new Windows AWDL path needs a live iPhone test. |
 | [`linux`](https://github.com/UvejsGj/Windfall/tree/linux) | The same code, worked on as a Linux command-line tool. Linux with OWL is the one setup that reaches an iPhone today, and every iPhone transfer recorded below ran on it. Adds a Linux build and a README that starts from Linux |
 | [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | A separate route between an iPhone and a Windows PC, which is not AirDrop: the phone scans a code on the PC and sends files both ways in Safari, over ordinary Wi-Fi. No extra hardware and no Linux |
 
@@ -38,7 +43,7 @@ code belong here on `main`, and the other branches take them from it.
 | 5. DVZip compression + CPIO `newc` archive | **done** — CPIO checked against bsdtar/libarchive |
 | 6. Reaching an iPhone | **working, slowly and intermittently** — real iPhones on iOS 26.6, 27.0 and 27.0.1 have AirDropped files to Windfall, arriving intact. Over Linux + OWL, at 12–27 KB/s and roughly one transfer in three in recent sessions, on the hardware tested. See [where it stands](#where-it-stands-with-an-iphone) |
 
-279 tests, all passing.
+Test the current checkout with `dotnet test`. The automated suite does not measure radio performance.
 
 ## The one thing to understand first
 
@@ -53,9 +58,9 @@ confirmed by measurement: the captured beacon is 18 bytes, every one of them acc
 for, with no field in which to name a channel, an address or a transport. **The beacon
 cannot redirect a peer anywhere.** It can only mean "wake AWDL".
 
-So everything above the link layer is built, tested and working, and has been proven
-against a real iPhone. The link layer is what limits it, and that is a hardware question,
-not a software one.
+Windows' stock network stack still lacks an AWDL transport for this adapter. A separate radio
+provider can expose AWDL through a virtual IPv6 interface. This build can bind exclusively
+to that interface, even when a separate connection provides Internet access.
 
 ## Where it stands with an iPhone
 
@@ -72,7 +77,7 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 | Windfall → iPhone | **untested**. The sender is proven only against opendrop |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows alone | **cannot reach an iPhone** (see above). The radio has to be Linux: booted directly, or later a bridge |
+| Windows | Stock Wi-Fi cannot reach an iPhone over AirDrop. A local AWDL provider is experimental. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the
@@ -90,6 +95,8 @@ criterion and a one-line test for any card.
 
 ```
 dotnet build
+dotnet run --project src/Windfall.Cli -- check-awdl
+dotnet run --project src/Windfall.App -- --awdl   # an active AWDL provider is required
 dotnet run --project src/Windfall.App              # the GUI
 dotnet run --project src/Windfall.Cli -- receive
 dotnet run --project src/Windfall.Cli -- send path\to\file.jpg
@@ -109,8 +116,8 @@ any of it. `--no-early-ask` restores the classic order.
 **Who this reaches from Windows:** another Windfall instance, opendrop, or a Mac started
 with `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`.
 
-**Reaching an iPhone** means running the receiver on Linux alongside OWL, which is how
-every iPhone transfer so far was made. On Linux, `awdl0` is an ordinary interface, so the
+**Reaching an iPhone** has been demonstrated with the receiver on Linux alongside OWL.
+On Linux, `awdl0` is an ordinary interface, so the
 CLI works there unchanged. The runbook is [bridge-hardware-setup.md](docs/bridge-hardware-setup.md),
 and the [`linux` branch](https://github.com/UvejsGj/Windfall/tree/linux) is set up for exactly this.
 
@@ -175,41 +182,11 @@ share sheet on an iPhone and tap AirDrop while it runs. `contact-hash` tests whe
 contact identifier reproduces a hash prefix seen in a beacon — it runs entirely locally
 and prints only digest prefixes, so an identifier never has to leave the machine.
 
-## Environment prerequisite: Smart App Control
+## Development environment
 
-**Smart App Control (SAC) must be off on the development machine.**
-
-SAC allows binaries by cloud reputation. A freshly compiled assembly has no reputation,
-so it is blocked at load with:
-
-```
-System.IO.FileLoadException: ... An Application Control policy has blocked this file. (0x800711C7)
-```
-
-Every rebuild produces a new hash, so this recurs unpredictably — one build runs, the
-next does not. Check the current state with:
-
-```powershell
-(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy').VerifiedAndReputablePolicyState
-# 0 = Off, 1 = Enforced, 2 = Evaluation
-```
-
-Turn it off under: Settings > Privacy & security > Windows Security >
-App & browser control > Smart App Control settings > Off.
-
-**This is a one-way door.** Windows does not allow SAC to be re-enabled afterwards
-without resetting or reinstalling Windows. Microsoft's own guidance is that SAC is not
-intended for machines used to build software. The alternatives are worse for this
-project specifically: code-signing with a certificate SAC already trusts needs a
-reputation-bearing commercial cert, and moving development into a VM cuts off the
-Bluetooth and Wi-Fi radio access that every milestone here depends on.
-
-Ruled out as a workaround: driving the WinRT BLE APIs from Windows PowerShell 5.1 to
-avoid compiling anything. PowerShell's in-box WinRT projection cannot subscribe to WinRT
-events at all (`Register-ObjectEvent` fails with "Windows PowerShell cannot subscribe to
-Windows RT events"), and `BluetoothLEAdvertisementWatcher.Start()` refuses to run
-without a `Received` handler. `Add-Type` would compile an assembly and hit the same SAC
-block.
+Use the .NET 8 SDK on Windows. This preview is an unsigned development build.
+If Windows blocks the output with an application-control policy, leave the security
+settings in place. Use a trusted build or a separate test environment.
 
 Python 3.12 is also needed to regenerate the bplist test fixtures, but not to run the
 tests — the fixtures are committed.

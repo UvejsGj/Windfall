@@ -1,5 +1,9 @@
 # ADR-001: Transport selection for a Windows AirDrop implementation
 
+> Historical decision. The conclusion about stock Windows Wi-Fi still applies.
+> A Windows radio provider can now be tested through its local AWDL interface.
+> See [Windows AWDL preview](windows-awdl.md) for the updated scope and validation status.
+
 Status: **proposed** — blocking decision before any code is written.
 Date: 2026-09-02
 

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -301,6 +302,85 @@ public class BinaryPlistMalformedTests
         data[data.Length - 26] = 0;
 
         Assert.Throws<PlistFormatException>(() => BinaryPlistReader.Parse(data));
+    }
+
+    /// <summary>
+    /// A dictionary whose "Files" value is a chain of arrays, each holding two references
+    /// to the next, ending in the one-letter string "a". It has no cycle and is only
+    /// <paramref name="levels"/> deep, but a reader that reads every reference again builds
+    /// 2^levels strings from a file that grows by three bytes a level.
+    /// </summary>
+    internal static byte[] ChainOfSharedArrays(int levels)
+    {
+        // One-byte references and offsets suffice while the file stays under 256 bytes,
+        // which holds to about 60 levels.
+        var file = new List<byte>("bplist00"u8.ToArray());
+        var offsets = new List<int>();
+
+        void Add(byte[] bytes)
+        {
+            offsets.Add(file.Count);
+            file.AddRange(bytes);
+        }
+
+        Add([0xD1, 1, 2]);                                // object 0: { object 1: object 2 }
+        Add([0x55, .. Encoding.ASCII.GetBytes("Files")]); // object 1: "Files"
+
+        for (int i = 0; i < levels; i++)
+        {
+            byte next = (byte)(offsets.Count + 1);
+            Add([0xA2, next, next]);                      // [next, next]
+        }
+
+        Add([0x51, (byte)'a']);                           // the last object: "a"
+
+        int offsetTable = file.Count;
+        foreach (int offset in offsets) file.Add(checked((byte)offset));
+
+        // Trailer: offset size 1, reference size 1, then the object count, the root's index
+        // and where the offset table starts.
+        var trailer = new byte[32];
+        trailer[6] = 1;
+        trailer[7] = 1;
+        BinaryPrimitives.WriteUInt64BigEndian(trailer.AsSpan(8), (ulong)offsets.Count);
+        BinaryPrimitives.WriteUInt64BigEndian(trailer.AsSpan(24), (ulong)offsetTable);
+        file.AddRange(trailer);
+
+        return [.. file];
+    }
+
+    [Fact]
+    public void Shared_references_cannot_expand_a_plist_exponentially()
+    {
+        // 16 levels come first: a reader without a bound builds their 65,536 strings in a
+        // few milliseconds and returns, so this fails there quickly instead of exhausting
+        // memory. Only once that is refused is the deep chain tried, which unbounded would
+        // need 2^60 strings.
+        Assert.Throws<PlistFormatException>(() => BinaryPlistReader.Parse(ChainOfSharedArrays(16)));
+
+        byte[] deep = ChainOfSharedArrays(60);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.Throws<PlistFormatException>(() => BinaryPlistReader.Parse(deep));
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 4 * 1024 * 1024,
+            $"Refusing a {deep.Length}-byte plist allocated {allocated:N0} bytes.");
+    }
+
+    [Fact]
+    public void An_ask_listing_thousands_of_files_is_still_read()
+    {
+        // The sharing an honest /Ask has, and the expansion bound must allow: every file's
+        // dictionary refers to the same five key strings and the same type. Large enough
+        // that the bound is the multiple of the file's size, not the floor.
+        var ask = new AirDropAskRequest("Phone", "iPhone", "id", "com.apple.mobileslideshow",
+            [.. Enumerable.Range(0, 2000).Select(i => AirDropFileEntry.ForFile($"{i}.mov", "com.apple.quicktime-movie"))]);
+
+        var plist = Assert.IsAssignableFrom<IReadOnlyDictionary<string, object?>>(
+            BinaryPlistReader.Parse(BinaryPlistWriter.Write(ask.ToPlist())));
+
+        Assert.Equal(2000, AirDropAskRequest.FromPlist(plist).Files.Count);
     }
 }
 

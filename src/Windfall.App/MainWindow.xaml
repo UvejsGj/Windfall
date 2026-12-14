@@ -234,9 +234,10 @@
       </StackPanel>
 
       <StackPanel x:Name="EmptyState" Canvas.Left="40" Canvas.Top="438" Width="360">
-        <TextBlock Text="Looking for people nearby…" FontSize="14" FontWeight="Medium"
+        <TextBlock x:Name="DiscoveryHeading" Text="Looking for people nearby…" FontSize="14" FontWeight="Medium"
                    Foreground="{StaticResource SecondaryLabel}" TextAlignment="Center"/>
-        <TextBlock Text="iPhones only appear over AWDL" FontSize="12"
+        <TextBlock x:Name="DiscoveryHint" Text="iPhones need an AirDrop radio connection" FontSize="12"
+                   TextWrapping="Wrap"
                    Foreground="{StaticResource TertiaryLabel}" TextAlignment="Center" Margin="0,4,0,0"/>
       </StackPanel>
 

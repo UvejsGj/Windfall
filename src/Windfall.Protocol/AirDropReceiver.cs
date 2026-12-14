@@ -61,6 +61,12 @@ public sealed class AirDropReceiverOptions
     /// /Ask. See <see cref="AirDropReceiver"/>.
     /// </summary>
     public bool EarlyAskReply { get; init; } = true;
+
+    /// <summary>
+    /// How long a complete upload waits for its closing chunk before it is answered without
+    /// one. See <see cref="UploadProgress"/> for what counts as complete, and why five seconds.
+    /// </summary>
+    public TimeSpan ClosingChunkGrace { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 public sealed record AirDropTransferResult(IReadOnlyList<string> Files, long TotalBytes);
@@ -75,11 +81,14 @@ public sealed record AirDropTransferResult(IReadOnlyList<string> Files, long Tot
 /// </summary>
 public sealed class AirDropReceiver(AirDropReceiverOptions options)
 {
-    private enum State { Fresh, Accepted, Completed }
+    private enum State { Fresh, Accepted }
 
     public AirDropReceiverFlags Flags => options.Flags;
 
-    /// <summary>Serves one already-authenticated connection until the peer disconnects.</summary>
+    /// <summary>
+    /// Serves one already-authenticated connection until the peer disconnects, or until an
+    /// upload has been answered, after which the receiver closes it.
+    /// </summary>
     public async Task<AirDropTransferResult?> HandleConnectionAsync(Stream tlsStream, CancellationToken ct = default)
     {
         await using var connection = new HttpConnection(tlsStream, ownsStream: false);
@@ -173,12 +182,7 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                 {
                     if (state != State.Accepted || accepted is null)
                     {
-                        // Named apart from a plain missing /Ask because it is an open question
-                        // whether iOS sends a multi-item share as several uploads after one
-                        // /Ask. If it does, this refusal is the bug, and the log should say so.
-                        options.Log?.Invoke(state == State.Completed
-                            ? "-> 401: a second /Upload on this connection, after one already completed"
-                            : "-> 401: /Upload without an accepted /Ask on this connection");
+                        options.Log?.Invoke("-> 401: /Upload without an accepted /Ask on this connection");
                         // Drain so the connection stays framed, then refuse.
                         await using (Stream ignored = connection.OpenBody(head.Headers))
                             await ignored.CopyToAsync(Stream.Null, ct);
@@ -187,8 +191,8 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                         break;
                     }
 
-                    result = await ReceiveUploadAsync(connection, head.Headers, accepted, pendingConsent, ct);
-                    state = State.Completed;
+                    bool noClosingChunk;
+                    (result, noClosingChunk) = await ReceiveUploadAsync(connection, head.Headers, accepted, pendingConsent, ct);
 
                     if (result is null)
                     {
@@ -210,11 +214,25 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                         return null;
                     }
 
-                    options.Log?.Invoke($"upload complete: {result.Files.Count} file(s), {result.TotalBytes:N0} bytes -> 200");
+                    options.Log?.Invoke(
+                        $"upload complete{(noClosingChunk ? " (no closing chunk)" : "")}: {result.Files.Count} file(s), {result.TotalBytes:N0} bytes -> 200");
+
+                    // The connection ends with this answer, and the answer says so. omdrop-plugin
+                    // PR #69 saw an iPhone keep showing "Sending" while a receiver held a finished
+                    // upload's connection open, and "Sent" once the 200 carried Connection: close
+                    // and the connection closed. An upload answered without its closing chunk
+                    // leaves the connection's framing unknown, so nothing more could be read from
+                    // it anyway. Nothing is lost: an iPhone sends a share of several items as one
+                    // archive (session 5, 2026-09-16), and a second /Upload would need an /Ask
+                    // of its own. iOS ends idle connections with a reset (see NextRequestAsync),
+                    // which is why the loop treats one between requests as the peer leaving;
+                    // closing first simply means that wait never starts after an upload.
+                    var closing = new HttpHeaders();
+                    closing.Set("Connection", "close");
 
                     try
                     {
-                        await connection.WriteResponseAsync(200, "OK", new HttpHeaders(), ReadOnlyMemory<byte>.Empty, ct);
+                        await connection.WriteResponseAsync(200, "OK", closing, ReadOnlyMemory<byte>.Empty, ct);
                     }
                     catch (IOException ex)
                     {
@@ -228,7 +246,8 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                         return result;
                     }
 
-                    break;
+                    options.Log?.Invoke("connection closed after the upload");
+                    return result;
                 }
 
                 default:
@@ -368,10 +387,12 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
     }
 
     /// <summary>
-    /// Reads one upload. Returns null when it was declined after /Ask had been answered,
-    /// which only happens in early-ask mode, where the answer preceded the decision.
+    /// Reads one upload. The result is null when it was declined after /Ask had been answered,
+    /// which only happens in early-ask mode, where the answer preceded the decision. The flag
+    /// says the upload was taken as complete without its closing chunk; see
+    /// <see cref="UploadProgress"/>.
     /// </summary>
-    private async Task<AirDropTransferResult?> ReceiveUploadAsync(
+    private async Task<(AirDropTransferResult? Result, bool NoClosingChunk)> ReceiveUploadAsync(
         HttpConnection connection,
         HttpHeaders headers,
         AirDropAskRequest? consented,
@@ -388,7 +409,9 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
         // guessing. Content-Encoding is still honoured when a peer bothers to send it,
         // but only as a cross-check we log, never as the deciding vote.
         await using Stream rawBody = connection.OpenBody(headers);
-        var limited = new LimitedStream(rawBody, options.MaxUploadBytes);
+        var watched = new WatchedBodyStream(rawBody);
+        var limited = new LimitedStream(watched, options.MaxUploadBytes);
+        var progress = new UploadProgress(watched, options.ClosingChunkGrace);
 
         // Early-ask only: the decision is taken before a byte of the upload is read, not
         // after. Reading first would let every unapproved sender make us unpack an archive
@@ -405,9 +428,27 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
             // exactly like a failed upload. A 401 sent at once, then a close, tells the sender
             // in seconds and takes nothing from it.
             options.Log?.Invoke("declined: the upload is refused unread");
-            return null;
+            return (null, false);
         }
 
+        try
+        {
+            AirDropTransferResult result = await ReadUploadAsync(limited, progress, consented, ct);
+            return (result, progress.EndedWithoutClosingChunk);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            options.Log?.Invoke(progress.DescribeFailure());
+            throw;
+        }
+    }
+
+    private async Task<AirDropTransferResult> ReadUploadAsync(
+        Stream limited,
+        UploadProgress progress,
+        AirDropAskRequest? consented,
+        CancellationToken ct)
+    {
         var prefix = new byte[6];
         int sniffed = 0;
 
@@ -439,9 +480,11 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
             ? body
             : AirDropCompression.OpenDecompressor(body, isDvZip: !isGzip, options.Log);
 
+        progress.Decoding(decoded, isGzip, isRawCpio);
+
         var unpacked = new LimitedStream(decoded, options.MaxExtractedBytes, "Unpacked upload");
 
-        return await ExtractAsync(unpacked, consented, ct);
+        return await ExtractAsync(unpacked, consented, ct, progress);
     }
 
     /// <summary>A member unpacked but not yet moved into place. Directories have no staged file.</summary>
@@ -453,7 +496,8 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
     ///
     /// ALL OR NOTHING. Members are written into a hidden staging directory inside the
     /// download directory, and moved into place only once the archive has ended cleanly:
-    /// its trailer read, and the stream after it read to its end. Until then nothing is
+    /// its trailer read, and the stream after it read to its end, or found to hold nothing
+    /// when the closing chunk does not come. Until then nothing is
     /// visible, and any failure removes everything this upload wrote. The in-memory version
     /// had that property for free, since nothing reached disk until the whole upload had
     /// decompressed. Streaming straight to the destination would trade it away, and over
@@ -464,11 +508,15 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
     /// Because unpacking streams, "member" lines are logged as each header arrives, before
     /// its content. They say what the archive holds, not what has been saved; only "upload
     /// complete" says that.
+    ///
+    /// With <paramref name="progress"/>, the members read whole are counted, and the end of
+    /// the body may be the archive's own end; see <see cref="UploadProgress"/>.
     /// </summary>
     internal async Task<AirDropTransferResult> ExtractAsync(
         Stream archive,
         AirDropAskRequest? consented,
-        CancellationToken ct)
+        CancellationToken ct,
+        UploadProgress? progress = null)
     {
         Directory.CreateDirectory(options.DownloadDirectory);
 
@@ -493,7 +541,11 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                 // real upload did, failed every transfer from an iPhone. Only a *directory*
                 // gets this pass. A file claiming to be the root still reaches
                 // ResolveSafePath and is refused there, which is the guard doing its job.
-                if (entry.IsDirectory && IsArchiveRoot(entry.Name)) continue;
+                if (entry.IsDirectory && IsArchiveRoot(entry.Name))
+                {
+                    progress?.MemberComplete();
+                    continue;
+                }
 
                 if (staged.Count >= options.MaxArchiveMembers)
                     throw new AirDropHttpException($"Archive holds more than {options.MaxArchiveMembers:N0} members.");
@@ -523,6 +575,7 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                 if (entry.IsDirectory)
                 {
                     staged.Add(new StagedMember(entry.Name, destination, null, 0));
+                    progress?.MemberComplete();
                     continue;
                 }
 
@@ -548,13 +601,19 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
                 }
 
                 staged.Add(new StagedMember(entry.Name, destination, stagedPath, entry.Size));
+                progress?.MemberComplete();
             }
 
             // The trailer is not the end of the body. What follows it is read too: an upload
             // cut off after its trailer is still a failed upload, bytes smuggled after it
             // still count against the unpacked limit, and DVZip's summary line is written
-            // only when its stream ends.
-            await archive.CopyToAsync(Stream.Null, ct);
+            // only when its stream ends. The one exception is a sender that has sent the
+            // whole archive and nothing after it, and then goes quiet without the closing
+            // chunk; UploadProgress decides that.
+            if (progress is null)
+                await archive.CopyToAsync(Stream.Null, ct);
+            else
+                await progress.ReadPastTrailerAsync(archive, ct);
 
             long total = 0;
 

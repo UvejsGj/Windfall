@@ -14,8 +14,18 @@ namespace Windfall.Protocol.Discovery;
 /// Shared by every transport, because the assembly is identical whether the records came
 /// off a local multicast socket or were relayed from a bridge. Only the delivery differs.
 /// </summary>
-public sealed class ServiceAssembler(string transportName)
+public sealed class ServiceAssembler
 {
+    private readonly string _transportName;
+    private readonly AwdlLink? _link;
+
+    public ServiceAssembler(string transportName) : this(transportName, null) { }
+    internal ServiceAssembler(string transportName, AwdlLink? link)
+    {
+        _transportName = transportName;
+        _link = link;
+    }
+
     private sealed class Pending
     {
         public string? Host;
@@ -38,21 +48,27 @@ public sealed class ServiceAssembler(string transportName)
     /// </summary>
     public IReadOnlyList<AirDropPeer> Absorb(DnsMessage message, int interfaceIndex)
     {
-        if (!message.IsResponse) return [];
+        if (!message.IsResponse || (_link is not null && interfaceIndex != _link.Index)) return [];
 
-        foreach (DnsRecord record in message.Answers.Concat(message.Additionals))
+        // Some Apple responses put AAAA before SRV. Process the service names first.
+        foreach (DnsRecord record in message.Answers.Concat(message.Additionals).OrderBy(r => r is AddressRecord))
+        {
+            if (_link is not null && (record.Ttl == 0 ||
+                record is AddressRecord a && !_link.Accepts(a.Address, interfaceIndex))) continue;
             AbsorbRecord(record, interfaceIndex);
+        }
 
         return Complete();
     }
 
     private void AbsorbRecord(DnsRecord record, int interfaceIndex)
     {
-        bool underService = record.Name.EndsWith(AirDropServiceRecord.ServiceType, StringComparison.OrdinalIgnoreCase);
+        bool underService = record.Name.EndsWith("." + AirDropServiceRecord.ServiceType, StringComparison.OrdinalIgnoreCase);
 
         switch (record)
         {
-            case PtrRecord ptr when underService:
+            case PtrRecord ptr when ptr.Name.Equals(AirDropServiceRecord.ServiceType, StringComparison.OrdinalIgnoreCase)
+                && ptr.Target.EndsWith("." + AirDropServiceRecord.ServiceType, StringComparison.OrdinalIgnoreCase):
                 Slot(ptr.Target).InterfaceIndex = interfaceIndex;
                 break;
 
@@ -129,7 +145,7 @@ public sealed class ServiceAssembler(string transportName)
             if (address.IsIPv6LinkLocal)
                 address = new IPAddress(address.GetAddressBytes(), slot.InterfaceIndex);
 
-            ready.Add(new AirDropPeer(display, new IPEndPoint(address, slot.Port), slot.Flags, transportName));
+            ready.Add(new AirDropPeer(display, new IPEndPoint(address, slot.Port), slot.Flags, _transportName));
         }
 
         return ready;

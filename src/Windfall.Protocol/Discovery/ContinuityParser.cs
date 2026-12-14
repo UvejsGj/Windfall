@@ -68,6 +68,16 @@ public static class ContinuityParser
     public const ushort AppleCompanyId = 0x004C;
     private const int ExpectedAirDropPayloadLength = 18;
 
+    /// <summary>Experimental Everyone-mode wake, with every contact field left empty.</summary>
+    public static byte[] CreatePublicWake()
+    {
+        var record = new byte[2 + ExpectedAirDropPayloadLength];
+        record[0] = (byte)ContinuityType.AirDrop;
+        record[1] = ExpectedAirDropPayloadLength;
+        record[2 + 8] = 0x03;
+        return record;
+    }
+
     /// <summary>
     /// Splits Apple manufacturer data into its TLV records. A single advertisement can
     /// carry several Continuity messages back to back. Returns what it could parse and

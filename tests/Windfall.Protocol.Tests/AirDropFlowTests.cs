@@ -48,7 +48,8 @@ public class AirDropFlowTests : IDisposable
         AirDropReceiverFlags flags = AirDropReceiverFlags.SupportsDvZip,
         Action<string>? log = null,
         bool earlyAsk = false,
-        long maxExtractedBytes = AirDropReceiverOptions.DefaultMaxExtractedBytes)
+        long maxExtractedBytes = AirDropReceiverOptions.DefaultMaxExtractedBytes,
+        TimeSpan? closingChunkGrace = null)
     {
         var receiver = new AirDropReceiver(new AirDropReceiverOptions
         {
@@ -58,6 +59,7 @@ public class AirDropFlowTests : IDisposable
             Log = log,
             EarlyAskReply = earlyAsk,
             MaxExtractedBytes = maxExtractedBytes,
+            ClosingChunkGrace = closingChunkGrace ?? TimeSpan.FromSeconds(5),
         });
 
         X509Certificate2 serverCert = AirDropCertificate.CreateSelfSigned("Windfall-Receiver");
@@ -390,15 +392,14 @@ public class AirDropFlowTests : IDisposable
         Assert.Contains(log, line => line.StartsWith("-> 200 accepted (body ", StringComparison.Ordinal));
         Assert.Contains("request POST /Upload (chunked)", log);
         Assert.Contains("upload complete: 1 file(s), 8 bytes -> 200", log);
-        Assert.Equal("connection closed by peer", log[^1]);
+        Assert.Equal("connection closed after the upload", log[^1]);
     }
 
     [Fact]
-    public async Task A_second_upload_after_one_completed_is_refused_and_named_in_the_log()
+    public async Task A_second_upload_meets_a_closed_connection()
     {
-        // Pins today's rule: one /Upload per accepted /Ask on a connection. Whether iOS
-        // sends a multi-item share as several uploads is still open. If it does, this is
-        // the test to change, and the log line is how the field test will show it.
+        // One /Upload per connection: the receiver closes once it has answered. An iPhone
+        // sends a share of several items as one archive, so nothing it sends is lost by this.
         var log = new List<string>();
         Harness h = await StartAsync((_, _) => Task.FromResult(true), log: log.Add);
 
@@ -412,7 +413,10 @@ public class AirDropFlowTests : IDisposable
                 [first.ToEntry(), second.ToEntry()])));
 
             await h.Session.UploadAsync([first]);
-            await Assert.ThrowsAsync<AirDropHttpException>(() => h.Session.UploadAsync([second]));
+
+            // Our sender meets the close either writing the request or reading its answer.
+            Exception? refusal = await Record.ExceptionAsync(() => h.Session.UploadAsync([second]));
+            Assert.True(refusal is AirDropHttpException or IOException, $"Expected a closed connection, got {refusal?.GetType().Name ?? "success"}.");
         }
         finally
         {
@@ -421,8 +425,78 @@ public class AirDropFlowTests : IDisposable
 
         await h.ServerTask.WaitAsync(TimeSpan.FromSeconds(30));
 
-        Assert.Contains("-> 401: a second /Upload on this connection, after one already completed", log);
+        Assert.Equal("connection closed after the upload", log[^1]);
+        Assert.Equal(1, log.Count(line => line.StartsWith("request POST /Upload", StringComparison.Ordinal)));
         Assert.False(File.Exists(Path.Combine(_downloadDir, "second.txt")));
+    }
+
+    [Fact]
+    public async Task Over_TLS_an_upload_without_its_closing_chunk_is_answered_and_the_connection_closed()
+    {
+        // The same as the scripted case, over a real socket and TLS, where the read left
+        // waiting for the closing chunk is a real one and the 200 is written beside it.
+        var log = new List<string>();
+        void Add(string line) { lock (log) log.Add(line); }
+
+        Harness h = await StartAsync((_, _) => Task.FromResult(true), log: Add,
+            closingChunkGrace: TimeSpan.FromMilliseconds(300));
+
+        byte[] content = Encoding.UTF8.GetBytes("arrived without its closing chunk");
+
+        var archive = new MemoryStream();
+        var writer = new CpioWriter(archive);
+        await writer.WriteDirectoryAsync(".");
+        await writer.WriteFileAsync("./quiet.txt", content);
+        await writer.CompleteAsync();
+
+        var body = new MemoryStream();
+        await DvZip.CompressAsync(new MemoryStream(archive.ToArray()), body);
+
+        try
+        {
+            await using var http = new HttpConnection(h.Client, ownsStream: false);
+
+            var ask = new AirDropAskRequest("Sender PC", "Windows", "id", AirDropAskRequest.FinderBundleId,
+                [AirDropFileEntry.ForFile("quiet.txt")]);
+
+            var askHeaders = new HttpHeaders();
+            askHeaders.Set("Content-Type", "application/octet-stream");
+            await http.WriteRequestAsync("POST", "/Ask", askHeaders, BinaryPlistWriter.Write(ask.ToPlist()));
+
+            HttpResponseHead answer = await http.ReadResponseHeadAsync();
+            await http.ReadBodyAsync(answer.Headers, 1024 * 1024);
+            Assert.True(answer.IsSuccess);
+
+            // The upload's head and its one chunk, written by hand: our own writer always
+            // ends a body properly.
+            await h.Client.WriteAsync(Encoding.ASCII.GetBytes(
+                $"POST /Upload HTTP/1.1\r\nContent-Type: application/x-cpio\r\nTransfer-Encoding: chunked\r\n\r\n{body.Length:X}\r\n"));
+            await h.Client.WriteAsync(body.ToArray());
+            await h.Client.WriteAsync("\r\n"u8.ToArray());
+            await h.Client.FlushAsync();
+
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+            HttpResponseHead uploaded = await http.ReadResponseHeadAsync(deadline.Token);
+            Assert.Equal(200, uploaded.StatusCode);
+            Assert.Equal("close", uploaded.Headers["Connection"]);
+
+            // Then the receiver's end of the connection closes.
+            Exception? end = await Record.ExceptionAsync(() => http.ReadResponseHeadAsync(deadline.Token));
+            Assert.True(end is AirDropHttpException or IOException, $"Expected the connection to close, got {end?.GetType().Name ?? "another response"}.");
+        }
+        finally
+        {
+            await h.Shutdown();
+        }
+
+        AirDropTransferResult? result = await h.ServerTask.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.NotNull(result);
+        Assert.Equal(content, await File.ReadAllBytesAsync(Path.Combine(_downloadDir, "quiet.txt")));
+
+        lock (log)
+            Assert.Contains(log, line => line.StartsWith("upload complete (no closing chunk): 1 file(s)", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1013,11 +1087,12 @@ public class ConnectionEndTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private AirDropReceiver Receiver(List<string> log) => new(new AirDropReceiverOptions
+    private AirDropReceiver Receiver(List<string> log, TimeSpan? closingChunkGrace = null) => new(new AirDropReceiverOptions
     {
         DownloadDirectory = _root,
         ConsentHandler = (_, _) => Task.FromResult(true),
         Log = log.Add,
+        ClosingChunkGrace = closingChunkGrace ?? TimeSpan.FromSeconds(5),
     });
 
     /// <summary>The bytes a sender would put on the wire, written by our own HTTP client.</summary>
@@ -1155,25 +1230,250 @@ public class ConnectionEndTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_root, "IMG_0002.JPG")));
     }
 
+    [Fact]
+    public async Task An_ask_whose_references_expand_is_refused_like_any_unreadable_ask()
+    {
+        // The /Ask body is decoded before anyone is asked. A body whose shared references
+        // expand must end as an ordinary refusal: nothing consented to, the upload refused
+        // unread, and the connection handled to its end rather than taking the receiver down.
+        // Unbounded, this body decoded to an /Ask with no files, which --yes then accepted.
+        byte[] requests = await RequestsAsync(async client =>
+        {
+            await client.WriteRequestAsync("POST", "/Ask", PlistHeaders(), BinaryPlistMalformedTests.ChainOfSharedArrays(16));
+
+            var uploadHeaders = new HttpHeaders();
+            uploadHeaders.Set("Content-Type", "application/x-cpio");
+
+            await client.WriteStreamingRequestAsync("POST", "/Upload", uploadHeaders, async (body, token) =>
+            {
+                var archive = new CpioWriter(body);
+                await archive.WriteFileAsync("./planted.txt", "not asked for"u8.ToArray(), ct: token);
+                await archive.CompleteAsync(token);
+            });
+        });
+
+        var log = new List<string>();
+        var stream = new ScriptedStream(requests, resetAfterInput: false);
+
+        AirDropTransferResult? result = await Receiver(log).HandleConnectionAsync(stream);
+
+        Assert.Null(result);
+        Assert.Contains(log, line => line.StartsWith("early-ask: body read ended", StringComparison.Ordinal)
+            && line.Contains("Shared references expand", StringComparison.Ordinal));
+        Assert.Equal(["HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized"], stream.Responses);
+        Assert.False(File.Exists(Path.Combine(_root, "planted.txt")));
+    }
+
+    /// <summary>A share as an iPhone builds it: the root directory, then one photo.</summary>
+    private static async Task<byte[]> PhotoArchiveAsync(byte[] photo, bool trailer = true, byte[]? afterTrailer = null)
+    {
+        var output = new MemoryStream();
+        var writer = new CpioWriter(output);
+        await writer.WriteDirectoryAsync(".");
+        await writer.WriteFileAsync("./IMG_0003.JPG", photo);
+        if (trailer) await writer.CompleteAsync();
+        if (afterTrailer is not null) output.Write(afterTrailer);
+        return output.ToArray();
+    }
+
+    private static async Task<byte[]> DvZipAsync(byte[] archive)
+    {
+        var body = new MemoryStream();
+        await DvZip.CompressAsync(new MemoryStream(archive), body);
+        return body.ToArray();
+    }
+
+    /// <summary>
+    /// An /Ask for the photo, then an /Upload whose chunked body is <paramref name="body"/>,
+    /// with or without the closing 0-chunk, and optionally more requests after it.
+    /// </summary>
+    private static async Task<byte[]> AskAndUploadAsync(byte[] body, bool closingChunk, Func<HttpConnection, Task>? then = null)
+    {
+        var ask = new AirDropAskRequest("Phone", "iPhone", "id", AirDropAskRequest.FinderBundleId,
+            [AirDropFileEntry.ForFile("IMG_0003.JPG")]);
+
+        byte[] requests = await RequestsAsync(async client =>
+        {
+            await client.WriteRequestAsync("POST", "/Ask", PlistHeaders(), BinaryPlistWriter.Write(ask.ToPlist()));
+
+            var uploadHeaders = new HttpHeaders();
+            uploadHeaders.Set("Content-Type", "application/x-cpio");
+            await client.WriteStreamingRequestAsync("POST", "/Upload", uploadHeaders,
+                (stream, token) => stream.WriteAsync(body, token).AsTask());
+        });
+
+        if (!closingChunk)
+        {
+            Assert.True(requests.AsSpan().EndsWith("0\r\n\r\n"u8));
+            requests = requests[..^5];
+        }
+
+        return then is null ? requests : [.. requests, .. await RequestsAsync(then)];
+    }
+
+    [Fact]
+    public async Task A_complete_archive_without_its_closing_chunk_is_saved_and_answered()
+    {
+        // omdrop-plugin PR #41: an iPhone on a slow Intel link sends the whole upload body,
+        // never the closing 0-chunk, and waits for an answer. The archive is complete, so it
+        // is saved and answered once nothing has come for the grace period. The body then
+        // stays silent until the test's own deadline, as the phone would for two minutes.
+        byte[] photo = new byte[5000];
+        Random.Shared.NextBytes(photo);
+
+        byte[] requests = await AskAndUploadAsync(await DvZipAsync(await PhotoArchiveAsync(photo)), closingChunk: false);
+
+        var log = new List<string>();
+        var stream = new ScriptedStream(requests, resetAfterInput: true, silence: Timeout.InfiniteTimeSpan);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        AirDropTransferResult? result = await Receiver(log, TimeSpan.FromMilliseconds(200))
+            .HandleConnectionAsync(stream, deadline.Token);
+
+        Assert.NotNull(result);
+        Assert.Equal(photo, await File.ReadAllBytesAsync(Path.Combine(_root, "IMG_0003.JPG")));
+        Assert.Contains("upload complete (no closing chunk): 1 file(s), 5,000 bytes -> 200", log);
+        Assert.Equal(["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"], stream.Responses);
+        Assert.Contains("Connection: close", stream.Heads[1]);
+        Assert.Equal("connection closed after the upload", log[^1]);
+    }
+
+    [Fact]
+    public async Task An_archive_cut_before_its_trailer_is_not_saved_without_its_closing_chunk()
+    {
+        // Cut cleanly between members, an archive looks whole to a reader that does not insist
+        // on the trailer, which is why omdrop's check insists on it. This one stops after its
+        // first file, falls silent for longer than the grace, and then the phone gives up.
+        byte[] photo = new byte[5000];
+        Random.Shared.NextBytes(photo);
+
+        byte[] body = await DvZipAsync(await PhotoArchiveAsync(photo, trailer: false));
+        byte[] requests = await AskAndUploadAsync(body, closingChunk: false);
+
+        var log = new List<string>();
+        var stream = new ScriptedStream(requests, resetAfterInput: true, silence: TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            Receiver(log, TimeSpan.FromMilliseconds(100)).HandleConnectionAsync(stream));
+
+        Assert.Contains(
+            $"upload failed after {body.Length:N0} body bytes: 2 member(s) complete, trailer not reached, dvzip ended cleanly after 1 block(s)",
+            log);
+        Assert.DoesNotContain(log, line => line.StartsWith("upload complete", StringComparison.Ordinal));
+        Assert.Empty(AirDropFlowTests.LeftBehind(_root));
+    }
+
+    [Fact]
+    public async Task Bytes_after_the_trailer_keep_an_upload_from_ending_without_its_closing_chunk()
+    {
+        // Complete means nothing after the trailer. Four bytes there, then silence: the upload
+        // waits for the body to end, as every upload did before, and fails with the link.
+        byte[] photo = new byte[5000];
+        Random.Shared.NextBytes(photo);
+
+        byte[] body = await DvZipAsync(await PhotoArchiveAsync(photo, afterTrailer: "more"u8.ToArray()));
+        byte[] requests = await AskAndUploadAsync(body, closingChunk: false);
+
+        var log = new List<string>();
+        var stream = new ScriptedStream(requests, resetAfterInput: true, silence: TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            Receiver(log, TimeSpan.FromMilliseconds(100)).HandleConnectionAsync(stream));
+
+        Assert.Contains(log, line => line.StartsWith("upload failed after ", StringComparison.Ordinal)
+            && line.EndsWith("2 member(s) complete, trailer reached, then 4 more bytes, dvzip ended cleanly after 1 block(s)", StringComparison.Ordinal));
+        Assert.DoesNotContain(log, line => line.StartsWith("upload complete", StringComparison.Ordinal));
+        Assert.Empty(AirDropFlowTests.LeftBehind(_root));
+    }
+
+    [Fact]
+    public async Task A_gzip_upload_still_needs_its_closing_chunk()
+    {
+        // gzip's own end lies inside GZipStream, out of sight, so a gzip body is never taken as
+        // complete early, even with the whole archive inside it.
+        byte[] photo = new byte[5000];
+        Random.Shared.NextBytes(photo);
+
+        var gzip = new MemoryStream();
+        await using (var compressor = new GZipStream(gzip, CompressionLevel.Optimal, leaveOpen: true))
+            await compressor.WriteAsync(await PhotoArchiveAsync(photo));
+
+        byte[] requests = await AskAndUploadAsync(gzip.ToArray(), closingChunk: false);
+
+        var log = new List<string>();
+        var stream = new ScriptedStream(requests, resetAfterInput: true, silence: TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            Receiver(log, TimeSpan.FromMilliseconds(100)).HandleConnectionAsync(stream));
+
+        Assert.Contains(log, line => line.StartsWith("upload failed after ", StringComparison.Ordinal)
+            && line.EndsWith("trailer reached, gzip, whose end cannot be seen here", StringComparison.Ordinal));
+        Assert.Empty(AirDropFlowTests.LeftBehind(_root));
+    }
+
+    [Fact]
+    public async Task The_connection_is_closed_after_the_upload_is_answered()
+    {
+        // The 200 says Connection: close and the receiver stops there: a request sent after it
+        // on the same connection is never read. omdrop-plugin PR #69 saw an iPhone show
+        // "Sending" until a finished upload's connection was closed.
+        byte[] photo = new byte[5000];
+        Random.Shared.NextBytes(photo);
+
+        byte[] requests = await AskAndUploadAsync(await DvZipAsync(await PhotoArchiveAsync(photo)), closingChunk: true,
+            then: client => client.WriteRequestAsync("POST", "/Discover", PlistHeaders(),
+                BinaryPlistWriter.Write(new Dictionary<string, object?>())));
+
+        var log = new List<string>();
+        var stream = new ScriptedStream(requests, resetAfterInput: false);
+
+        AirDropTransferResult? result = await Receiver(log).HandleConnectionAsync(stream);
+
+        Assert.NotNull(result);
+        Assert.Contains("upload complete: 1 file(s), 5,000 bytes -> 200", log);
+        Assert.Equal(["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"], stream.Responses);
+        Assert.Contains("Connection: close", stream.Heads[1]);
+        Assert.DoesNotContain(log, line => line.StartsWith("request POST /Discover", StringComparison.Ordinal));
+        Assert.Equal("connection closed after the upload", log[^1]);
+    }
+
     /// <summary>
     /// Serves a fixed run of request bytes, then either ends cleanly or resets, as a phone
-    /// does. Can also reset while a chosen response is being written, counted from 1.
+    /// does, optionally after a silence. Can also reset while a chosen response is being
+    /// written, counted from 1.
     /// Records how much input was read, and the status lines written.
     /// </summary>
-    private sealed class ScriptedStream(byte[] input, bool resetAfterInput, int failResponse = 0) : Stream
+    private sealed class ScriptedStream(
+        byte[] input, bool resetAfterInput, int failResponse = 0, TimeSpan? silence = null) : Stream
     {
         private readonly MemoryStream _input = new(input);
         private readonly List<string> _responses = [];
+        private readonly List<string> _heads = [];
 
         public long Consumed => _input.Position;
         public IReadOnlyList<string> Responses => _responses;
 
+        /// <summary>Each response's whole head, status line and headers.</summary>
+        public IReadOnlyList<string> Heads => _heads;
+
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
         {
             int read = _input.Read(buffer.Span);
-            if (read == 0 && resetAfterInput) throw Reset("read data from");
-            return ValueTask.FromResult(read);
+            if (read > 0) return ValueTask.FromResult(read);
+
+            // With a silence, the input runs out the way a phone that stopped sending does:
+            // nothing more for that long, then the end or the reset.
+            return silence is { } quiet ? AfterSilenceAsync(quiet, ct) : AtEnd();
         }
+
+        private async ValueTask<int> AfterSilenceAsync(TimeSpan quiet, CancellationToken ct)
+        {
+            await Task.Delay(quiet, ct);
+            return await AtEnd();
+        }
+
+        private ValueTask<int> AtEnd() =>
+            resetAfterInput ? throw Reset("read data from") : ValueTask.FromResult(0);
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
         {
@@ -1181,6 +1481,7 @@ public class ConnectionEndTests : IDisposable
             {
                 string head = Encoding.ASCII.GetString(buffer.Span);
                 _responses.Add(head[..head.IndexOf('\r')]);
+                _heads.Add(head[..head.IndexOf("\r\n\r\n", StringComparison.Ordinal)]);
 
                 if (_responses.Count == failResponse) throw Reset("write data to");
             }

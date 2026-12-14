@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Windfall.Protocol.Tests" />
+    <InternalsVisibleTo Include="Windfall.UsbCheck" />
   </ItemGroup>
 
 </Project>

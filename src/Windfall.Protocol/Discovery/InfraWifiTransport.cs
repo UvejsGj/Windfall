@@ -13,26 +13,41 @@ namespace Windfall.Protocol.Discovery;
 /// interface: another Windfall instance, opendrop, and a Mac started with
 /// `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`.
 ///
-/// WHO THIS CANNOT REACH. An iPhone. iOS binds AirDrop's browser to awdl0 and offers no
-/// override, so it will never see this service no matter how correct the records are.
-/// That is not a defect in this class — it is the constraint recorded in ADR-001, and
-/// the reason <see cref="BridgeTransport"/> exists.
+/// For an iPhone, use <see cref="OnAwdl"/> with a running radio provider. The normal
+/// LAN transport cannot create an AWDL link.
 /// </summary>
 public sealed class InfraWifiTransport : IAirDropTransport
 {
     private readonly MulticastDns _mdns = new();
     private readonly Channel<AirDropPeer> _discovered = Channel.CreateUnbounded<AirDropPeer>();
-    private readonly ServiceAssembler _assembler = new("infra-wifi");
+    private readonly ServiceAssembler _assembler;
+    private readonly AwdlLink? _link;
+    private readonly CancellationTokenSource _disposed = new();
+    private TcpListener? _listener;
     private readonly object _gate = new();
 
     private AirDropServiceRecord? _advertised;
     private readonly string _hostName = $"{Environment.MachineName.ToLowerInvariant()}.local";
     private bool _started;
 
-    public string Name => "infra-wifi";
+    public InfraWifiTransport() : this(null) { }
 
-    /// <summary>See the class remarks: correct records, wrong link layer for an iPhone.</summary>
-    public bool CanReachAppleDevices => false;
+    internal InfraWifiTransport(AwdlLink? link)
+    {
+        _link = link;
+        _assembler = new ServiceAssembler(Name, link);
+    }
+
+    public static InfraWifiTransport OnAwdl() => new(AwdlLink.Find());
+    public string Name => _link is null ? "infra-wifi" : AwdlLink.InterfaceName;
+    public bool CanReachAppleDevices => _link is not null;
+    public bool IsLinkCurrent => _link?.IsCurrent() ?? true;
+
+    public static string CheckAwdl()
+    {
+        var link = AwdlLink.Find();
+        return $"awdl0 is up (IPv6 interface {link.Index}). No peer or transfer has been verified.";
+    }
 
     /// <summary>Where mDNS was joined, as "name/family". Empty until first used.</summary>
     public IReadOnlyList<string> ListeningOn => _mdns.InterfaceNames;
@@ -44,7 +59,7 @@ public sealed class InfraWifiTransport : IAirDropTransport
             if (_started) return;
 
             _mdns.MessageReceived += OnMessage;
-            _mdns.Start();
+            _mdns.Start(_link);
             _started = true;
         }
     }
@@ -55,6 +70,13 @@ public sealed class InfraWifiTransport : IAirDropTransport
     {
         EnsureStarted();
 
+        // A phone can connect as soon as it hears the first announcement.
+        if (_link is not null)
+        {
+            if (_listener is not null) throw new InvalidOperationException("Already listening on awdl0.");
+            if (record.Port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(record));
+            _listener = OpenListener(record.Port);
+        }
         _advertised = record;
         _assembler.OwnInstance = record.InstanceName;
 
@@ -65,7 +87,7 @@ public sealed class InfraWifiTransport : IAirDropTransport
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(1), ct);
-            await _mdns.SendAsync(AirDropRecords.BuildAnnouncement(record, _hostName, LocalAddresses()), ct);
+            await _mdns.SendAsync(Announcement(record), ct);
         }
 
         return new Advertisement(this, record);
@@ -104,6 +126,8 @@ public sealed class InfraWifiTransport : IAirDropTransport
         {
             if (nic.OperationalStatus != OperationalStatus.Up) continue;
             if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+            if (OperatingSystem.IsWindows() && nic.Name.Equals(AwdlLink.InterfaceName, StringComparison.OrdinalIgnoreCase))
+                continue;
 
             IPInterfaceProperties properties = nic.GetIPProperties();
 
@@ -128,29 +152,51 @@ public sealed class InfraWifiTransport : IAirDropTransport
         return routable.Count > 0 ? routable : everything;
     }
 
+    internal Dns.DnsMessage Announcement(AirDropServiceRecord record) =>
+        AirDropRecords.BuildAnnouncement(record, _hostName, _link is null ? LocalAddresses() : [_link.Address]);
+
     // ---- browsing ----------------------------------------------------------
 
     public async IAsyncEnumerable<AirDropPeer> BrowseAsync([EnumeratorCancellation] CancellationToken ct = default)
     {
         EnsureStarted();
 
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposed.Token);
+        var token = lifetime.Token;
         // Re-query periodically. mDNS is lossy by design and a peer that appeared after
         // our first query would otherwise never be found.
-        _ = Task.Run(async () =>
+        async Task QueryAsync()
         {
-            while (!ct.IsCancellationRequested)
+            try
             {
-                try
+                while (!token.IsCancellationRequested)
                 {
-                    await _mdns.SendAsync(AirDropRecords.BuildQuery(), ct);
-                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                    if (!IsLinkCurrent) throw new IOException("AWDL disconnected. Restart discovery.");
+                    await _mdns.SendAsync(AirDropRecords.BuildQuery(), token);
+                    await Task.Delay(TimeSpan.FromSeconds(3), token);
                 }
-                catch (OperationCanceledException) { return; }
             }
-        }, ct);
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) { _discovered.Writer.TryComplete(ex); }
+        }
 
-        await foreach (AirDropPeer peer in _discovered.Reader.ReadAllAsync(ct))
-            yield return peer;
+        Task query = QueryAsync();
+        try
+        {
+            await foreach (AirDropPeer peer in _discovered.Reader.ReadAllAsync(token))
+                yield return peer;
+        }
+        finally
+        {
+            lifetime.Cancel();
+            await query;
+        }
+    }
+
+    private async Task RespondAsync(AirDropServiceRecord record)
+    {
+        try { await _mdns.SendAsync(Announcement(record), _disposed.Token); }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException) { }
     }
 
     private void OnMessage(ReceivedDnsMessage received)
@@ -164,9 +210,7 @@ public sealed class InfraWifiTransport : IAirDropTransport
         {
             if (advertised is not null)
             {
-                _ = _mdns.SendAsync(
-                    AirDropRecords.BuildAnnouncement(advertised, _hostName, LocalAddresses()),
-                    CancellationToken.None);
+                _ = RespondAsync(advertised);
             }
 
             return;
@@ -183,11 +227,14 @@ public sealed class InfraWifiTransport : IAirDropTransport
 
     public async Task<Stream> ConnectAsync(AirDropPeer peer, CancellationToken ct = default)
     {
-        var client = new TcpClient(peer.EndPoint.AddressFamily);
+        var destination = _link?.PeerEndpoint(peer.EndPoint) ?? peer.EndPoint;
+        if (!IsLinkCurrent) throw new IOException("AWDL disconnected. Restart discovery.");
+        var client = new TcpClient(destination.AddressFamily);
 
         try
         {
-            await client.ConnectAsync(peer.EndPoint, ct);
+            if (_link is not null) client.Client.Bind(new IPEndPoint(_link.Address, 0));
+            await client.ConnectAsync(destination, ct);
             return client.GetStream();
         }
         catch
@@ -197,36 +244,69 @@ public sealed class InfraWifiTransport : IAirDropTransport
         }
     }
 
+    internal TcpListener OpenListener(int port)
+    {
+        // Dual-mode so one listener serves both the IPv6 link-local path a real peer
+        // would use and the IPv4 path a test peer on the LAN is likely to use.
+        var listener = new TcpListener(_link?.Address ?? IPAddress.IPv6Any, port);
+        listener.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, _link is not null);
+        listener.Start();
+        return listener;
+    }
+
     public async IAsyncEnumerable<Stream> AcceptAsync(
         int port,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        // Dual-mode so one listener serves both the IPv6 link-local path a real peer
-        // would use and the IPv4 path a test peer on the LAN is likely to use.
-        var listener = new TcpListener(IPAddress.IPv6Any, port);
-        listener.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
-        listener.Start();
-
+        var listener = _listener ?? OpenListener(port);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposed.Token);
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (!lifetime.IsCancellationRequested)
             {
                 TcpClient client;
 
                 try
                 {
-                    client = await listener.AcceptTcpClientAsync(ct);
+                    var pending = listener.AcceptTcpClientAsync(lifetime.Token).AsTask();
+                    // CLI receive has no parallel browse loop to notice a provider restart.
+                    if (_link is not null)
+                    {
+                        while (!pending.IsCompleted)
+                        {
+                            if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(3), lifetime.Token)) == pending) break;
+                            if (lifetime.IsCancellationRequested) break;
+                            if (IsLinkCurrent) continue;
+                            lifetime.Cancel();
+                            try { (await pending).Dispose(); } catch (OperationCanceledException) { }
+                            throw new IOException("AWDL disconnected. Restart the receiver.");
+                        }
+                    }
+                    client = await pending;
                 }
                 catch (OperationCanceledException) { yield break; }
 
+                if (_link is not null && (client.Client.RemoteEndPoint is not IPEndPoint remote ||
+                    !_link.Accepts(remote.Address, _link.Index) || !IsLinkCurrent))
+                {
+                    client.Dispose();
+                    continue;
+                }
                 yield return client.GetStream();
             }
         }
         finally
         {
             listener.Stop();
+            if (_listener == listener) _listener = null;
         }
     }
 
-    public ValueTask DisposeAsync() => _mdns.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        _disposed.Cancel();
+        _listener?.Stop();
+        await _mdns.DisposeAsync();
+        _disposed.Dispose();
+    }
 }

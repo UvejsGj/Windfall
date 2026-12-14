@@ -16,8 +16,8 @@ namespace Windfall.Protocol.Discovery;
 ///   InfraWifiTransport  - mDNS over ordinary LAN. Peers: a Mac with
 ///                         `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`,
 ///                         and opendrop. Good enough to validate the whole app layer.
+///   InfraWifiTransport.OnAwdl - binds to an existing AWDL provider on this computer.
 ///   BridgeTransport     - relays to a Linux host running OWL on a real awdl0.
-///                         The only implementation that can reach an iPhone.
 ///   WifiDirectTransport - WinRT Wi-Fi Direct. Peers: our own software only.
 ///                         Cannot reach an iPhone (see ADR-001).
 /// </summary>

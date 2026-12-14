@@ -1,0 +1,664 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 004c4d9..d92634c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1405,6 +1405,16 @@ dependencies = [
+  "managed",
+ ]
+ 
++[[package]]
++name = "socket2"
++version = "0.6.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
++dependencies = [
++ "libc",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "spin"
+ version = "0.9.9"
+@@ -1535,6 +1545,7 @@ dependencies = [
+  "mio",
+  "pin-project-lite",
+  "signal-hook-registry",
++ "socket2",
+  "tokio-macros",
+  "windows-sys 0.61.2",
+ ]
+@@ -1948,7 +1959,9 @@ version = "0.1.0"
+ dependencies = [
+  "airdrop-stack",
+  "awdl-core",
++ "base64 0.22.1",
+  "flate2",
++ "getrandom 0.4.3",
+  "log",
+  "mt7612u-winusb",
+  "mt7921au-winusb",
+diff --git a/crates/airdrop-stack/src/net.rs b/crates/airdrop-stack/src/net.rs
+index 64f9b53..4430885 100644
+--- a/crates/airdrop-stack/src/net.rs
++++ b/crates/airdrop-stack/src/net.rs
+@@ -511,6 +511,7 @@ impl Drop for Conn {
+ /// [`AwdlDevice::pop_tx_frame`]으로 송신 프레임을 꺼낸다. 새 TCP 연결은
+ /// [`TcpBridgeStream`]으로 반환되어 tokio에서 TLS/HTTP를 처리할 수 있다.
+ pub struct NetStack {
++    pub bridge: Option<std::sync::mpsc::SyncSender<BridgeEvent>>,
+     pub device: AwdlDevice,
+     iface: Interface,
+     sockets: SocketSet<'static>,
+@@ -568,6 +569,7 @@ impl NetStack {
+             sockets,
+             config,
+             link_local,
++            bridge: None,
+             mdns_socket,
+             mdns: None,
+             listeners: Vec::new(),
+@@ -723,7 +725,7 @@ impl NetStack {
+         self.notify.notify_one();
+     }
+ 
+-    fn queue_mdns_multicast(&mut self, packet: &[u8]) {
++    pub fn queue_mdns_multicast(&mut self, packet: &[u8]) {
+         let socket = self.sockets.get_mut::<udp::Socket>(self.mdns_socket);
+         if let Err(e) = socket.send_slice(packet, IpEndpoint::new(IpAddress::Ipv6(MDNS_GROUP), MDNS_PORT)) {
+             log::warn!("Could not queue mDNS multicast: {e:?}");
+@@ -764,7 +766,12 @@ impl NetStack {
+         while self.iface.poll_ingress_single(now, &mut self.device, &mut self.sockets)
+             != PollIngressSingleResult::None {}
+         self.process_mdns(now);
+-        let accepted = self.accept_connections(now);
++        let mut accepted = self.accept_connections(now);
++        if let Some(bridge) = &self.bridge {
++            for stream in accepted.drain(..) {
++                let _ = bridge.try_send(BridgeEvent::Incoming(stream));
++            }
++        }
+         self.poll_pending_connects(now);
+         self.pump_connections();
+         if self.hold_egress_for_ack_coalescing(now) {
+@@ -831,6 +838,12 @@ impl NetStack {
+             }
+         }
+         for (data, src_ip, src) in incoming {
++            if let Some(bridge) = &self.bridge {
++                if src_ip.is_unicast_link_local() && src_ip != self.link_local && data.len() <= 9000 {
++                    let _ = bridge.try_send(BridgeEvent::Mdns(data));
++                }
++                continue;
++            }
+             if src.port() == MDNS_PORT {
+                 let peers = self.resolver.handle_packet(&data, src_ip, own_instance, now_ms);
+                 for (id, ip) in self.resolver.take_departed_peers() {
+@@ -1121,6 +1134,12 @@ pub struct TcpBridgeStream {
+     pub remote: Option<SocketAddr>,
+ }
+ 
++/// Windfall handles mDNS and terminates TLS in its own process.
++pub enum BridgeEvent {
++    Mdns(Vec<u8>),
++    Incoming(TcpBridgeStream),
++}
++
+ impl TcpBridgeStream {
+     /// Stop sending buffered bytes on this connection when the transfer is cancelled.
+     pub fn abort_handle(&self) -> impl FnOnce() + use<> {
+diff --git a/crates/app/Cargo.toml b/crates/app/Cargo.toml
+index 0437099..f66033a 100644
+--- a/crates/app/Cargo.toml
++++ b/crates/app/Cargo.toml
+@@ -18,6 +18,8 @@ name = "windrop-ui"
+ path = "src/bin/windrop_ui.rs"
+ 
+ [dependencies]
++base64 = "=0.22.1"
++getrandom = "=0.4.3"
+ tempfile = "3"
+ radio-phy = { path = "../radio-phy" }
+ rtl8188cu-winusb = { path = "../rtl8188cu-winusb" }
+@@ -36,7 +38,7 @@ nusb = "0.2"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ smoltcp = { version = "0.12", default-features = false, features = ["std", "log", "medium-ip", "medium-ethernet", "proto-ipv6", "socket-tcp", "socket-udp", "multicast"] }
+-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
++tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "net", "io-util"] }
+ tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+ 
+ [target.'cfg(windows)'.dependencies.windows]
+diff --git a/crates/app/build.rs b/crates/app/build.rs
+index d167a34..6596005 100644
+--- a/crates/app/build.rs
++++ b/crates/app/build.rs
+@@ -23,8 +23,8 @@ fn embed_windows_resources() {
+             "cargo:warning=assets/windrop.ico not found; embedding version metadata without icon"
+         );
+     }
+-    res.set("ProductName", "WinDrop")
+-        .set("FileDescription", "WinDrop \u{2014} AirDrop-compatible file transfer for Windows")
++    res.set("ProductName", "Windfall Archer T2U (based on WinDrop)")
++        .set("FileDescription", "Windfall Archer T2U USB tools")
+         .set("LegalCopyright", "GPL-2.0-only");
+     if let Err(e) = res.compile() {
+         // A missing resource compiler must not silently produce an icon-less release binary.
+diff --git a/crates/app/src/bin/ArcherSetup.rs b/crates/app/src/bin/ArcherSetup.rs
+new file mode 100644
+index 0000000..b09545e
+--- /dev/null
++++ b/crates/app/src/bin/ArcherSetup.rs
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Windfall local build, 2026-12-14. Explicit interactive driver change only.
++#![allow(non_snake_case)]
++#[allow(dead_code)]
++#[path = "windrop_ui/dongle.rs"]
++mod dongle;
++#[allow(dead_code)]
++#[path = "windrop_ui/strings.rs"]
++mod strings;
++use dongle::{DongleEntry, DriverMode};
++use std::io::{self, IsTerminal, Write};
++use std::time::Duration;
++
++fn device() -> Result<DongleEntry, String> {
++    let mut found = dongle::scan_dongles_setupapi().into_iter().filter(|d| {
++        (d.vid, d.pid) == (0x2357, 0x011f)
++            && d.instance_id
++                .to_ascii_uppercase()
++                .starts_with("USB\\VID_2357&PID_011F\\")
++    });
++    let entry = found
++        .next()
++        .ok_or("Connect your Archer T2U (2357:011F) first.")?;
++    if found.next().is_some() || !entry.is_bindable() {
++        return Err("Expected one supported Archer T2U.".into());
++    }
++    Ok(entry)
++}
++fn change() -> Result<(), String> {
++    let d = device()?;
++    let inf = d.driver_inf.as_deref().unwrap_or("");
++    println!("TP-Link Archer T2U (2357:011F)   Current driver: {inf}");
++    let restore = match d.driver_mode {
++        DriverMode::StandardWifi if inf.eq_ignore_ascii_case("netrtwlanu.inf") => false,
++        DriverMode::WinUsb if inf.eq_ignore_ascii_case("winusb.inf") => true,
++        _ => return Err("Unexpected driver. Setup stopped.".into()),
++    };
++    if std::env::args().nth(1).as_deref() == Some("--check") {
++        println!("Read-only check passed. No changes.");
++        return Ok(());
++    }
++    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
++        return Err("Use an interactive Windows console.".into());
++    }
++    if !unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
++        return Err(
++            "Right-click ArcherSetup.exe and choose Run as administrator. No changes.".into(),
++        );
++    }
++    let word = if restore {
++        println!("Restore this Archer to Wi-Fi using the original Windows driver.");
++        "RESTORE"
++    } else {
++        println!("Switch only this Archer to Microsoft WinUSB and register its USB interface.");
++        println!(
++            "Its normal Wi-Fi will disconnect and stay unavailable until you run this tool again to restore it."
++        );
++        println!(
++            "Check that your Internet uses a different adapter. Close Windfall before switching."
++        );
++        "USB"
++    };
++    print!("Type {word} then Enter to proceed. Anything else cancels. ");
++    io::stdout().flush().ok();
++    let mut line = String::new();
++    io::stdin()
++        .read_line(&mut line)
++        .map_err(|e| e.to_string())?;
++    if line.trim() != word {
++        return Err("Cancelled. No changes.".into());
++    }
++    let check = device()?;
++    if check.instance_id != d.instance_id
++        || check.driver_mode != d.driver_mode
++        || check.driver_inf != d.driver_inf
++    {
++        return Err("Device status changed. Setup cancelled.".into());
++    }
++    let result = if restore {
++        dongle::run_restore_wifi_helper(&d.instance_id)
++    } else {
++        dongle::run_install_winusb_helper(&d.instance_id)
++    };
++    result.map_err(|code| {
++        format!(
++            "Setup returned {code}. {}",
++            strings::strings(strings::Lang::En).fmt_driver_exit_error(code.into(), restore)
++        )
++    })?;
++    for _ in 0..30 {
++        std::thread::sleep(Duration::from_millis(400));
++        let Ok(cur) = device() else { continue };
++        if cur.instance_id != d.instance_id {
++            continue;
++        }
++        if restore
++            && cur.driver_mode == DriverMode::StandardWifi
++            && cur
++                .driver_inf
++                .as_deref()
++                .is_some_and(|s| s.eq_ignore_ascii_case("netrtwlanu.inf"))
++        {
++            println!("The Archer is back on its original Wi-Fi driver.");
++            return Ok(());
++        }
++        if !restore
++            && cur.driver_mode == DriverMode::WinUsb
++            && matches!(dongle::entry_claim(&cur), Some(Ok(())))
++        {
++            println!("Archer WinUSB access confirmed. Start Windfall using the T2U launcher.");
++            return Ok(());
++        }
++    }
++    Err("Could not confirm the final state. Run the read-only check. If WinUSB is active, run this tool again to restore Wi-Fi.".into())
++}
++fn main() {
++    let result = change();
++    if let Err(e) = &result {
++        eprintln!("{e}");
++    }
++    if io::stdin().is_terminal() && std::env::args().len() == 1 {
++        println!("Press Enter to exit.");
++        let _ = io::stdin().read_line(&mut String::new());
++    }
++    if result.is_err() {
++        std::process::exit(1)
++    }
++}
+diff --git a/crates/app/src/bin/windfall-t2u.rs b/crates/app/src/bin/windfall-t2u.rs
+new file mode 100644
+index 0000000..881a89e
+--- /dev/null
++++ b/crates/app/src/bin/windfall-t2u.rs
+@@ -0,0 +1,247 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Local radio companion for Windfall. No driver installer, LAN sockets or file receiver.
++use airdrop_stack::mdns::{MdnsConfig, MdnsResponder};
++use airdrop_stack::net::{BridgeEvent, TcpBridgeStream};
++use awdl_core::SimPhy;
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++#[allow(dead_code)]
++#[path = "windrop_ui/dongle.rs"]
++mod dongle;
++#[allow(dead_code)]
++#[path = "windrop_ui/strings.rs"]
++mod strings;
++use radio_phy::RadioPhy;
++use rtl8812au_winusb::{Chip, PhyConfig, Rtl8812auPhy};
++use serde_json::{Value, json};
++use std::io::{self, BufRead, Write};
++use std::net::Ipv6Addr;
++use std::sync::mpsc::{self, Receiver};
++use std::time::Duration;
++use tokio::io::copy_bidirectional;
++use tokio::net::windows::named_pipe::ServerOptions;
++use tokio::time::timeout;
++use win_ui::SaveDir;
++use windrop::pipeline::{AskMode, Pipeline, PipelineConfig, TxGating};
++
++fn emit(msg: Value) {
++    let mut out = io::stdout().lock();
++    let _ = writeln!(out, "{msg}");
++    let _ = out.flush();
++}
++
++fn identify() -> Result<dongle::DongleEntry, String> {
++    let mut devices = dongle::scan_dongles_setupapi()
++        .into_iter()
++        .filter(|d| (d.vid, d.pid) == (0x2357, 0x011f));
++    let info = devices
++        .next()
++        .ok_or("Archer T2U 2357:011F is not connected.")?;
++    if devices.next().is_some() {
++        return Err("Connect just one Archer T2U for this test.".into());
++    }
++    if Chip::lookup(info.vid, info.pid) != Some(Chip::Rtl8821au)
++        || !info
++            .instance_id
++            .to_ascii_uppercase()
++            .starts_with("USB\\VID_2357&PID_011F\\")
++    {
++        return Err("Unexpected USB radio family.".into());
++    }
++    Ok(info)
++}
++
++fn launch(
++    phy: Box<dyn RadioPhy>,
++    mac: [u8; 6],
++    sim: bool,
++    folder: &std::path::Path,
++) -> Result<(Pipeline, Receiver<BridgeEvent>), String> {
++    let mut cfg = PipelineConfig::new(
++        mac,
++        "Windfall",
++        SaveDir::new(folder).map_err(|e| e.to_string())?,
++    );
++    cfg.ble_wakeup = false;
++    cfg.ble_advertising = false;
++    // All accepted sockets are diverted before upstream TLS and file handling.
++    // Disable the original consent handler as a second precaution.
++    let (reject, _) = tokio::sync::mpsc::channel(1);
++    cfg.ask_mode = AskMode::Channel(reject);
++    if sim {
++        cfg.tx_gating = TxGating::Always;
++    }
++    let (tx, rx) = mpsc::sync_channel(128);
++    let pipeline = Pipeline::start_bridged(phy, cfg, Some(tx)).map_err(|e| e.to_string())?;
++    Ok((pipeline, rx))
++}
++
++// A random local pipe for each connection. Only the parent learns the name via stdout.
++async fn relay(mut tcp: TcpBridgeStream, request: u64) -> io::Result<()> {
++    let mut nonce = [0u8; 16];
++    getrandom::fill(&mut nonce).map_err(|_| io::Error::other("Missing randomness"))?;
++    let name = format!("windfall-{:032x}", u128::from_le_bytes(nonce));
++    let mut pipe = ServerOptions::new()
++        .first_pipe_instance(true)
++        .reject_remote_clients(true)
++        .create(format!(r"\\.\pipe\{name}"))?;
++    emit(json!({"event":"stream","id":request,"name":name}));
++    timeout(Duration::from_secs(8), pipe.connect()).await??;
++    // Windows pipes cannot half-close. Release the pipe on remote EOF so the
++    // .NET receiver sees the end of a declined or completed AirDrop session.
++    let (mut pr, mut pw) = tokio::io::split(&mut pipe);
++    let (mut tr, mut tw) = tokio::io::split(&mut tcp);
++    tokio::select! {
++        result = tokio::io::copy(&mut pr, &mut tw) => { result?; }
++        result = tokio::io::copy(&mut tr, &mut pw) => { result?; }
++    }
++    Ok(())
++}
++
++fn outbound(p: &Pipeline, ip: Ipv6Addr, port: u16, id: u64) {
++    let rx = p.open_stream(ip, port);
++    p.runtime_handle().spawn(async move {
++        if let Ok(rx) = rx {
++            if let Ok(Ok(Ok(tcp))) = timeout(Duration::from_secs(14), rx).await {
++                if relay(tcp, id).await.is_ok() {
++                    return;
++                }
++            }
++        }
++        emit(json!({"event":"failed","id":id}));
++    });
++}
++
++// The test-only peer runs on a second in-memory radio. Its incoming TCP stream
++// is returned over a second AWDL connection to Windfall's normal consent path.
++fn simulator(peer: Pipeline, events: Receiver<BridgeEvent>, local: Ipv6Addr) {
++    let responder = MdnsResponder::new(MdnsConfig::new(
++        "Simulated-T2U",
++        "simulated",
++        peer.link_local(),
++    ));
++    while let Ok(event) = events.recv() {
++        match event {
++            BridgeEvent::Mdns(bytes) if bytes.len() > 2 && bytes[2] & 128 == 0 => {
++                peer.forward_mdns(responder.announcement())
++            }
++            BridgeEvent::Incoming(mut remote) => {
++                if let Ok(rx) = peer.open_stream(local, 8770) {
++                    peer.runtime_handle().spawn(async move {
++                        if let Ok(Ok(mut back)) = rx.await {
++                            let _ = copy_bidirectional(&mut remote, &mut back).await;
++                        }
++                    });
++                }
++            }
++            _ => {}
++        }
++        while peer.events().try_recv().is_ok() {}
++    }
++}
++
++fn run() -> Result<(), String> {
++    let mode = std::env::args().nth(1).unwrap_or_default();
++    if mode == "--probe" {
++        let d = identify()?;
++        emit(
++            json!({"event":"probe","usb":"2357:011F","family":"RTL8811AU / RTL8821AU",
++            "driver":d.driver_inf,"winusb":d.driver_mode == dongle::DriverMode::WinUsb,
++            "ready":d.driver_mode == dongle::DriverMode::WinUsb && dongle::usb_info_for(&d).is_some()}),
++        );
++        return Ok(());
++    }
++    if mode != "--t2u" && mode != "--simulate" {
++        return Err("Use --probe, --simulate or --t2u.".into());
++    }
++    let folder = tempfile::tempdir().map_err(|e| e.to_string())?;
++    let (radio, events) = if mode == "--simulate" {
++        let (a, b) = SimPhy::pair();
++        let (radio, events) = launch(Box::new(a), [2, 5, 4, 3, 2, 1], true, folder.path())?;
++        let (peer, rx) = launch(Box::new(b), [2, 6, 7, 8, 9, 1], true, folder.path())?;
++        let local = radio.link_local();
++        std::thread::spawn(move || simulator(peer, rx, local));
++        (radio, events)
++    } else {
++        let info = identify()?;
++        if info.driver_mode != dongle::DriverMode::WinUsb {
++            return Err("Archer T2U detected. It still uses its Wi-Fi driver. WinUSB is required for AirDrop.".into());
++        }
++        let info = dongle::usb_info_for(&info).ok_or("The Archer has WinUSB but cannot be accessed from this process. Check the USB connection and Windows device status.")?;
++        if !info
++            .driver()
++            .is_some_and(|s| s.eq_ignore_ascii_case("winusb"))
++        {
++            return Err("USB driver changed. Recheck the Archer.".into());
++        }
++        let phy =
++            Rtl8812auPhy::open_info(info, None, PhyConfig::default()).map_err(|e| e.to_string())?;
++        let mac = phy.mac_addr();
++        launch(Box::new(phy), mac, false, folder.path())?
++    };
++    emit(json!({"event":"ready","address":radio.link_local().to_string(),"mode":mode}));
++    let (input, commands) = mpsc::sync_channel(32);
++    std::thread::spawn(move || {
++        let mut stdin = io::stdin().lock();
++        loop {
++            let mut line = String::new();
++            if !matches!(stdin.read_line(&mut line), Ok(1..=16384)) {
++                break;
++            }
++            let Ok(v) = serde_json::from_str::<Value>(&line) else {
++                break;
++            };
++            if input.send(v).is_err() {
++                break;
++            }
++        }
++    });
++    'main: while radio.is_running() {
++        for _ in 0..32 {
++            let cmd = match commands.try_recv() {
++                Ok(v) => v,
++                Err(mpsc::TryRecvError::Empty) => break,
++                Err(mpsc::TryRecvError::Disconnected) => break 'main,
++            };
++            match cmd["op"].as_str() {
++                Some("mdns") => {
++                    if let Some(Ok(bytes)) = cmd["data"].as_str().map(|s| STANDARD.decode(s)) {
++                        radio.forward_mdns(bytes);
++                    }
++                }
++                Some("connect") => {
++                    if let (Some(id), Some(Ok(ip)), Some(Ok(port))) = (
++                        cmd["id"].as_u64(),
++                        cmd["address"].as_str().map(str::parse),
++                        cmd["port"].as_u64().map(u16::try_from),
++                    ) {
++                        if id > 0 {
++                            outbound(&radio, ip, port, id);
++                        }
++                    }
++                }
++                Some("stop") => break 'main,
++                _ => break 'main,
++            }
++        }
++        while radio.events().try_recv().is_ok() {}
++        match events.recv_timeout(Duration::from_millis(5)) {
++            Ok(BridgeEvent::Mdns(bytes)) => {
++                emit(json!({"event":"mdns","data":STANDARD.encode(bytes)}))
++            }
++            Ok(BridgeEvent::Incoming(tcp)) => {
++                radio.runtime_handle().spawn(relay(tcp, 0));
++            }
++            Err(mpsc::RecvTimeoutError::Timeout) => {}
++            Err(_) => break,
++        }
++    }
++    radio.stop().map_err(|e| e.to_string())?;
++    Ok(())
++}
++
++fn main() {
++    if let Err(msg) = run() {
++        emit(json!({"event":"error","message":msg}));
++        std::process::exit(1);
++    }
++}
+diff --git a/crates/app/src/bin/windrop_ui/dongle.rs b/crates/app/src/bin/windrop_ui/dongle.rs
+index a21899f..641b8b0 100644
+--- a/crates/app/src/bin/windrop_ui/dongle.rs
++++ b/crates/app/src/bin/windrop_ui/dongle.rs
+@@ -750,7 +750,7 @@ pub fn usb_target(entry: &DongleEntry) -> Option<(nusb::DeviceInfo, u8)> {
+     Some((info, interface))
+ }
+ 
+-fn entry_claim(entry: &DongleEntry) -> Option<Result<(), nusb::Error>> {
++pub(crate) fn entry_claim(entry: &DongleEntry) -> Option<Result<(), nusb::Error>> {
+     let (info, interface) = usb_target(entry)?;
+     Some(probe_claim(&info, interface))
+ }
+@@ -1176,7 +1176,9 @@ fn install_compatible_wifi(instance_id: &str, previous_inf: Option<&str>) -> Res
+             candidate = Some((order, drv));
+         }
+     }
+-    let Some((_, drv)) = candidate else { return Ok(false) };
++    // Windfall build: do not substitute an unrelated network driver on restore.
++    let Some(((other, ..), drv)) = candidate else { return Ok(false) };
++    if other && previous_inf.is_some() { return Ok(false); }
+     let mut reboot = BOOL::default();
+     unsafe { DiInstallDevice(None, set.0, &dev, Some(&drv), DIINSTALLDEVICE_FLAGS(0), Some(&mut reboot)) }
+         .map_err(|_| helper_exit::WIFI_DRIVER_FAILED as u8)?;
+@@ -1195,7 +1197,7 @@ pub fn run_restore_wifi_helper(instance_id: &str) -> Result<(), u8> {
+     {
+         return Err(helper_exit::DEVICE_OPEN_FAILED as u8);
+     }
+-    restore_wifi_binding(instance_id, None)
++    restore_wifi_binding(instance_id, Some("netrtwlanu.inf"))
+ }
+ 
+ #[cfg(windows)]
+@@ -1206,8 +1208,8 @@ fn restore_wifi_binding(instance_id: &str, previous_inf: Option<&str>) -> Result
+         Err(code) if code == helper_exit::DEVICE_OPEN_FAILED as u8 => {}
+         Err(code) => return Err(code),
+     }
+-    run_pnputil(&["/scan-devices"], helper_exit::DEVICE_RESCAN_FAILED)?;
+-    if install_compatible_wifi(instance_id, previous_inf)? { Ok(()) } else { Err(helper_exit::WIFI_DRIVER_FAILED as u8) }
++    // No system-wide device rescan in the Windfall build.
++    Err(helper_exit::WIFI_DRIVER_FAILED as u8)
+ }
+ 
+ /// Zadig 창 없이 무창(Silent)으로 지원되는 동글에 WinUSB 드라이버를 원클릭 설치한다.
+diff --git a/crates/app/src/pipeline.rs b/crates/app/src/pipeline.rs
+index e5d9922..99c04bc 100644
+--- a/crates/app/src/pipeline.rs
++++ b/crates/app/src/pipeline.rs
+@@ -486,6 +486,7 @@ struct RadioControls {
+ }
+ 
+ enum EngineCommand {
++    Mdns(Vec<u8>),
+     NudgePeer,
+     Connect {
+         ip: Ipv6Addr,
+@@ -542,7 +543,12 @@ pub struct Pipeline {
+ }
+ 
+ impl Pipeline {
+-    pub fn start(mut phy: Box<dyn RadioPhy>, config: PipelineConfig) -> Result<Self, PipelineError> {
++    pub fn start(phy: Box<dyn RadioPhy>, config: PipelineConfig) -> Result<Self, PipelineError> {
++        Self::start_bridged(phy, config, None)
++    }
++
++    pub fn start_bridged(mut phy: Box<dyn RadioPhy>, config: PipelineConfig,
++        bridge: Option<SyncSender<airdrop_stack::net::BridgeEvent>>) -> Result<Self, PipelineError> {
+         let caps = phy.capabilities();
+         let initial_channel = if caps.supports_5ghz { 149 } else { AWDL_CHANNEL };
+         let initial_width = if initial_channel > 14 { caps.max_width } else { ChannelWidth::Bw20 };
+@@ -566,7 +572,9 @@ impl Pipeline {
+             .build()?;
+         let (events_tx, events) = mpsc::sync_channel(PIPELINE_EVENT_CAPACITY);
+         let (cmd_tx, cmd_rx) = mpsc::sync_channel(ENGINE_COMMAND_CAPACITY);
+-        runtime.spawn_blocking(|| client::sweep_stale_spools(Duration::from_secs(3600)));
++        if bridge.is_none() {
++            runtime.spawn_blocking(|| client::sweep_stale_spools(Duration::from_secs(3600)));
++        }
+         runtime.spawn(ask_loop(ask_rx, config.ask_mode.clone(), events_tx.clone()));
+         let inbound_upload = Arc::new(AtomicBool::new(false));
+         let upload_failed = Arc::new(AtomicBool::new(false));
+@@ -578,11 +586,13 @@ impl Pipeline {
+         let mut stack = NetStack::new(net, smol_now(epoch));
+         let link_local = stack.link_local();
+         let sender_id = instance_id(config.mac);
+-        stack.set_mdns_responder(MdnsResponder::new(MdnsConfig::new(
+-            sender_id.clone(),
+-            config.hostname.clone(),
+-            link_local,
+-        )));
++        if bridge.is_some() {
++            stack.bridge = bridge;
++        } else {
++            stack.set_mdns_responder(MdnsResponder::new(MdnsConfig::new(
++                sender_id.clone(), config.hostname.clone(), link_local,
++            )));
++        }
+ 
+         let sender_identity = SenderIdentity {
+             sender_id,
+@@ -862,6 +872,23 @@ impl Pipeline {
+         self.link_local
+     }
+ 
++    pub fn forward_mdns(&self, packet: Vec<u8>) {
++        if (12..=9000).contains(&packet.len()) {
++            let _ = self.cmd_tx.try_send(EngineCommand::Mdns(packet));
++        }
++    }
++
++    pub fn open_stream(&self, ip: Ipv6Addr, port: u16)
++        -> Result<tokio::sync::oneshot::Receiver<std::io::Result<TcpBridgeStream>>, String> {
++        if !ip.is_unicast_link_local() || ip == self.link_local || port == 0 {
++            return Err("Invalid AWDL destination".to_string());
++        }
++        let (reply, result) = tokio::sync::oneshot::channel();
++        self.cmd_tx.try_send(EngineCommand::Connect { ip, port, reply })
++            .map_err(|_| "Radio queue is unavailable".to_string())?;
++        Ok(result)
++    }
++
+     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+         self.runtime.as_ref().expect("런타임").handle().clone()
+     }
+@@ -1794,6 +1821,7 @@ impl AwdlEngine {
+         for _ in 0..ENGINE_COMMAND_CAPACITY {
+             let Ok(cmd) = self.cmd_rx.try_recv() else { break };
+             match cmd {
++                EngineCommand::Mdns(data) => self.stack.queue_mdns_multicast(&data),
+                 EngineCommand::NudgePeer => {
+                     self.extend_awake(now);
+                     self.stack.send_mdns_query();

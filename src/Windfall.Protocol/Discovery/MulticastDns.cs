@@ -47,10 +47,25 @@ public sealed class MulticastDns : IAsyncDisposable
     /// </summary>
     public IReadOnlyList<string> InterfaceNames => _interfaceNames;
 
-    public void Start()
+    private AwdlLink? _link;
+
+    public void Start() => Start(null);
+
+    internal void Start(AwdlLink? link)
     {
+        if (link is not null)
+        {
+            _link = link;
+            // Wintun can omit the multicast capability flag. Try the real join and
+            // surface its error. No other adapter may substitute for this link.
+            TryJoin(AddressFamily.InterNetworkV6, link.Index, AwdlLink.InterfaceName);
+            return;
+        }
+
         foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
         {
+            if (nic.Name.Equals(AwdlLink.InterfaceName, StringComparison.OrdinalIgnoreCase)
+                && OperatingSystem.IsWindows()) continue;
             if (nic.OperationalStatus != OperationalStatus.Up) continue;
             if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
             if (!nic.SupportsMulticast) continue;
@@ -86,6 +101,10 @@ public sealed class MulticastDns : IAsyncDisposable
                 socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership,
                     new IPv6MulticastOption(Ipv6Group, interfaceIndex));
                 socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface, interfaceIndex);
+                if (_link is not null)
+                {
+                    socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastTimeToLive, 255);
+                }
             }
             else
             {
@@ -108,12 +127,13 @@ public sealed class MulticastDns : IAsyncDisposable
             _interfaceNames.Add($"{name}/{(family == AddressFamily.InterNetworkV6 ? "IPv6" : "IPv4")}");
             _readers.Add(Task.Run(() => ReadLoopAsync(socket, family, _stopping.Token)));
         }
-        catch (SocketException)
+        catch (Exception error)
         {
             // An interface can refuse the join (disconnected mid-enumeration, or a
             // virtual adapter that claims multicast support it does not have). Skipping
             // it is right; failing startup because one adapter is odd is not.
             socket?.Dispose();
+            if (_link is not null || error is not SocketException) throw;
         }
     }
 
@@ -133,8 +153,17 @@ public sealed class MulticastDns : IAsyncDisposable
                 result = await socket.ReceiveMessageFromAsync(buffer, SocketFlags.None, any, ct);
             }
             catch (OperationCanceledException) { return; }
-            catch (SocketException) { continue; }
+            catch (SocketException)
+            {
+                if (ct.IsCancellationRequested) return;
+                // A removed tunnel may cause repeat synchronous receive errors.
+                await Task.Delay(100);
+                continue;
+            }
             catch (ObjectDisposedException) { return; }
+
+            if (_link is not null && !_link.Accepts(((IPEndPoint)result.RemoteEndPoint).Address,
+                result.PacketInformation.Interface)) continue;
 
             DnsMessage message;
 
@@ -165,15 +194,15 @@ public sealed class MulticastDns : IAsyncDisposable
         {
             Socket socket = _sockets[i];
 
-            var destination = socket.AddressFamily == AddressFamily.InterNetworkV6
+            var destination = _link?.MulticastEndpoint ?? (socket.AddressFamily == AddressFamily.InterNetworkV6
                 ? new IPEndPoint(Ipv6Group, Port)
-                : new IPEndPoint(Ipv4Group, Port);
+                : new IPEndPoint(Ipv4Group, Port));
 
             try
             {
                 await socket.SendToAsync(payload, SocketFlags.None, destination, ct);
             }
-            catch (SocketException)
+            catch (SocketException) when (_link is null)
             {
                 // One interface going away mid-send must not stop the others.
             }

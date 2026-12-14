@@ -35,7 +35,14 @@ public partial class MainWindow : Window
     // One sheet, so one prompt at a time even when transfers overlap.
     private readonly SemaphoreSlim _consentGate = new(1, 1);
 
-    private InfraWifiTransport? _transport;
+    private IAirDropTransport? _transport;
+    private IAsyncDisposable? _advertisement;
+    private Task _startup = Task.CompletedTask;
+    private bool _closing;
+    private bool _canClose;
+    private bool _pulsing;
+    private WindowsRadio? _radio;
+    private Task? _stopping;
     private X509Certificate2? _certificate;
     private TaskCompletionSource<bool>? _pendingConsent;
     private string _downloadDirectory = "";
@@ -71,8 +78,8 @@ public partial class MainWindow : Window
             _dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
         };
 
-        Loaded += OnLoaded;
-        Closed += (_, _) => _shutdown.Cancel();
+        Loaded += (_, _) => _startup = StartAsync();
+        Closing += OnClosingWindow;
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -83,7 +90,57 @@ public partial class MainWindow : Window
 
     private int PixelsFor(double box) => (int)Math.Ceiling(box * _dpiScale);
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    private async void OnClosingWindow(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (_canClose) return;
+        e.Cancel = true;
+        if (_closing) return;
+        _closing = true;
+        _shutdown.Cancel();
+        DiscoverabilityText.Text = "Stopping…";
+        await Task.Yield();
+        try
+        {
+            await _startup;
+            await StopNetworkAsync();
+        }
+        finally
+        {
+            _canClose = true;
+            Close();
+        }
+    }
+
+    private Task StopNetworkAsync() => _stopping ??= StopCoreAsync();
+
+    private async Task StopCoreAsync()
+    {
+        _shutdown.Cancel();
+        var advertisement = Interlocked.Exchange(ref _advertisement, null);
+        var transport = Interlocked.Exchange(ref _transport, null);
+        try
+        {
+            try { if (advertisement is not null) await advertisement.DisposeAsync(); }
+            finally { if (transport is not null) await transport.DisposeAsync(); }
+        }
+        catch (Exception ex) { SetStatus($"Network shutdown error — {ex.Message}"); }
+        finally
+        {
+            _certificate?.Dispose();
+            _certificate = null;
+            if (_radio is not null)
+            {
+                try { await _radio.DisposeAsync(); }
+                catch (Exception)
+                {
+                    MessageBox.Show(this, "Could not confirm radio shutdown. Check Wi-Fi and use the radio provider’s recovery tool if needed.",
+                        "Check your connection", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+        }
+    }
+
+    private async Task StartAsync()
     {
         StartSceneMotion();
 
@@ -93,34 +150,85 @@ public partial class MainWindow : Window
         _downloadDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Windfall");
 
-        Directory.CreateDirectory(_downloadDirectory);
-
-        // Paths on the command line are a selection. That is how both dropping files onto
-        // the exe and Explorer's "Send to" hand them over.
         string[] launched = Environment.GetCommandLineArgs().Skip(1).ToArray();
+        bool startRadio = launched.FirstOrDefault()?.Equals("--radio", StringComparison.OrdinalIgnoreCase) == true;
+        bool usb = launched.FirstOrDefault()?.Equals("--t2u", StringComparison.OrdinalIgnoreCase) == true;
+        bool awdl = usb || startRadio || launched.FirstOrDefault()?.Equals("--awdl", StringComparison.OrdinalIgnoreCase) == true;
+        if (awdl) launched = launched[1..];
         if (launched.Length > 0) SetFiles(launched);
 
         try
         {
+            if (startRadio)
+            {
+                if (MessageBox.Show(this,
+                        "Start a temporary AirDrop session using an installed NekoDrop service? " +
+                        "On-Demand mode can disconnect Wi-Fi for as long as Windfall stays open. " +
+                        "Close Windfall to request Wi-Fi back. Save any online work first.",
+                        "Start the AirDrop radio?", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                        MessageBoxResult.No) != MessageBoxResult.Yes)
+                {
+                    Close();
+                    return;
+                }
+                DiscoverabilityText.Text = "Waiting for the AirDrop radio…";
+                _radio = new WindowsRadio();
+                await _radio.StartAsync(_shutdown.Token);
+            }
+            _transport = usb ? new T2uTransport() : awdl ? InfraWifiTransport.OnAwdl() : new InfraWifiTransport();
+            Directory.CreateDirectory(_downloadDirectory);
             _certificate = AirDropCertificate.CreateSelfSigned(Environment.MachineName);
-            _transport = new InfraWifiTransport();
 
             var flags = AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
             string instance = $"{Environment.MachineName}-{Guid.NewGuid().ToString("N")[..6]}";
             var record = new AirDropServiceRecord(instance, AirDropServiceRecord.DefaultPort, flags);
 
-            await _transport.AdvertiseAsync(record, _shutdown.Token);
+            _advertisement = await _transport.AdvertiseAsync(record, _shutdown.Token);
 
-            _ = BrowseLoopAsync(_shutdown.Token);
+            DiscoverabilityText.Text = usb ? "AirDrop · Archer T2U" : awdl ? "AirDrop · awdl0" : "Local network only";
+            if (awdl)
+            {
+                DiscoveryHint.Text = "On iPhone, open Share → AirDrop to send. To receive, choose Everyone for 10 Minutes.";
+                if (_files.Count > 0) _ = WakeNearbyAsync();
+            }
             _ = ReceiveLoopAsync(record, flags, _shutdown.Token);
-
-            DiscoverabilityText.Text = "Visible to everyone nearby";
+            if (!_shutdown.IsCancellationRequested) _ = BrowseLoopAsync(_shutdown.Token);
+            if (_radio is not null && !_shutdown.IsCancellationRequested) _ = WatchRadioAsync(_radio);
         }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
+        catch (OperationCanceledException) { await NetworkFailedAsync(new IOException("Radio startup timed out.")); }
         catch (Exception ex)
         {
-            DiscoverabilityText.Text = "Not discoverable";
-            SetStatus($"Could not start: {ex.Message}");
+            await NetworkFailedAsync(ex);
         }
+    }
+
+    private async Task WatchRadioAsync(WindowsRadio radio)
+    {
+        try { await radio.MaintainAsync(_shutdown.Token); }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
+        catch (Exception) { await NetworkFailedAsync(new IOException("Lost the Windows radio service.")); }
+    }
+
+    private async Task NetworkFailedAsync(Exception ex)
+    {
+        if (_shutdown.IsCancellationRequested) return;
+        _peers.Clear();
+        DiscoverabilityText.Text = "Not discoverable";
+        DiscoveryHeading.Text = "Discovery stopped";
+        DiscoveryHint.Text = PeerText.Printable(ex.Message);
+        await StopNetworkAsync();
+    }
+
+    private async Task WakeNearbyAsync()
+    {
+        if (_pulsing || _shutdown.IsCancellationRequested || _advertisement is null
+            || _transport?.CanReachAppleDevices != true) return;
+        _pulsing = true;
+        try { await BluetoothWake.PulseAsync(_shutdown.Token); }
+        catch (OperationCanceledException) { }
+        catch (Exception) { SetStatus("Bluetooth wake unavailable. Open AirDrop on iPhone."); }
+        finally { _pulsing = false; }
     }
 
     // ---- scene -------------------------------------------------------------
@@ -217,7 +325,7 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            await Dispatcher.InvokeAsync(() => SetStatus($"Discovery stopped: {ex.Message}"));
+            await NetworkFailedAsync(ex);
         }
     }
 
@@ -243,6 +351,7 @@ public partial class MainWindow : Window
             }
         }
         catch (OperationCanceledException) { }
+        catch (Exception ex) { await NetworkFailedAsync(ex); }
     }
 
     private async Task ServeAsync(AirDropReceiver receiver, Stream raw, CancellationToken ct)
@@ -513,6 +622,7 @@ public partial class MainWindow : Window
 
         _files.Clear();
         _files.AddRange(files);
+        if (_files.Count > 0) _ = WakeNearbyAsync();
 
         int selection = ++_selection;
 

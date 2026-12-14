@@ -6,15 +6,14 @@ using Windfall.Protocol;
 using Windfall.Protocol.Discovery;
 using Windfall.Protocol.Tls;
 
-// Windfall CLI. Two commands, both over the infrastructure-Wi-Fi transport:
+// Windfall CLI. LAN by default, --awdl for an active local radio, --bridge for a relay.
 //
 //   receive [--dir <path>]   advertise over mDNS and accept transfers
 //   send <file> [file...]    browse for a peer, ask, and upload
 //   browse                   list peers and stop
 //
 // This reaches another Windfall instance, opendrop, or a Mac running with
-// BrowseAllInterfaces enabled. It does NOT reach an iPhone: iOS binds AirDrop's browser
-// to awdl0, which Windows cannot join. See docs/adr-001-transport-selection.md.
+// BrowseAllInterfaces enabled. iPhones require an AWDL provider.
 
 if (args.Length == 0)
 {
@@ -27,6 +26,31 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; stopping.Cancel(); };
 
 try
 {
+    bool useAwdl = args.Contains("--awdl", StringComparer.OrdinalIgnoreCase);
+    if (args.Contains("--t2u", StringComparer.OrdinalIgnoreCase) && (useAwdl ||
+        args.Contains("--bridge", StringComparer.OrdinalIgnoreCase) || args.Contains("--yes", StringComparer.OrdinalIgnoreCase)))
+        throw new ArgumentException("Use --t2u alone and confirm each incoming AirDrop.");
+    if (useAwdl && (args.Contains("--bridge", StringComparer.OrdinalIgnoreCase)
+                    || args.Contains("--yes", StringComparer.OrdinalIgnoreCase)))
+        throw new ArgumentException("Use --awdl without --bridge or --yes. Confirm each incoming AirDrop.");
+    if (args[0].Equals("check-awdl", StringComparison.OrdinalIgnoreCase))
+    {
+        Console.WriteLine(InfraWifiTransport.CheckAwdl());
+        return 0;
+    }
+    if (args[0].Equals("radio-stop", StringComparison.OrdinalIgnoreCase))
+    {
+        if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("Radio control requires Windows.");
+        Console.WriteLine("This ends the provider's On-Demand session, including any active transfer.");
+        Console.Write("Type STOP to request Wi-Fi back, or press Enter to cancel. ");
+        if (Console.ReadLine() != "STOP") return 1;
+        await using var radio = new WindowsRadio();
+        try { await radio.ReleaseAsync(); }
+        catch (OperationCanceledException) { throw new IOException("The radio service did not confirm shutdown."); }
+        Console.WriteLine("The service reports the radio is off. Check Wi-Fi connectivity separately.");
+        return 0;
+    }
+
     return args[0].ToLowerInvariant() switch
     {
         "receive" => await ReceiveAsync(args, stopping.Token),
@@ -39,6 +63,11 @@ catch (OperationCanceledException)
 {
     Console.WriteLine("\nStopped.");
     return 0;
+}
+catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+{
+    Console.Error.WriteLine(PeerText.Printable(ex.Message));
+    return 1;
 }
 catch (Exception ex)
 {
@@ -60,15 +89,17 @@ static int PrintUsage()
           windfall receive [--dir <path>] [--port <n>] [--flags <hex>] [--yes] [--no-early-ask]
           windfall send [--to <name>| --peer <host>] [--icon <image>] <file> [file...]
           windfall browse                   list nearby peers
+          windfall check-awdl               inspect the local AirDrop link without sending anything
+          windfall radio-stop               request an On-Demand radio shutdown (Windows)
 
+        Add --awdl to receive, send or browse on a running awdl0 interface only.
+        Add --t2u to use the dedicated Archer USB radio with WinUSB.
         Add --bridge <host> to any command to use a Linux box running OWL as the radio.
 
         On an ordinary network, reaches another Windfall instance, opendrop, or a Mac with
         `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`.
 
-        An iPhone only looks for AirDrop on awdl0, a link layer Windows cannot join.
-        It is reachable from Linux running OWL, directly or through --bridge.
-        See docs/adr-001-transport-selection.md.
+        Ordinary Windows Wi-Fi cannot discover iPhones. See docs/windows-awdl.md.
         """);
 
     return 1;
@@ -81,6 +112,7 @@ static async Task<int> ReceiveAsync(string[] args, CancellationToken ct)
 
     bool autoAccept = args.Contains("--yes", StringComparer.OrdinalIgnoreCase);
 
+    await using IAirDropTransport transport = CreateTransport(args);
     Directory.CreateDirectory(directory);
 
     // --flags overrides what the TXT record advertises, so a session can test what iOS does
@@ -120,8 +152,6 @@ static async Task<int> ReceiveAsync(string[] args, CancellationToken ct)
         EarlyAskReply = earlyAsk,
         Log = line => Console.WriteLine(ConsoleText.LogLine(DateTime.Now, line)),
     });
-
-    await using IAirDropTransport transport = CreateTransport(args);
 
     // --port lets a second receiver share the machine with the app, which already holds
     // 8770. The SRV record carries the port, so browsers find it wherever it listens.
@@ -229,7 +259,9 @@ static async Task<int> BrowseAsync(string[] args, CancellationToken ct)
     Console.WriteLine($"\n{found} peer(s).");
 
     if (found == 0)
-        Console.WriteLine("No peers. An iPhone will never appear here - see docs/adr-001-transport-selection.md.");
+        Console.WriteLine(transport.CanReachAppleDevices
+            ? "No peers. Check the radio and select Everyone for 10 Minutes on the unlocked iPhone."
+            : "No peers. On Windows, iPhone discovery requires --awdl with an active provider or --bridge.");
 
     return 0;
 }
@@ -319,6 +351,9 @@ static async Task<int> SendAsync(string[] args, CancellationToken ct)
 
     if (peerHost is not null)
     {
+        if ((transport is InfraWifiTransport { CanReachAppleDevices: true } || transport is T2uTransport)
+            && (!IPAddress.TryParse(peerHost, out var address) || !address.IsIPv6LinkLocal))
+            throw new ArgumentException("With --awdl or --t2u, --peer requires a link-local IPv6 literal.");
         // Skip discovery entirely. Useful whenever multicast cannot reach the peer - a
         // WSL NAT boundary, a router that drops mDNS - since the app-layer protocol is
         // what this is meant to exercise, not our mDNS implementation.
@@ -421,13 +456,14 @@ static async Task<int> SendAsync(string[] args, CancellationToken ct)
 
 
 /// <summary>
-/// Picks the transport. Without --bridge we drive the local radio over mDNS, which
-/// reaches other Windfall instances, opendrop and a Mac with BrowseAllInterfaces. With
-/// it, a Linux box running OWL lends us its AWDL interface — the only route to an
-/// iPhone, and the only one that has never been tested against a real device.
+/// Select exactly one path. An explicit AWDL request must never fall back to the LAN.
 /// </summary>
 static IAirDropTransport CreateTransport(string[] args)
 {
+    if (args.Contains("--t2u", StringComparer.OrdinalIgnoreCase)) return new T2uTransport();
+    if (args.Contains("--awdl", StringComparer.OrdinalIgnoreCase))
+        return InfraWifiTransport.OnAwdl();
+
     string? bridge = ArgumentValue(args, "--bridge");
 
     if (bridge is null) return new InfraWifiTransport();
