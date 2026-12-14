@@ -26,7 +26,7 @@ dotnet test WinDrop.Linux.slnf
 | [`main`](https://github.com/UvejsGj/Windfall/tree/main) | Core protocol, Windows app and CLI | Ordinary Windows Wi-Fi supports LAN peers. Native iPhone discovery needs an AWDL radio. |
 | `linux` (this branch) | AirDrop with Linux and OWL | Real iPhone → Linux transfers succeeded intermittently. The reverse direction is unverified. |
 | [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | QR code and Safari over a trusted local network | A real iPhone sent and received files through the browser. |
-| [`codex/archer-t2u`](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | Simulated transfers passed. A real iPhone test is pending. |
+| [`codex/archer-t2u`](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | One iPhone photo reached Windows with the Archer. |
 
 ## Status
 
@@ -39,7 +39,7 @@ dotnet test WinDrop.Linux.slnf
 | 4. Discover → Ask → Upload state machine | **done** — verified against opendrop, an independent implementation |
 | 5. DVZip compression + CPIO `newc` archive | **done** — CPIO checked against bsdtar/libarchive |
 | 6. Reaching an iPhone | **working, slowly and intermittently** — real iPhones on iOS 26.6, 27.0 and 27.0.1 have AirDropped files to Windfall, arriving intact. Over Linux + OWL, at 12–27 KB/s and roughly one transfer in three in recent sessions, on the hardware tested. See [where it stands](#where-it-stands-with-an-iphone) |
-| 7. Windows AirDrop | Experimental work continues on [a separate branch](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u). See [Windows, pending](#windows-pending). |
+| 7. Windows AirDrop | Experimental work continues on [a separate branch](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u). See [Windows radio support](#windows-radio-support). |
 
 Run `dotnet test WinDrop.Linux.slnf` for the Linux test suite.
 
@@ -69,7 +69,7 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 | AirDrop from Windfall → iPhone | **untested**. The sender is proven only against opendrop |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) needs a live iPhone test. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
+| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) received a photo from an iPhone through the Archer. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the
@@ -255,7 +255,7 @@ iPhone has not been tried yet.
 network and reach another Windfall instance, opendrop, or a Mac started with
 `defaults write com.apple.NetworkBrowser BrowseAllInterfaces -bool true`.
 
-## Windows, pending
+## Windows radio support
 
 Everything above the radio runs on Windows today: the desktop app, and the same three
 commands.
@@ -271,7 +271,7 @@ dotnet run --project src\WinDrop.Cli -- browse
 These commands use ordinary networking. This branch also includes the Linux
 bridge below. For the separate Windows radio experiments, see the
 [Archer T2U branch](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u). That branch also supports an existing
-Windows AWDL interface. Both Windows paths still need a real iPhone test.
+Windows AWDL interface. The separate awdl0 path still needs an iPhone test.
 
 ### Bridge transport
 
