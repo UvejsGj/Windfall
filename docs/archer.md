@@ -3,7 +3,7 @@
 On 14 December 2026 a tester sent one photo through **Share → AirDrop**
 on an iPhone and confirmed it arrived on Windows. The inbox gained one
 file. We did not inspect the private photo or compare its bytes.
-The [README](../README.md#archer-t2u-on-windows) covers the test setup.
+The [technical guide](technical-guide.md#archer-t2u-on-windows) covers the test setup.
 
 On 15 December 2026, Preview 4 found the iPhone but waited without an alert
 appearing on the phone. With Preview 5, the tester received the file on the
@@ -52,14 +52,14 @@ The usual launcher displays results without writing a log.
 
 ## Start without changing the driver
 
-Run the [build and simulation](../README.md#run-the-simulation-first) first.
+Run the [build and simulation](technical-guide.md#run-the-simulation-first) first.
 The two virtual radios communicate in memory. The second test uses a separate
 Rust AirDrop implementation. It accepts files only on the simulated link and
 sends the saved copies back over a new TLS connection. These tests bypass
 real radio timing, USB initialization, Bluetooth and the iPhone.
 
 For repeat testing, run **Test 10 round trips.cmd** or append
-`--rounds 10` to the UsbCheck command in the README. The first three checks
+`--rounds 10` to the UsbCheck command in the technical guide. The first three checks
 cover an interrupted transfer, a decline and a single file. The next ten
 send two files each way on one running pair of simulated radios. UsbCheck
 compares the returned names and bytes, stopping at the first failure.
