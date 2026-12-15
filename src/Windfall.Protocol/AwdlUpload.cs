@@ -15,6 +15,7 @@ public sealed class AwdlUpload : IAsyncDisposable
     private readonly string _host;
     private readonly string _transferId = Guid.NewGuid().ToString("D").ToUpperInvariant();
     public long Length => _spool.Length;
+    public long FileBytes { get; private init; }
 
     private AwdlUpload(FileStream spool, AirDropOutgoingFile[] files, AirDropPeer peer)
     {
@@ -39,6 +40,7 @@ public sealed class AwdlUpload : IAsyncDisposable
         {
             await using var encoder = new DvZipWriteStream(spool, 128 * 1024);
             var archive = new CpioWriter(encoder, odc: true);
+            long fileBytes = 0;
             await archive.WriteDirectoryAsync(".", ct);
             foreach (var selection in selected)
             {
@@ -53,6 +55,7 @@ public sealed class AwdlUpload : IAsyncDisposable
                         continue;
                     }
                     await using var source = File.OpenRead(member.LocalPath!);
+                    fileBytes += source.Length;
                     await archive.WriteFileAsync(member.BomPath, source, source.Length,
                         modified: File.GetLastWriteTimeUtc(member.LocalPath!), ct: ct);
                 }
@@ -60,7 +63,7 @@ public sealed class AwdlUpload : IAsyncDisposable
             await archive.CompleteAsync(ct);
             await encoder.CompleteAsync(ct);
             spool.Position = 0;
-            return new AwdlUpload(spool, selected, peer);
+            return new AwdlUpload(spool, selected, peer) { FileBytes = fileBytes };
         }
         catch
         {

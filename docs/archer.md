@@ -24,7 +24,31 @@ ten selected 100-byte files arrived on the iPhone in one Windows session.
 Windows received ten individual returns. Five were copies of one earlier
 test file and five were files 06–10. All ten SHA-256 hashes matched their
 respective originals, covering six distinct files. This run measured small
-transfers on one setup. Larger files and other adapters need separate tests.
+transfers on one setup. Other adapters still need separate tests.
+
+## Measuring transfer speed
+
+Close other copies of Windfall first. Run **Measure speed.cmd** from the
+extracted Preview 8 folder, or start `Windfall.exe --t2u --measure` from a
+writable working directory. The app creates a fresh `Windfall-speed-*.csv`
+there. It records completed transfers only, with direction, item count,
+file bytes, encoded body bytes and durations in milliseconds. It omits file
+names, contents and device identifiers. Close Windfall to stop recording.
+The usual launcher displays results without writing a log.
+
+- **Sending** starts after the iPhone accepts and ends when Windfall reads
+  the successful upload response. Preparation, discovery and approval
+  time are excluded.
+- **Receiving** measures from the start of the approved upload read until
+  the files are saved. The log separately records how long the upload
+  waited for consent. Data buffered during this wait can inflate the
+  apparent receive speed, especially for small files.
+- **MB/s** uses original file bytes divided by elapsed seconds and
+  1,000,000. Compression can make this differ from the encoded body rate.
+  Empty or sub-100 ms transfers get no speed estimate in the app.
+- For a repeatable comparison, send an incompressible ZIP, return the exact
+  file from Files on the iPhone, and compare both SHA-256 hashes. Record
+  failures separately. Repeat with the same devices and distance.
 
 ## Start without changing the driver
 

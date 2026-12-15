@@ -601,6 +601,9 @@ public class AirDropFlowTests : IDisposable
         AirDropTransferResult? result = await h.ServerTask.WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.Equal(payload.Length, result!.TotalBytes);
+        Assert.True(result.BodyBytes > 0);
+        Assert.True(result.ReadDuration > TimeSpan.Zero);
+        Assert.True(result.ConsentWaitDuringUpload >= TimeSpan.Zero);
         Assert.Equal(payload, await File.ReadAllBytesAsync(Path.Combine(_downloadDir, "big.bin")));
     }
 

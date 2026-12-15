@@ -13,7 +13,12 @@ Two additional Preview 5 round trips matched byte for byte before the
 third send failed. Tests used a dedicated TP-Link Archer T2U with WinUSB
 alongside Intel Wi-Fi. No iPhone app or Linux bridge was needed.
 
-**Preview 7** refreshes the phone's address and port when you select a
+**Preview 8** adds transfer timing. The Windows app reports the duration
+and average speed of completed transfers. For a local CSV, run **Measure
+speed.cmd** from an extracted, writable folder. See the [measurement
+guide](docs/archer.md#measuring-transfer-speed) for the timing boundaries.
+
+Windfall refreshes the phone's address and port when you select a
 file or press **F5**. It retries refused connections before the offer,
 keeps the receiver certificate check across confirmation, and frees
 completed connections when the radio runs out of slots. Always check the
@@ -24,14 +29,14 @@ ten selected 100-byte files arrived on the iPhone in one Windows session.
 Windows received ten individual returns. Five were copies of one earlier
 test file and five were files 06–10. All ten SHA-256 hashes matched their
 respective originals, covering six distinct files. This run measured small
-transfers on one setup. Larger files and other adapters need separate tests.
+transfers on one setup. Other adapters still need separate tests.
 
 | What we checked | Result |
 |---|---|
 | TP-Link Archer T2U, USB ID `2357:011F` | Windows switched the dedicated adapter to WinUSB. Host-side transmit and receive calibration passed. |
 | Two simulated radios | A dropped upload left no files. A decline and a fresh 65,537-byte transfer both worked on the same simulated link. |
 | Independent software endpoints | Preview 7 completed 50 consecutive simulated round trips. Each sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
-| Windfall automated tests | 337 protocol tests and 10 Windows app tests passed. The Rust radio suites passed 206 tests and skipped one hardware test. |
+| Windfall automated tests | 337 protocol tests and 13 Windows app tests passed. The Rust radio suites passed 206 tests and skipped one hardware test. |
 | Physical Archer with WinUSB and an iPhone | The Windows inbox gained a photo. The tester verified the contents of the text file sent back to the phone. |
 
 [Try the simulation](#archer-t2u-on-windows) · [Use an existing AWDL interface](docs/windows-awdl.md) · [Use Safari for transfers now](https://github.com/UvejsGj/Windfall/tree/phone-page)

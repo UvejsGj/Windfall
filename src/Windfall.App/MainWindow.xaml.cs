@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography.X509Certificates;
 using System.Windows;
@@ -54,6 +55,7 @@ public partial class MainWindow : Window
     private X509Certificate2? _certificate;
     private TaskCompletionSource<bool>? _pendingConsent;
     private string _downloadDirectory = "";
+    private StreamWriter? _measurements;
 
     // Bumped on every new selection. Previews are slow and arrive late; one that belongs
     // to a selection the user has already replaced is dropped rather than shown.
@@ -90,6 +92,7 @@ public partial class MainWindow : Window
         App.ThemeChanged += onTheme;
 
         Closed += (_, _) => App.ThemeChanged -= onTheme;
+        Closed += (_, _) => { _measurements?.Dispose(); _measurements = null; };
         Loaded += (_, _) => _startup = StartAsync();
         Closing += OnClosingWindow;
     }
@@ -165,10 +168,13 @@ public partial class MainWindow : Window
         bool usb = launched.FirstOrDefault()?.Equals("--t2u", StringComparison.OrdinalIgnoreCase) == true;
         bool awdl = usb || startRadio || launched.FirstOrDefault()?.Equals("--awdl", StringComparison.OrdinalIgnoreCase) == true;
         if (awdl) launched = launched[1..];
+        bool measure = usb && launched.FirstOrDefault() == "--measure";
+        if (measure) launched = launched[1..];
         if (launched.Length > 0) SetFiles(launched);
 
         try
         {
+            if (measure) _measurements = TransferSpeed.CreateLog();
             if (startRadio)
             {
                 if (MessageBox.Show(this,
@@ -437,8 +443,10 @@ public partial class MainWindow : Window
 
             if (result is not null)
             {
-                await Dispatcher.InvokeAsync(() =>
-                    SetStatus($"Saved {Items(result.Files.Count)} to Downloads › Windfall"));
+                await Dispatcher.InvokeAsync(() => ShowTransfer(
+                    $"Saved {Items(result.Files.Count)} to Downloads › Windfall",
+                    new(false, result.Files.Count, result.TotalBytes, result.BodyBytes,
+                        result.ReadDuration, result.ConsentWaitDuringUpload)));
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -671,12 +679,17 @@ public partial class MainWindow : Window
                 peer.Status = $"{peer.Progress * 100:0}%";
             });
 
+            long started = Stopwatch.GetTimestamp();
             await session.UploadAsync(outgoing, progress, _shutdown.Token);
+            var elapsed = Stopwatch.GetElapsedTime(started);
 
             peer.Progress = 1;
             peer.State = PeerState.Sent;
             peer.Status = "Sent";
             SetRoute(peer, RouteStep.Done);
+            if (prepared is not null)
+                ShowTransfer("Sent", new(true, selection.Length, prepared.FileBytes, prepared.Length,
+                    elapsed, TimeSpan.Zero));
         }
         catch (Exception ex)
         {
@@ -935,6 +948,14 @@ public partial class MainWindow : Window
 
         ResolveConsent(false);
         e.Handled = true;
+    }
+
+    private void ShowTransfer(string message, TransferSpeed speed)
+    {
+        string status = message + speed.Summary;
+        try { _measurements?.WriteLine(speed.Row); }
+        catch (IOException) { status += " · Timing log unavailable"; }
+        SetStatus(status);
     }
 
     /// <summary>Shows a short message under the header that drops in a few pixels and fades away.</summary>

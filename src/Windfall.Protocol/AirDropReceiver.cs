@@ -69,7 +69,12 @@ public sealed class AirDropReceiverOptions
     public TimeSpan ClosingChunkGrace { get; init; } = TimeSpan.FromSeconds(5);
 }
 
-public sealed record AirDropTransferResult(IReadOnlyList<string> Files, long TotalBytes);
+public sealed record AirDropTransferResult(IReadOnlyList<string> Files, long TotalBytes)
+{
+    public long BodyBytes { get; init; }
+    public TimeSpan ReadDuration { get; init; }
+    public TimeSpan ConsentWaitDuringUpload { get; init; }
+}
 
 /// <summary>
 /// The receiving half of AirDrop: /Discover, /Ask and /Upload over one TLS connection.
@@ -418,6 +423,7 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
         // of any size, and the app serves connections in parallel. Unread,
         // the upload waits in the socket and TCP holds the sender back, so an unapproved
         // sender costs no more than the /Ask body it already had to send.
+        long arrived = Stopwatch.GetTimestamp();
         if (pendingConsent is not null && !await pendingConsent)
         {
             // Refused unread, and the caller ends the connection. This used to drain the
@@ -433,8 +439,16 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
 
         try
         {
+            // iOS can begin transmitting before the Windows user accepts. Report
+            // this interval separately because the socket may already hold data.
+            long started = Stopwatch.GetTimestamp();
             AirDropTransferResult result = await ReadUploadAsync(limited, progress, consented, ct);
-            return (result, progress.EndedWithoutClosingChunk);
+            return (result with
+            {
+                BodyBytes = watched.Received,
+                ReadDuration = Stopwatch.GetElapsedTime(started),
+                ConsentWaitDuringUpload = Stopwatch.GetElapsedTime(arrived, started)
+            }, progress.EndedWithoutClosingChunk);
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {

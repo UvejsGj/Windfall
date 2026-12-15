@@ -40,6 +40,7 @@ public sealed class AwdlUploadTests : IDisposable
         Assert.Equal(id.ToUpperInvariant(), id);
         Assert.Contains("files", Assert.IsAssignableFrom<IReadOnlyDictionary<string, object?>>(offer["TransferType"]).Keys);
         File.WriteAllText(file.LocalPath, "later change");
+        Assert.Equal(5, prepared.FileBytes);
         using var wire = new MemoryStream();
         await using var connection = new HttpConnection(wire, ownsStream: false);
         await prepared.SendAsync(connection, [file], null, default);
