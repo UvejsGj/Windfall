@@ -316,8 +316,9 @@ wrong in a way that round-trips through itself perfectly:
   possible check. They decoded intact, and they are how the stored-block flag was found.
 
 opendrop is a reimplementation, so a shared misreading of Apple would pass it unnoticed.
-For **receiving**, an Apple device has now settled that. For **sending** it has not:
-nothing has yet been sent to an iPhone.
+Real iPhones have sent files to Windfall on Linux and Windows. A tester also
+opened a text file sent by the Windows Archer preview on an iPhone and
+verified the code inside. Sending from Linux still needs a live test.
 
 ## Contributing
 
