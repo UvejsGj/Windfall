@@ -4,6 +4,10 @@ On 14 December 2026 a tester sent one photo through **Share → AirDrop**
 on an iPhone and confirmed it arrived on Windows. The inbox gained one
 file. We did not inspect the private photo or compare its bytes.
 The [README](../README.md#archer-t2u-on-windows) covers the test setup.
+The reverse test stopped before a recipient appeared. Windows reported
+Bluetooth off during a later check. That check cannot establish the radio
+state at the time of the failed transfer. Preview 4 still needs a live test
+in both directions.
 
 ## Start without changing the driver
 
@@ -28,6 +32,10 @@ driver. Verify internet access on a separate adapter before proceeding.
 
 ## Physical test
 
+If `--probe` already reports the correct Archer and `ready` is true, skip
+the driver switch and start at step 3. To send a test file with an existing
+working setup, go to [Sending from Windows](#sending-from-windows).
+
 1. Stay at the PC with your iPhone. Close Windfall. Only proceed if you are
    comfortable with the reviewed, locally built [setup code](archer-radio.patch).
 2. Run `ArcherSetup.exe` as administrator. Confirm the model and type `USB`
@@ -44,11 +52,33 @@ driver. Verify internet access on a separate adapter before proceeding.
    Sync means the radio observed an AWDL peer. The PC still needs to appear
    in the AirDrop list. Select it and approve only the expected offer on the
    PC. Check the file in `Downloads\Windfall`.
-5. To test the reverse direction, choose **Everyone for 10 Minutes** on the
-   iPhone and select a small test file in Windfall. The app sends a short
-   Bluetooth wake signal. Check the displayed recipient before confirming.
-   Names are supplied by peers and do not authenticate them. Restore your
-   preferred AirDrop visibility when finished.
+
+## Sending from Windows
+
+1. Turn on PC Bluetooth. Unlock the iPhone, enable Wi-Fi and Bluetooth,
+   and choose **Everyone for 10 Minutes** in AirDrop.
+2. In Windfall, choose a harmless text file. In the extracted preview,
+   **Test sending to iPhone.cmd** opens Windfall with `Windfall-test.txt`
+   selected. Close other copies before running that launcher.
+3. Select your phone. Confirm the intended recipient on Windows and
+   approve the transfer on the iPhone. The phone supplies its own name,
+   so the name alone cannot prove its identity. Cancel if unsure.
+4. Open the received file and check its contents. The bundled file has
+   code **7M4Q**. Restore your usual AirDrop visibility when finished.
+
+| Message | What to do |
+|---|---|
+| PC Bluetooth is off | Turn on Bluetooth in Windows. Windfall checks for up to one minute. |
+| Bluetooth is busy | Windows queued the broadcast. Press **F5** to retry with the current selection. |
+| Bluetooth signal sent | Windows reported an active broadcast for eight seconds. This does not confirm that the iPhone received it. Keep the phone unlocked and press **F5** if necessary. |
+| Archer · AWDL sync detected | The radio observed a nearby AWDL peer. Wait for a selectable device. |
+| Bluetooth discovery stopped | Record the Windows error shown. Check PC Bluetooth and press **F5**. |
+
+The app never toggles PC Bluetooth. Choosing a file starts a short
+discovery broadcast with no contact hashes. Clearing the selection or
+closing the app cancels it. Retrying discovery does not transmit files.
+The helper requests missing service and IPv6 records when a peer sends
+its details in separate replies.
 
 Keep enough free space for a temporary compressed copy of outgoing files.
 Windfall prepares it before connecting so the upload can include its size
@@ -87,5 +117,6 @@ The [patch](archer-radio.patch) adapts
 [WinDrop at 45a2590](https://github.com/khy1414khy/WinDrop/tree/45a25904e599caec3cc8c39058e9fcad154f018f)
 under GPL-2.0-only. Changes made on 14 December 2026 include the radio
 helper, the interactive setup tool, driver checks, simulated endpoints
-and the connection between the Rust and .NET processes. Apply the patch
-to a clean checkout of that commit. Both programs must use protocol 2.
+and the connection between the Rust and .NET processes. On 15 December
+2026 the helper gained follow-up discovery queries. Apply the patch to a
+clean checkout of that commit. Both programs must use protocol 2.

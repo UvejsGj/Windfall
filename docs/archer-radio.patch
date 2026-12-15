@@ -38,7 +38,7 @@ index 004c4d9..d92634c 100644
   "mt7612u-winusb",
   "mt7921au-winusb",
 diff --git a/crates/airdrop-stack/src/net.rs b/crates/airdrop-stack/src/net.rs
-index 64f9b53..923fffa 100644
+index 64f9b53..b255df0 100644
 --- a/crates/airdrop-stack/src/net.rs
 +++ b/crates/airdrop-stack/src/net.rs
 @@ -511,6 +511,7 @@ impl Drop for Conn {
@@ -80,7 +80,7 @@ index 64f9b53..923fffa 100644
          self.poll_pending_connects(now);
          self.pump_connections();
          if self.hold_egress_for_ack_coalescing(now) {
-@@ -831,7 +838,19 @@ impl NetStack {
+@@ -831,7 +838,24 @@ impl NetStack {
              }
          }
          for (data, src_ip, src) in incoming {
@@ -90,6 +90,11 @@ index 64f9b53..923fffa 100644
 +                    || !(12..=9000).contains(&data.len()) { continue; }
 +                if data[2] & 0x80 != 0 {
 +                    if src.port() == MDNS_PORT {
++                        // Request missing service and address records even in bridge
++                        // mode. Only the desktop can turn answers into a selectable
++                        // peer. Do not start the native stack's automatic probes.
++                        let _ = self.resolver.handle_packet(&data, src_ip, own_instance, now_ms);
++                        let _ = self.resolver.take_departed_peers();
 +                        let _ = bridge.try_send(BridgeEvent::Mdns(data));
 +                    }
 +                    continue;
@@ -101,7 +106,18 @@ index 64f9b53..923fffa 100644
                  let peers = self.resolver.handle_packet(&data, src_ip, own_instance, now_ms);
                  for (id, ip) in self.resolver.take_departed_peers() {
                      self.discovered_peers.retain(|p| !(p.ip == ip && p.id.eq_ignore_ascii_case(&id)));
-@@ -1121,6 +1140,12 @@ pub struct TcpBridgeStream {
+@@ -860,7 +884,9 @@ impl NetStack {
+         }
+         // SRV/AAAA가 빠진 피어에 대한 후속 질의 전송과, 대기 시간이 지난 피어의 폴백 확정
+         let (queries, peers) = self.resolver.poll(now_ms);
+-        self.discovered_peers.extend(peers);
++        if self.bridge.is_none() {
++            self.discovered_peers.extend(peers);
++        }
+         for query in queries {
+             self.queue_mdns_multicast(&query);
+         }
+@@ -1121,6 +1147,12 @@ pub struct TcpBridgeStream {
      pub remote: Option<SocketAddr>,
  }
  
@@ -114,6 +130,46 @@ index 64f9b53..923fffa 100644
  impl TcpBridgeStream {
      /// Stop sending buffered bytes on this connection when the transfer is cancelled.
      pub fn abort_handle(&self) -> impl FnOnce() + use<> {
+@@ -1204,6 +1236,39 @@ impl AsyncWrite for TcpBridgeStream {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn bridge_requests_split_service_records_without_probing_guessed_peers() {
++        use crate::mdns::{self, RData, Record, SERVICE, TYPE_PTR, TYPE_SRV};
++        let start = Instant::from_millis(10);
++        let mut peer = NetStack::new(NetConfig::new([2, 0, 0, 0, 0, 1]), start);
++        let mut pc = NetStack::new(NetConfig::new([2, 0, 0, 0, 0, 2]), start);
++        let (send, recv) = std::sync::mpsc::sync_channel(4);
++        pc.bridge = Some(send);
++        let instance = format!("phone.{SERVICE}");
++        let ptr = Record { name: SERVICE.into(), rtype: TYPE_PTR, class: 1, ttl: 120,
++            data: RData::Ptr(instance.clone()) };
++        let srv = Record { name: instance, rtype: TYPE_SRV, class: 1, ttl: 120,
++            data: RData::Srv { priority: 0, weight: 0, port: 8770, target: "phone.local".into() } };
++        for (record, ms, query) in [
++            (ptr, 10, mdns::service_query("phone")),
++            (srv, 520, mdns::address_query("phone.local")),
++        ] {
++            let time = Instant::from_millis(ms);
++            let answer = mdns::build_response(&[record]);
++            peer.queue_mdns_multicast(&answer);
++            peer.poll(time);
++            while let Some(frame) = peer.device.pop_tx_frame() {
++                assert!(pc.device.push_rx_frame(&frame));
++            }
++            pc.poll(time);
++            assert!(matches!(recv.try_recv(), Ok(BridgeEvent::Mdns(buf)) if buf == answer));
++            assert!(std::iter::from_fn(|| pc.device.pop_tx_frame()).any(|f| f.ends_with(&query)));
++        }
++        pc.poll(Instant::from_millis(2000));
++        assert!(pc.take_discovered_peers().is_empty());
++        assert!(recv.try_recv().is_err());
++    }
++
+     const REMOTE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+ 
+     #[tokio::test]
 diff --git a/crates/app/Cargo.toml b/crates/app/Cargo.toml
 index 0437099..0ded58a 100644
 --- a/crates/app/Cargo.toml

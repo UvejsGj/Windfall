@@ -74,6 +74,66 @@ public sealed class WindowsAwdlTests
     }
 
     [Fact]
+    public void Split_address_before_service_is_retained_only_on_the_correct_link()
+    {
+        var assembler = new ServiceAssembler("awdl0", Link);
+        var endpoint = IPAddress.Parse("fe80::52");
+        var early = new DnsMessage { IsResponse = true, Answers = { new AddressRecord("Phone.local", endpoint) } };
+        var service = AirDropRecords.BuildAnnouncement(Service, "phone.local", []);
+        Assert.Empty(assembler.Absorb(early, 28));
+        Assert.Empty(assembler.Absorb(service, 27));
+        assembler = new ServiceAssembler("awdl0", Link);
+        Assert.Empty(assembler.Absorb(early, 27));
+        var peer = Assert.Single(assembler.Absorb(service, 27));
+        Assert.Equal(IPAddress.Parse("fe80::52%27"), peer.EndPoint.Address);
+        Assert.True(peer.SupportsDvZip);
+        Assert.Empty(assembler.Absorb(service, 27));
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public int Seconds { get; set; }
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Seconds);
+    }
+
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(120, 6)]
+    public void Early_address_expires_even_if_the_service_is_delayed(uint ttl, int seconds)
+    {
+        var clock = new TestClock();
+        var assembler = new ServiceAssembler("awdl0", Link, clock);
+        var early = new DnsMessage { IsResponse = true,
+            Answers = { new AddressRecord("phone.local", IPAddress.Parse("fe80::44"), ttl) } };
+        Assert.Empty(assembler.Absorb(early, 27));
+        clock.Seconds = seconds;
+        Assert.Empty(assembler.Absorb(AirDropRecords.BuildAnnouncement(Service, "phone.local", []), 27));
+    }
+
+    [Fact]
+    public void Address_in_the_current_announcement_beats_a_cached_address()
+    {
+        var assembler = new ServiceAssembler("awdl0", Link);
+        var early = new DnsMessage { IsResponse = true,
+            Answers = { new AddressRecord("phone.local", IPAddress.Parse("fe80::44")) } };
+        Assert.Empty(assembler.Absorb(early, 27));
+        var service = AirDropRecords.BuildAnnouncement(Service, "phone.local", [IPAddress.Parse("fe80::91")]);
+        var peer = Assert.Single(assembler.Absorb(service, 27));
+        Assert.Equal(IPAddress.Parse("fe80::91%27"), peer.EndPoint.Address);
+    }
+
+    [Fact]
+    public void Withdrawn_service_cannot_be_completed_by_a_delayed_address()
+    {
+        var assembler = new ServiceAssembler("awdl0", Link);
+        Assert.Empty(assembler.Absorb(AirDropRecords.BuildAnnouncement(Service, "phone.local", []), 27));
+        Assert.Empty(assembler.Absorb(AirDropRecords.BuildGoodbye(Service, "phone.local"), 27));
+        var late = new DnsMessage { IsResponse = true,
+            Answers = { new AddressRecord("phone.local", IPAddress.Parse("fe80::44")) } };
+        Assert.Empty(assembler.Absorb(late, 27));
+    }
+
+    [Fact]
     public void Self_and_foreign_addresses_cannot_hide_an_incoming_peer()
     {
         var assembler = new ServiceAssembler("awdl0", Link);

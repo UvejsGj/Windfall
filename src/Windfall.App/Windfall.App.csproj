@@ -21,7 +21,16 @@
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Windfall.App.Tests" />
     <ProjectReference Include="..\Windfall.Protocol\Windfall.Protocol.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!--
+      The logo's typefaces, all SIL Open Font License (licences beside them). The Windfall
+      Display and Text files are static cuts of Bricolage Grotesque and Instrument Sans:
+      WPF only ever draws a variable font's default instance.
+    -->
+    <Resource Include="Fonts\*.ttf" />
   </ItemGroup>
   <ItemGroup>
     <!-- Compiled at startup by Glass/ShaderCompiler.cs; the source is the only artefact. -->

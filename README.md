@@ -11,12 +11,18 @@ Intel Wi-Fi stayed online. No iPhone app or Linux bridge was needed.
 This is an experimental build. Repeatability and support for other adapters
 remain untested.
 
+**Windows → iPhone is still unverified.** The previous test stopped at
+discovery. Preview 4 adds Bluetooth diagnostics, a one-minute retry when
+PC Bluetooth is off, and follow-up queries for missing AirDrop service
+details. It includes the desktop redesign from [main](https://github.com/UvejsGj/Windfall/commit/f40b6da3a3912d6b72b5b7044be5e27b1dd1a651).
+The latest changes have passed software tests and still need a live phone test.
+
 | What we checked | Result |
 |---|---|
 | TP-Link Archer T2U, USB ID `2357:011F` | Windows switched the dedicated adapter to WinUSB. Host-side transmit and receive calibration passed. |
 | Two simulated radios | A dropped upload left no files. A decline and a fresh 65,537-byte transfer both worked on the same simulated link. |
 | Independent software endpoints | Windfall and a Rust peer sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
-| Windfall automated tests | 320 passed. The two radio simulations run separately. |
+| Windfall automated tests | 325 protocol tests and 10 Windows app tests passed. The two radio simulations run separately. |
 | Physical Archer with WinUSB and an iPhone | The tester confirmed a photo arrived and the Windows inbox gained one file. In the reverse test, the iPhone never appeared in Windfall. The app reported “Bluetooth wake unavailable.” No file was sent. |
 
 [Try the simulation](#archer-t2u-on-windows) · [Use an existing AWDL interface](docs/windows-awdl.md) · [Use Safari for transfers now](https://github.com/UvejsGj/Windfall/tree/phone-page)
@@ -86,9 +92,17 @@ Copy-Item -LiteralPath $radio -Destination .\publish\t2u
 .\publish\t2u\Windfall.exe --t2u
 ```
 
-For a first test, open **Share → AirDrop** on the iPhone with a non-sensitive
-photo. If the PC appears, select it, verify the request on Windows and check
-the received file in `Downloads\Windfall`. Only accept requests you expect.
+**Receive a photo on Windows.** Open **Share → AirDrop** on the iPhone with
+a non-sensitive photo. If the PC appears, select it, verify the request on
+Windows and check the received file in `Downloads\Windfall`. Only accept
+requests you expect.
+
+**Send a test file to the iPhone.** Turn on Bluetooth on the PC. Keep the
+phone unlocked with Wi-Fi and Bluetooth on and choose **Everyone for 10
+Minutes** in AirDrop. Choose the file in Windfall. Press **F5** to retry
+discovery without choosing the file again. Check the recipient before
+confirming on the PC, then accept the file on the iPhone. Restore your
+usual AirDrop visibility afterwards. See the [discovery messages](docs/archer.md#sending-from-windows).
 
 The USB helper has its own network stack. The separate `--awdl` option uses
 an existing Windows `awdl0` interface. The `check-awdl` command checks that
@@ -264,6 +278,7 @@ src/Windfall.Protocol/
   PeerText.cs     peer text made safe to show, and the rules for safe saved names
   PreviewImage.cs which preview bytes may reach an image decoder
 src/Windfall.App/                   WPF desktop app, AirDrop-styled
+tests/Windfall.App.Tests/           Windows Bluetooth discovery tests using a simulated adapter
 src/Windfall.Cli/                   send / receive / browse
 src/Windfall.Tools.ContinuitySniffer/  milestone 0 BLE capture
 src/Windfall.Tools.ContactHash/        local contact-hash probe

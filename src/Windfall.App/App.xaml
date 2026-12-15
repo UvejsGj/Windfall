@@ -4,159 +4,309 @@
              xmlns:local="clr-namespace:Windfall.App"
              StartupUri="MainWindow.xaml">
   <Application.Resources>
+    <ResourceDictionary>
+      <!--
+        The palette lives in Themes/Light.xaml and Themes/Dark.xaml. App.xaml.cs merges the
+        one that matches Windows' app mode before the window opens, and swaps it if the
+        mode changes while Windfall runs. Everything here refers to it by DynamicResource.
+      -->
 
-    <local:CapsuleRadiusConverter x:Key="Capsule"/>
+      <local:CapsuleRadiusConverter x:Key="Capsule"/>
 
-    <!--
-      Monochrome. The glass carries the depth and the content carries the colour, so the
-      chrome itself never reaches for a hue. Type does the ranking: Display for titles,
-      Text for everything read at small sizes.
-    -->
+      <!--
+        The logo's type. Windfall Display is Bricolage Grotesque cut at its condensed width
+        (the wordmark's), Windfall Text is Instrument Sans, and the protocol labels on the
+        banner are IBM Plex Mono. Static instances: WPF cannot set a variable font's axes.
+      -->
+      <FontFamily x:Key="DisplayFont">./Fonts/#Windfall Display</FontFamily>
+      <FontFamily x:Key="TextFont">./Fonts/#Windfall Text</FontFamily>
+      <FontFamily x:Key="MonoFont">./Fonts/#IBM Plex Mono</FontFamily>
+      <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
 
-    <FontFamily x:Key="DisplayFont">Segoe UI Variable Display, Segoe UI</FontFamily>
-    <FontFamily x:Key="TextFont">Segoe UI Variable Text, Segoe UI</FontFamily>
-    <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+      <!-- One curve for everything that moves; durations are 120 for feedback, 280 for arrivals. -->
+      <CubicEase x:Key="Ease" EasingMode="EaseOut"/>
 
-    <SolidColorBrush x:Key="Label"          Color="#FFFFFFFF"/>
-    <SolidColorBrush x:Key="SecondaryLabel" Color="#9EFFFFFF"/>
-    <SolidColorBrush x:Key="TertiaryLabel"  Color="#61FFFFFF"/>
-    <SolidColorBrush x:Key="Ink"            Color="#FF0A0A0B"/>
+      <!--
+        The apple from the logo, with the two gusts of wind cut through it. Drawn on a
+        100-unit square exactly as the SVG is, so it stays the logo at any size. The cuts
+        are painted in the paper colour, which is what the mark always sits on.
+      -->
+      <PathGeometry x:Key="AppleBody" Figures="M50 31C45 25 37 23 30 25C19 28 12 38 12 50C12 67 23 87 36 88C42 88.5 46 86 50 86C54 86 58 88.5 64 88C77 87 88 67 88 50C88 38 81 28 70 25C63 23 55 25 50 31Z"/>
+      <GeometryGroup x:Key="AppleLeaf">
+        <RectangleGeometry Rect="48,12,7,22" RadiusX="3.5" RadiusY="3.5">
+          <RectangleGeometry.Transform>
+            <RotateTransform Angle="14" CenterX="51.5" CenterY="30"/>
+          </RectangleGeometry.Transform>
+        </RectangleGeometry>
+        <PathGeometry Figures="M53 23C56 13 66 8 78 9C76 19 66 26 53 23Z"/>
+      </GeometryGroup>
+      <TransformGroup x:Key="ApplePlacement">
+        <TranslateTransform X="-50" Y="-48"/>
+        <ScaleTransform ScaleX="0.9" ScaleY="0.9"/>
+        <RotateTransform Angle="12"/>
+        <TranslateTransform X="51" Y="50"/>
+      </TransformGroup>
 
-    <!-- The edge of a picture card: catches light at the top, loses it toward the bottom. -->
-    <LinearGradientBrush x:Key="CardEdge" StartPoint="0,0" EndPoint="0.3,1">
-      <GradientStop Color="#73FFFFFF" Offset="0"/>
-      <GradientStop Color="#1AFFFFFF" Offset="0.45"/>
-      <GradientStop Color="#0DFFFFFF" Offset="1"/>
-    </LinearGradientBrush>
+      <Style x:Key="AppleMark" TargetType="ContentControl">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ContentControl">
+              <Viewbox>
+                <Canvas Width="100" Height="100">
+                  <Path Data="{StaticResource AppleBody}" Fill="{DynamicResource Accent}"
+                        RenderTransform="{StaticResource ApplePlacement}"/>
+                  <Path Data="M-20 43H47M-20 60H35" Stroke="{DynamicResource Paper}" StrokeThickness="8"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                  <Path Data="{StaticResource AppleLeaf}" Fill="{DynamicResource Leaf}"
+                        RenderTransform="{StaticResource ApplePlacement}"/>
+                </Canvas>
+              </Viewbox>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
 
-    <!--
-      Capsules. A press shrinks the button slightly and a release springs it back past
-      its size before settling, which is most of what makes a control feel liquid rather
-      than clicked. The scale lives on the template's own border, not on the Button: a
-      transform set through a Style setter is shared and frozen, and cannot be animated.
-    -->
-    <Style x:Key="CapsuleButton" TargetType="Button">
-      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
-      <Setter Property="FontFamily" Value="{StaticResource TextFont}"/>
-      <Setter Property="FontSize" Value="14"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Height" Value="40"/>
-      <Setter Property="Padding" Value="20,0"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Focusable" Value="False"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="Chrome" CornerRadius="{Binding ActualHeight, RelativeSource={RelativeSource Self}, Converter={StaticResource Capsule}}" Background="#F2F2F4"
-                    Padding="{TemplateBinding Padding}" RenderTransformOrigin="0.5,0.5">
-              <Border.RenderTransform>
-                <ScaleTransform/>
-              </Border.RenderTransform>
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Chrome" Property="Background" Value="#FFFFFFFF"/>
-              </Trigger>
-              <Trigger Property="IsPressed" Value="True">
-                <Trigger.EnterActions>
-                  <BeginStoryboard>
-                    <Storyboard>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.94" Duration="0:0:0.12"/>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.94" Duration="0:0:0.12"/>
-                    </Storyboard>
-                  </BeginStoryboard>
-                </Trigger.EnterActions>
-                <Trigger.ExitActions>
-                  <BeginStoryboard>
-                    <Storyboard>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.45">
-                        <DoubleAnimation.EasingFunction><BackEase Amplitude="0.6" EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                      </DoubleAnimation>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.45">
-                        <DoubleAnimation.EasingFunction><BackEase Amplitude="0.6" EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                      </DoubleAnimation>
-                    </Storyboard>
-                  </BeginStoryboard>
-                </Trigger.ExitActions>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
+      <!-- Pressing shrinks a control a little; letting go settles it back. No overshoot. -->
+      <Storyboard x:Key="PressIn">
+        <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.97" Duration="0:0:0.08"/>
+        <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.97" Duration="0:0:0.08"/>
+      </Storyboard>
 
-    <Style x:Key="TintedCapsuleButton" TargetType="Button" BasedOn="{StaticResource CapsuleButton}">
-      <Setter Property="Foreground" Value="{StaticResource Label}"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="Chrome" CornerRadius="{Binding ActualHeight, RelativeSource={RelativeSource Self}, Converter={StaticResource Capsule}}" Background="#24FFFFFF"
-                    Padding="{TemplateBinding Padding}" RenderTransformOrigin="0.5,0.5">
-              <Border.RenderTransform>
-                <ScaleTransform/>
-              </Border.RenderTransform>
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Chrome" Property="Background" Value="#38FFFFFF"/>
-              </Trigger>
-              <Trigger Property="IsPressed" Value="True">
-                <Trigger.EnterActions>
-                  <BeginStoryboard>
-                    <Storyboard>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.94" Duration="0:0:0.12"/>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.94" Duration="0:0:0.12"/>
-                    </Storyboard>
-                  </BeginStoryboard>
-                </Trigger.EnterActions>
-                <Trigger.ExitActions>
-                  <BeginStoryboard>
-                    <Storyboard>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.45">
-                        <DoubleAnimation.EasingFunction><BackEase Amplitude="0.6" EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                      </DoubleAnimation>
-                      <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.45">
-                        <DoubleAnimation.EasingFunction><BackEase Amplitude="0.6" EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                      </DoubleAnimation>
-                    </Storyboard>
-                  </BeginStoryboard>
-                </Trigger.ExitActions>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
+      <!--
+        Buttons. Hover fades a second layer in over the first rather than swapping the
+        background, so the change is eased and still follows the theme's brushes.
+      -->
+      <Style x:Key="PrimaryButton" TargetType="Button">
+        <Setter Property="Foreground" Value="{DynamicResource PrimaryText}"/>
+        <Setter Property="FontFamily" Value="{StaticResource TextFont}"/>
+        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Height" Value="40"/>
+        <Setter Property="Padding" Value="20,0"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <Grid x:Name="Chrome" RenderTransformOrigin="0.5,0.5">
+                <Grid.RenderTransform>
+                  <ScaleTransform/>
+                </Grid.RenderTransform>
+                <Border CornerRadius="10" Background="{DynamicResource PrimaryFill}"/>
+                <Border x:Name="Hover" CornerRadius="10" Background="{DynamicResource PrimaryHover}" Opacity="0"/>
+                <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Trigger.EnterActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.EnterActions>
+                  <Trigger.ExitActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                  <Trigger.EnterActions>
+                    <BeginStoryboard Storyboard="{StaticResource PressIn}"/>
+                  </Trigger.EnterActions>
+                  <Trigger.ExitActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.16" EasingFunction="{StaticResource Ease}"/>
+                        <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.16" EasingFunction="{StaticResource Ease}"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                  <Setter TargetName="Chrome" Property="Opacity" Value="0.4"/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
 
-    <!-- Toolbar glyphs, grouped inside a glass capsule. No fill until hovered. -->
-    <Style x:Key="IconButton" TargetType="Button">
-      <Setter Property="Foreground" Value="{StaticResource Label}"/>
-      <Setter Property="FontFamily" Value="{StaticResource IconFont}"/>
-      <Setter Property="FontSize" Value="11"/>
-      <Setter Property="Width" Value="38"/>
-      <Setter Property="Height" Value="38"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Focusable" Value="False"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="Chrome" CornerRadius="{Binding ActualHeight, RelativeSource={RelativeSource Self}, Converter={StaticResource Capsule}}" Background="Transparent">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Chrome" Property="Background" Value="#26FFFFFF"/>
-              </Trigger>
-              <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="Chrome" Property="Background" Value="#3DFFFFFF"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
+      <Style x:Key="SecondaryButton" TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
+        <Setter Property="Foreground" Value="{DynamicResource Label}"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <Grid x:Name="Chrome" RenderTransformOrigin="0.5,0.5">
+                <Grid.RenderTransform>
+                  <ScaleTransform/>
+                </Grid.RenderTransform>
+                <Border x:Name="Hover" CornerRadius="10" Background="{DynamicResource Surface}" Opacity="0"/>
+                <Border CornerRadius="10" BorderBrush="{DynamicResource Rule}" BorderThickness="1"/>
+                <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Trigger.EnterActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.EnterActions>
+                  <Trigger.ExitActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                  <Trigger.EnterActions>
+                    <BeginStoryboard Storyboard="{StaticResource PressIn}"/>
+                  </Trigger.EnterActions>
+                  <Trigger.ExitActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.16" EasingFunction="{StaticResource Ease}"/>
+                        <DoubleAnimation Storyboard.TargetName="Chrome" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.16" EasingFunction="{StaticResource Ease}"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.ExitActions>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
 
+      <!-- Quiet text action, for the one thing an explanation can offer to do. -->
+      <Style x:Key="LinkButton" TargetType="Button">
+        <Setter Property="Foreground" Value="{DynamicResource Label}"/>
+        <Setter Property="FontFamily" Value="{StaticResource TextFont}"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <StackPanel Background="Transparent">
+                <ContentPresenter/>
+                <Rectangle x:Name="Underline" Height="1" Margin="0,2,0,0" Fill="{DynamicResource Accent}" Opacity="0.5"/>
+              </StackPanel>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter TargetName="Underline" Property="Opacity" Value="1"/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+
+      <!-- Window controls: bare glyphs that take a surface on hover. -->
+      <Style x:Key="IconButton" TargetType="Button">
+        <Setter Property="Foreground" Value="{DynamicResource SecondaryLabel}"/>
+        <Setter Property="FontFamily" Value="{StaticResource IconFont}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Width" Value="32"/>
+        <Setter Property="Height" Value="32"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <Grid Background="Transparent">
+                <Border x:Name="Hover" CornerRadius="8" Background="{DynamicResource Surface}" Opacity="0"/>
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter Property="Foreground" Value="{DynamicResource Label}"/>
+                  <Trigger.EnterActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.EnterActions>
+                  <Trigger.ExitActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.ExitActions>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+
+      <Style x:Key="CloseButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <Grid Background="Transparent">
+                <Border x:Name="Hover" CornerRadius="8" Background="{DynamicResource Accent}" Opacity="0"/>
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter Property="Foreground" Value="{DynamicResource PrimaryText}"/>
+                  <Trigger.EnterActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.EnterActions>
+                  <Trigger.ExitActions>
+                    <BeginStoryboard>
+                      <Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16"/>
+                      </Storyboard>
+                    </BeginStoryboard>
+                  </Trigger.ExitActions>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+
+      <Style x:Key="ToolTipStyle" TargetType="ToolTip">
+        <Setter Property="Background" Value="{DynamicResource ToastFill}"/>
+        <Setter Property="Foreground" Value="{DynamicResource ToastText}"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="FontFamily" Value="{StaticResource TextFont}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Padding" Value="8,4"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ToolTip">
+              <Border Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}" MaxWidth="260">
+                <ContentPresenter>
+                  <ContentPresenter.Resources>
+                    <Style TargetType="TextBlock">
+                      <Setter Property="TextWrapping" Value="Wrap"/>
+                    </Style>
+                  </ContentPresenter.Resources>
+                </ContentPresenter>
+              </Border>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+      <Style TargetType="ToolTip" BasedOn="{StaticResource ToolTipStyle}"/>
+    </ResourceDictionary>
   </Application.Resources>
 </Application>

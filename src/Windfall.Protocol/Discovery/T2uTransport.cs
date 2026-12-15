@@ -21,6 +21,7 @@ public sealed class T2uTransport : IAirDropTransport
     private readonly string _mode;
     private readonly Process _child;
     private readonly SemaphoreSlim _start = new(1), _send = new(1);
+    private readonly SemaphoreSlim _refresh = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
     private readonly Channel<AirDropPeer> _peers = Channel.CreateBounded<AirDropPeer>(128);
     private readonly Channel<string> _incoming = Channel.CreateBounded<string>(12);
@@ -98,6 +99,7 @@ public sealed class T2uTransport : IAirDropTransport
                 string? kind = e.GetProperty("event").GetString();
                 if (kind == "synced")
                 {
+                    RefreshBrowse();
                     Synchronized?.Invoke();
                     continue;
                 }
@@ -156,6 +158,13 @@ public sealed class T2uTransport : IAirDropTransport
         }
     }
 
+    /// <summary>Coalesce an AWDL sync or Bluetooth wake with the next service query.</summary>
+    public void RefreshBrowse()
+    {
+        try { _refresh.Release(); }
+        catch (SemaphoreFullException) { /* A refresh is already pending. */ }
+    }
+
     public async IAsyncEnumerable<AirDropPeer> BrowseAsync([EnumeratorCancellation] CancellationToken ct = default)
     {
         await StartAsync(ct);
@@ -168,7 +177,7 @@ public sealed class T2uTransport : IAirDropTransport
                 while (!token.IsCancellationRequested)
                 {
                     await WriteAsync(new { op = "browse" }, token);
-                    await Task.Delay(3000, token);
+                    await _refresh.WaitAsync(TimeSpan.FromSeconds(3), token);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }

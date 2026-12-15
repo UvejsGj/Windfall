@@ -20,11 +20,18 @@ public sealed class ServiceAssembler
     private readonly AwdlLink? _link;
 
     public ServiceAssembler(string transportName) : this(transportName, null) { }
-    internal ServiceAssembler(string transportName, AwdlLink? link)
+    internal ServiceAssembler(string transportName, AwdlLink? link, TimeProvider? clock = null)
     {
         _transportName = transportName;
         _link = link;
+        _clock = clock ?? TimeProvider.System;
     }
+
+    // A phone may send the link-local address before the service binding,
+    // in a different response. Keep a short, bounded cache on this AWDL link.
+    private readonly TimeProvider _clock;
+    private readonly Dictionary<string, (IPAddress Address, DateTimeOffset Until)> _earlyAddresses =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private sealed class Pending
     {
@@ -53,8 +60,18 @@ public sealed class ServiceAssembler
         // Some Apple responses put AAAA before SRV. Process the service names first.
         foreach (DnsRecord record in message.Answers.Concat(message.Additionals).OrderBy(r => r is AddressRecord))
         {
-            if (_link is not null && (record.Ttl == 0 ||
-                record is AddressRecord a && !_link.Accepts(a.Address, interfaceIndex))) continue;
+            if (_link is not null)
+            {
+                if (record is AddressRecord a && !_link.Accepts(a.Address, interfaceIndex)) continue;
+                if (record.Ttl == 0)
+                {
+                    if (record is AddressRecord) _earlyAddresses.Remove(record.Name);
+                    if (record is SrvRecord) _pending.Remove(record.Name);
+                    if (record is PtrRecord ptr && ptr.Name.Equals(AirDropServiceRecord.ServiceType,
+                        StringComparison.OrdinalIgnoreCase)) _pending.Remove(ptr.Target);
+                    continue;
+                }
+            }
             AbsorbRecord(record, interfaceIndex);
         }
 
@@ -75,6 +92,8 @@ public sealed class ServiceAssembler
             case SrvRecord srv when underService:
             {
                 Pending slot = Slot(srv.Name);
+                if (!string.Equals(slot.Host, srv.Target, StringComparison.OrdinalIgnoreCase))
+                    slot.Address = null;
                 slot.Host = srv.Target;
                 slot.Port = srv.Port;
                 slot.InterfaceIndex = interfaceIndex;
@@ -93,6 +112,13 @@ public sealed class ServiceAssembler
 
             case AddressRecord address:
             {
+                if (_link is not null)
+                {
+                    if (_earlyAddresses.Count >= 64 && !_earlyAddresses.ContainsKey(address.Name))
+                        _earlyAddresses.Remove(_earlyAddresses.MinBy(pair => pair.Value.Until).Key);
+                    _earlyAddresses[address.Name] = (address.Address,
+                        _clock.GetUtcNow().AddSeconds(Math.Min(5u, address.Ttl)));
+                }
                 // Address records name a host, not a service instance, so they attach to
                 // every pending peer whose SRV pointed at that host.
                 foreach (Pending slot in _pending.Values)
@@ -126,6 +152,10 @@ public sealed class ServiceAssembler
 
         foreach (var (instance, slot) in _pending)
         {
+            // Prefer an address from this packet over a previously cached one.
+            if (_link is not null && slot.Address is null && slot.Host is not null
+                && _earlyAddresses.TryGetValue(slot.Host, out var early)
+                && early.Until > _clock.GetUtcNow()) slot.Address = early.Address;
             if (slot.Address is null || slot.Port == 0) continue;
             if (!_reported.Add(instance)) continue;
 
