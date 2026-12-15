@@ -5,17 +5,14 @@ reverse-engineering the protocol. Understanding comes before speed here. Contrib
 welcome in that spirit, and a correct explanation of why something works is worth as much
 as the code that does it.
 
-This is the `linux` branch. Linux is the one platform that can reach an iPhone today; the
-README says [why](README.md#the-one-thing-to-understand-first) and what
-[Windows is waiting for](README.md#windows-pending). Work on the Windows app belongs on
-`main`.
+This branch contains the Linux receiver. See [Windows radio support](docs/technical-guide.md#windows-radio-support) for the Windows options. Work on the standard Windows app belongs on `main`.
 
 ## Before you start
 
 - For anything bigger than a small fix, open an issue first, so the approach can be agreed
   before the work is done.
-- Read [The one thing to understand first](README.md#the-one-thing-to-understand-first) in
-  the README, and skim [docs/protocol-notes.md](docs/protocol-notes.md) for the area you are
+- Read the [radio requirements](docs/technical-guide.md#radio-requirements) and skim
+  [docs/protocol-notes.md](docs/protocol-notes.md) for the area you are
   touching. Most of the protocol's surprises are recorded there with their evidence.
 
 ## Building and testing
@@ -28,8 +25,7 @@ dotnet test                        # Windows
 You need the .NET 8 SDK. The protocol library, the CLI and every test run on both. The
 desktop app is WPF and the BLE sniffer uses Windows' Bluetooth APIs, so those two build only
 on Windows, and the solution filter leaves them out. Every test must pass. Python 3.12 is
-only needed to regenerate the bplist fixtures, which are committed. On Windows, see the
-README's note on Smart App Control.
+only needed to regenerate the bplist fixtures, which are committed. On Windows, see the [development environment notes](docs/technical-guide.md#windows-development-environment).
 
 ## How changes are judged
 
@@ -41,7 +37,7 @@ README's note on Smart App Control.
 - **Test against something we did not write.** A codec can be wrong in a way that
   round-trips through itself perfectly. Existing layers are checked against Python's
   `plistlib`, bsdtar/libarchive, python-zeroconf and opendrop; see
-  [On testing](README.md#on-testing). New parsers should be too, where an independent
+  [On testing](docs/technical-guide.md#on-testing). New parsers should be too, where an independent
   implementation exists.
 - **Comments explain why.** The code comments the reasoning and the evidence behind
   decisions that are not obvious, not what the next line does. Please match that.
@@ -52,10 +48,9 @@ README's note on Smart App Control.
 
 ## Tests with real devices
 
-Reaching an iPhone needs Linux with [OWL](https://github.com/seemoo-lab/owl) and a
-suitable Wi-Fi card. [Running it on Linux](README.md#running-it-on-linux) is the short
-version, and [docs/bridge-hardware-setup.md](docs/bridge-hardware-setup.md) is the runbook. Results from real devices are the most valuable thing you can contribute, working
-or not, and there is an issue template for them.
+For iPhone tests, see the [Linux receiver](https://github.com/UvejsGj/Windfall/blob/linux/docs/technical-guide.md#running-it-on-linux)
+and the [Windows Archer preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u).
+Use the device test issue template to report successes and failures.
 
 The repository is public, so redact before you share a log or a capture: device names,
 MAC addresses, UUIDs, IP addresses, and file names beyond the `IMG_xxxx` pattern.
