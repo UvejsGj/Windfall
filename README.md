@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-  <img src="assets/banner-light.png" width="100%" alt="Windfall">
+  <img src="assets/banner-light.png" width="100%" alt="Windfall AirDrop preview: AirDrop on Windows through a TP-Link Archer T2U">
 </picture>
 
 # Windfall for Windows · AirDrop preview
