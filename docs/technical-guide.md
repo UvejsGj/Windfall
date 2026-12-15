@@ -249,45 +249,61 @@ transfers on one setup. Other adapters still need separate tests.
 ### Preview 9 transfer measurements
 
 On 15 December 2026 the same iPhone received both ZIPs in one Windows
-session with the Archer T2U. The tester confirmed both arrivals.
+session with the Archer T2U. The tester then repeated the sends in a
+separate session with the faster settings. The tester confirmed all five
+arrivals. Each time starts after approval and ends at the upload response.
 
-| Windows to iPhone | Preview 8 | Preview 9 | Preview 9 file speed |
-|---|---:|---:|---:|
-| ZIP, 10 MiB | 29.76 s | 31.64 s | 0.33 MB/s |
-| ZIP, 50 MiB | Failed partway | 248.66 s | 0.21 MB/s |
+| Windows to iPhone | Preview 8 | Preview 9 initial | Preview 9 Fast settings | Fast file speed |
+|---|---:|---:|---:|---:|
+| ZIP, 10 MiB | 29.76 s | 31.64 s | 18.45 s and 17.38 s | 0.57 and 0.60 MB/s |
+| ZIP, 50 MiB | Failed partway | 248.66 s | 83.63 s | 0.63 MB/s |
 
-The 50 MiB send completed on this attempt. The 10 MiB send was about
-6% slower by throughput. Each measurement is a single run.
+The faster settings delivered 2.97 times the initial Preview 9 throughput
+on the 50 MiB file. These are observations on one setup. The original
+failure has not recurred in these two sends, and its precise cause is unknown.
 
-The iPhone returned the 50 MiB ZIP in 44.36 s at 1.18 MB/s. Windows
+In the initial Preview 9 session, the iPhone returned the 50 MiB ZIP in
+44.36 s at 1.18 MB/s. Windows
 recorded 52,429,122 bytes across the 52,428,946-byte ZIP and a 176-byte
 `._` companion file. The ZIP's SHA-256 matched the Windows original.
 The receive time excludes 0.91 s of consent wait.
 
+The speed experiment used channel 6. The packaged helper applies the
+tested settings on 2.4 GHz and omits the experiment's local radio counters.
+It requests 24 Mb/s instead of 12 Mb/s for unicast data frames larger
+than 1,000 bytes during sustained transfers. The hardware can fall back
+to lower rates. Short frames, discovery and 5 GHz retain their previous
+rates. The radio rate and the file speeds in the table measure different
+things. The packaged build was retested with simulated peers.
+
 ### Preview 9 software tests
 
-The helper limits outgoing connections on the Windows bridge to 18 TCP
-segments of unacknowledged data, with up to 12 queued frames per burst.
+The original Preview 9 Windows bridge allowed 18 TCP segments of
+unacknowledged data, with up to 12 queued frames per burst. Preview 9 Fast
+keeps those settings on 5 GHz. On 2.4 GHz the limits are 12 segments and
+6 frames. Socket capacity is set when connecting. A channel change can
+update the burst limit without discarding pending data.
 This gives smoltcp 0.12 less data to finish sending before it can retransmit
 a missing segment. The receive buffer stays unchanged. Windfall combines
 each prepared HTTP chunk and its framing into one write to the TLS stream.
 The app stops a stalled upload after 90 seconds without local progress.
 The timeout restarts as chunks finish. A successful response is still required.
 
-Both versions used the same virtual link with a 160 ms transmit window
+All three queue settings used the same virtual link with a 160 ms transmit window
 every 256 ms and 4 ms of added ACK delay. The 4 MiB cases allowed two
 frames per open millisecond. The 50 MiB case allowed one. These figures
 measure simulated time to receive the payload, excluding TLS and file handling.
 
-| Virtual link | Original settings | Preview 9 |
-|---|---:|---:|
-| 4 MiB, no drops | 2.372 s | 2.418 s |
-| 4 MiB, every 113th frame dropped | 4.864 s | 2.847 s |
-| 4 MiB, every 43rd frame dropped | 49.796 s | 3.955 s |
-| 50 MiB, about 1% scattered loss, fixed seed | 88.666 s | 69.500 s |
+| Virtual link | Preview 8 queues | 18 segments, 12 frames | 12 segments, 6 frames |
+|---|---:|---:|---:|
+| 4 MiB, no drops | 2.372 s | 2.418 s | 2.925 s |
+| 4 MiB, every 113th frame dropped | 4.864 s | 2.847 s | 3.162 s |
+| 4 MiB, every 43rd frame dropped | 49.796 s | 3.955 s | 3.477 s |
+| 50 MiB, about 1% scattered loss, fixed seed | 88.666 s | 69.500 s | 66.141 s |
 
-On the 50 MiB case the new settings increased throughput by about 28%.
-Some clean simulated links ran slower with the smaller queue. A separate
+The smaller queues improved recovery in these loss tests and reduced
+throughput on the clean virtual link. The simulator does not model radio
+bit rates, distance or interference. A separate
 test closed a real Windows named pipe through a simulated receiver after
 1 MiB. The sender reported failure, then handled a decline and a successful
 transfer without restarting. These tests cannot establish what closed the

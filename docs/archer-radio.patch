@@ -38,7 +38,7 @@ index 004c4d9..d92634c 100644
   "mt7612u-winusb",
   "mt7921au-winusb",
 diff --git a/crates/airdrop-stack/src/net.rs b/crates/airdrop-stack/src/net.rs
-index 64f9b53..2139237 100644
+index 64f9b53..81f42c5 100644
 --- a/crates/airdrop-stack/src/net.rs
 +++ b/crates/airdrop-stack/src/net.rs
 @@ -429,6 +429,8 @@ pub struct NetConfig {
@@ -50,7 +50,7 @@ index 64f9b53..2139237 100644
      /// 동시에 Listen 상태로 둘 소켓 수.
      pub listen_backlog: usize,
      /// Listen + 반개방(`SynReceived`) + 수립된 연결을 합친 TCP 소켓 총수 상한.
-@@ -451,12 +453,24 @@ pub struct NetConfig {
+@@ -451,12 +453,23 @@ pub struct NetConfig {
  }
 
  impl NetConfig {
@@ -58,11 +58,10 @@ index 64f9b53..2139237 100644
 +    /// retransmit. A missing segment on a 512 KiB flight can leave the
 +    /// phone waiting through multiple radio windows. Keep RX independent
 +    /// and respect any smaller limit already requested by the hardware.
-+    pub fn limit_bridge_uploads(&mut self) {
-+        const SEGMENTS: usize = 18;
-+        self.outbound_tcp_segment_limit =
-+            Some(self.outbound_tcp_segment_limit.unwrap_or(SEGMENTS).min(SEGMENTS));
-+        self.tx_burst_frames = self.tx_burst_frames.min(12);
++    fn limit_bridge_uploads(&mut self, channel: u8, hardware_limit: Option<usize>) {
++        let (segments, burst) = if channel <= 14 { (12, 6) } else { (18, 12) };
++        self.outbound_tcp_segment_limit = Some(hardware_limit.unwrap_or(segments).min(segments));
++        self.tx_burst_frames = burst;
 +    }
 +
      pub fn new(mac: MacAddr) -> Self {
@@ -75,7 +74,7 @@ index 64f9b53..2139237 100644
              listen_backlog: 2,
              max_connections: 8,
              syn_timeout: Duration::from_secs(15),
-@@ -474,9 +488,6 @@ impl NetConfig {
+@@ -474,9 +487,6 @@ impl NetConfig {
  /// 이 상한 덕분에 대용량 파일 송신 시 UI 진행률과 실제 무선 전송률이 동기화되면서도 5 GHz 버스트가 마르지 않는다.
  const TX_IN_FLIGHT_CAP: usize = 256 * 1024;
 
@@ -85,7 +84,7 @@ index 64f9b53..2139237 100644
  struct Conn {
      handle: SocketHandle,
      to_app: Option<mpsc::Sender<Vec<u8>>>,
-@@ -486,6 +497,8 @@ struct Conn {
+@@ -486,6 +496,8 @@ struct Conn {
      tx_waker: Arc<Mutex<Option<Waker>>>,
      tx_closed: Arc<AtomicBool>,
      app_closed: bool,
@@ -94,7 +93,7 @@ index 64f9b53..2139237 100644
  }
 
  impl Conn {
-@@ -511,6 +524,7 @@ impl Drop for Conn {
+@@ -511,6 +523,7 @@ impl Drop for Conn {
  /// [`AwdlDevice::pop_tx_frame`]으로 송신 프레임을 꺼낸다. 새 TCP 연결은
  /// [`TcpBridgeStream`]으로 반환되어 tokio에서 TLS/HTTP를 처리할 수 있다.
  pub struct NetStack {
@@ -102,7 +101,22 @@ index 64f9b53..2139237 100644
      pub device: AwdlDevice,
      iface: Interface,
      sockets: SocketSet<'static>,
-@@ -568,6 +582,7 @@ impl NetStack {
+@@ -535,6 +548,14 @@ pub struct NetStack {
+ }
+
+ impl NetStack {
++    // The burst follows the current channel. The TCP buffer size is chosen
++    // at connect time only, so changing bands never drops in-flight data.
++    pub fn set_bridge_channel(&mut self, channel: u8, hardware_limit: Option<usize>) {
++        if self.bridge.is_some() {
++            self.config.limit_bridge_uploads(channel, hardware_limit);
++        }
++    }
++
+     pub fn new(config: NetConfig, now: Instant) -> Self {
+         let mut device = AwdlDevice::new(config.mac);
+         for peer in &config.static_peers {
+@@ -568,6 +589,7 @@ impl NetStack {
              sockets,
              config,
              link_local,
@@ -110,7 +124,7 @@ index 64f9b53..2139237 100644
              mdns_socket,
              mdns: None,
              listeners: Vec::new(),
-@@ -669,6 +684,23 @@ impl NetStack {
+@@ -669,6 +691,23 @@ impl NetStack {
          self.listeners.len() + self.half_open.len() + self.pending_connects.len() + self.conns.len()
      }
 
@@ -134,7 +148,7 @@ index 64f9b53..2139237 100644
      /// 아웃바운드 TCP 연결을 시작하고, `Established` 시 스트림을 돌려주는 채널을 반환한다.
      pub fn connect(
          &mut self,
-@@ -699,6 +731,9 @@ impl NetStack {
+@@ -699,6 +738,9 @@ impl NetStack {
          let max_pending_out = (max_total / 2).max(1);
          let reserve_in: usize = if max_total >= 4 { 2 } else { 0 };
          let extra_reserve = reserve_in.saturating_sub(self.listeners.len());
@@ -144,7 +158,7 @@ index 64f9b53..2139237 100644
          if self.pending_connects.len() >= max_pending_out
              || self.total_tcp_sockets().saturating_add(extra_reserve) >= max_total
          {
-@@ -723,7 +758,7 @@ impl NetStack {
+@@ -723,7 +765,7 @@ impl NetStack {
          self.notify.notify_one();
      }
 
@@ -153,7 +167,7 @@ index 64f9b53..2139237 100644
          let socket = self.sockets.get_mut::<udp::Socket>(self.mdns_socket);
          if let Err(e) = socket.send_slice(packet, IpEndpoint::new(IpAddress::Ipv6(MDNS_GROUP), MDNS_PORT)) {
              log::warn!("Could not queue mDNS multicast: {e:?}");
-@@ -745,8 +780,12 @@ impl NetStack {
+@@ -745,8 +787,12 @@ impl NetStack {
 
      fn refill_listeners(&mut self) {
          let max_total = self.config.max_connections.max(1);
@@ -167,7 +181,7 @@ index 64f9b53..2139237 100644
          while self.listeners.len() > target {
              if let Some(handle) = self.listeners.pop() {
                  self.sockets.remove(handle);
-@@ -764,7 +803,12 @@ impl NetStack {
+@@ -764,7 +810,12 @@ impl NetStack {
          while self.iface.poll_ingress_single(now, &mut self.device, &mut self.sockets)
              != PollIngressSingleResult::None {}
          self.process_mdns(now);
@@ -181,7 +195,7 @@ index 64f9b53..2139237 100644
          self.poll_pending_connects(now);
          self.pump_connections();
          if self.hold_egress_for_ack_coalescing(now) {
-@@ -775,10 +819,19 @@ impl NetStack {
+@@ -775,10 +826,19 @@ impl NetStack {
          self.device.rx_prompt = false;
          // ACK after the bridge drains RX, with the window actually available to the peer.
          // smoltcp 0.12 dispatches at most one segment per socket per egress pass.
@@ -202,7 +216,7 @@ index 64f9b53..2139237 100644
                  break;
              }
          }
-@@ -831,7 +884,24 @@ impl NetStack {
+@@ -831,7 +891,24 @@ impl NetStack {
              }
          }
          for (data, src_ip, src) in incoming {
@@ -228,7 +242,7 @@ index 64f9b53..2139237 100644
                  let peers = self.resolver.handle_packet(&data, src_ip, own_instance, now_ms);
                  for (id, ip) in self.resolver.take_departed_peers() {
                      self.discovered_peers.retain(|p| !(p.ip == ip && p.id.eq_ignore_ascii_case(&id)));
-@@ -860,7 +930,9 @@ impl NetStack {
+@@ -860,7 +937,9 @@ impl NetStack {
          }
          // SRV/AAAA가 빠진 피어에 대한 후속 질의 전송과, 대기 시간이 지난 피어의 폴백 확정
          let (queries, peers) = self.resolver.poll(now_ms);
@@ -239,7 +253,7 @@ index 64f9b53..2139237 100644
          for query in queries {
              self.queue_mdns_multicast(&query);
          }
-@@ -993,6 +1065,7 @@ impl NetStack {
+@@ -993,6 +1072,7 @@ impl NetStack {
              tx_waker: tx_waker.clone(),
              tx_closed: tx_closed.clone(),
              app_closed: false,
@@ -247,7 +261,7 @@ index 64f9b53..2139237 100644
          });
          TcpBridgeStream {
              rx: app_rx,
-@@ -1121,6 +1194,12 @@ pub struct TcpBridgeStream {
+@@ -1121,6 +1201,12 @@ pub struct TcpBridgeStream {
      pub remote: Option<SocketAddr>,
  }
 
@@ -260,7 +274,7 @@ index 64f9b53..2139237 100644
  impl TcpBridgeStream {
      /// Stop sending buffered bytes on this connection when the transfer is cancelled.
      pub fn abort_handle(&self) -> impl FnOnce() + use<> {
-@@ -1204,6 +1283,39 @@ impl AsyncWrite for TcpBridgeStream {
+@@ -1204,6 +1290,39 @@ impl AsyncWrite for TcpBridgeStream {
  mod tests {
      use super::*;
 
@@ -300,18 +314,18 @@ index 64f9b53..2139237 100644
      const REMOTE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 
      #[tokio::test]
-@@ -1318,6 +1430,95 @@ mod tests {
+@@ -1318,6 +1437,104 @@ mod tests {
          smoltcp::wire::TcpPacket::new_checked(&frame[ETH_HEADER_LEN + 40..]).unwrap().payload().len()
      }
 
 +    // Deterministic virtual time. Model a finite radio queue, scheduled gaps,
 +    // delayed ACKs and individual lost packets. No hardware or wall clock.
 +    async fn upload_over_windows(
-+        bounded: bool, mib: usize, frames_per_tick: usize, mut lost: impl FnMut(usize) -> bool,
++        channel: Option<u8>, mib: usize, frames_per_tick: usize, mut lost: impl FnMut(usize) -> bool,
 +    ) -> (usize, usize) {
 +        use tokio::io::AsyncWriteExt;
 +        let mut cfg = NetConfig::new([2, 0, 0, 0, 0, 1]);
-+        if bounded { cfg.limit_bridge_uploads(); }
++        if let Some(channel) = channel { cfg.limit_bridge_uploads(channel, None); }
 +        let peer = NetConfig::new([2, 0, 0, 0, 0, 2]);
 +        let (mut pc, mut phone, mut tx, mut rx, mut now) = established_pair_with_sender(cfg, peer);
 +        let data: Vec<u8> = (0..mib * 1024 * 1024).map(|i| (i % 251) as u8).collect();
@@ -354,19 +368,25 @@ index 64f9b53..2139237 100644
 +                return (ms, frames);
 +            }
 +        }
-+        panic!("stalled after {received} bytes, bounded={bounded}");
++        panic!("stalled after {received} bytes, channel={channel:?}");
 +    }
 +
 +    #[tokio::test]
 +    async fn bridge_upload_recovers_loss_across_radio_windows() {
 +        let mut cfg = NetConfig::new([2, 0, 0, 0, 0, 1]);
-+        cfg.outbound_tcp_segment_limit = Some(8);
-+        cfg.limit_bridge_uploads();
++        cfg.limit_bridge_uploads(6, Some(8));
 +        assert_eq!(cfg.outbound_tcp_segment_limit, Some(8));
++        assert_eq!(cfg.tx_burst_frames, 6);
++        cfg.limit_bridge_uploads(44, None);
++        assert_eq!(cfg.outbound_tcp_segment_limit, Some(18));
++        assert_eq!(cfg.tx_burst_frames, 12);
 +        for interval in [0, 113, 43] {
 +            let lost = |frame: usize| interval != 0 && frame.is_multiple_of(interval);
-+            let (old, _) = upload_over_windows(false, 4, 2, lost).await;
-+            let (ms, frames) = upload_over_windows(true, 4, 2, lost).await;
++            let (old, _) = upload_over_windows(None, 4, 2, lost).await;
++            let (ms, frames) = upload_over_windows(Some(44), 4, 2, lost).await;
++            let (low, _) = upload_over_windows(Some(6), 4, 2, lost).await;
++            println!("4 MiB, 2.4 GHz queues, drop every {interval}: {low} virtual ms");
++            assert!(low <= 5000 && (interval == 0 || low < old));
 +            println!("4 MiB, drop every {interval} (0=clean): {old} -> {ms} virtual ms, {frames} frames");
 +            assert!(ms <= 5000, "loss recovery exceeded the virtual time budget");
 +            if interval == 0 {
@@ -387,8 +407,11 @@ index 64f9b53..2139237 100644
 +            state ^= state << 5;
 +            state < u32::MAX / 100
 +        };
-+        let (old, _) = upload_over_windows(false, 50, 1, lost).await;
-+        let (ms, frames) = upload_over_windows(true, 50, 1, lost).await;
++        let (old, _) = upload_over_windows(None, 50, 1, lost).await;
++        let (ms, frames) = upload_over_windows(Some(44), 50, 1, lost).await;
++        let (low, _) = upload_over_windows(Some(6), 50, 1, lost).await;
++        println!("50 MiB, 2.4 GHz queues, scattered loss: {low} virtual ms");
++        assert!((60_000..old).contains(&low));
 +        println!("50 MiB, scattered loss: {old} -> {ms} virtual ms, {frames} frames");
 +        assert!((60_000..old).contains(&ms));
 +    }
@@ -396,7 +419,7 @@ index 64f9b53..2139237 100644
      #[tokio::test]
      async fn outbound_segment_limit_bounds_unacknowledged_upload_across_polls() {
          use tokio::io::AsyncWriteExt;
-@@ -1571,6 +1772,47 @@ mod tests {
+@@ -1571,6 +1788,47 @@ mod tests {
      }
 
      /// 대기 중인 아웃바운드 연결은 상한의 절반까지만 허용되고, 초과분은 소켓 할당 없이 거절된다.
@@ -1113,7 +1136,7 @@ index a21899f..4a55a0e 100644
 
  /// Zadig 창 없이 무창(Silent)으로 지원되는 동글에 WinUSB 드라이버를 원클릭 설치한다.
 diff --git a/crates/app/src/pipeline.rs b/crates/app/src/pipeline.rs
-index e5d9922..7bb0f10 100644
+index e5d9922..65b2625 100644
 --- a/crates/app/src/pipeline.rs
 +++ b/crates/app/src/pipeline.rs
 @@ -486,6 +486,7 @@ struct RadioControls {
@@ -1154,13 +1177,7 @@ index e5d9922..7bb0f10 100644
          runtime.spawn(ask_loop(ask_rx, config.ask_mode.clone(), events_tx.clone()));
          let inbound_upload = Arc::new(AtomicBool::new(false));
          let upload_failed = Arc::new(AtomicBool::new(false));
-@@ -575,14 +588,19 @@ impl Pipeline {
-         let epoch = Instant::now();
-         let mut net = NetConfig::new(config.mac);
-         net.outbound_tcp_segment_limit = phy.outbound_tcp_segment_limit();
-+        if bridge.is_some() {
-+            net.limit_bridge_uploads();
-+        }
+@@ -578,11 +591,14 @@ impl Pipeline {
          let mut stack = NetStack::new(net, smol_now(epoch));
          let link_local = stack.link_local();
          let sender_id = instance_id(config.mac);
@@ -1171,6 +1188,7 @@ index e5d9922..7bb0f10 100644
 -        )));
 +        if bridge.is_some() {
 +            stack.bridge = bridge;
++            stack.set_bridge_channel(initial_channel, phy.outbound_tcp_segment_limit());
 +        } else {
 +            stack.set_mdns_responder(MdnsResponder::new(MdnsConfig::new(
 +                sender_id.clone(), config.hostname.clone(), link_local,
@@ -1179,7 +1197,7 @@ index e5d9922..7bb0f10 100644
 
          let sender_identity = SenderIdentity {
              sender_id,
-@@ -862,6 +880,25 @@ impl Pipeline {
+@@ -862,6 +878,25 @@ impl Pipeline {
          self.link_local
      }
 
@@ -1205,7 +1223,7 @@ index e5d9922..7bb0f10 100644
      pub fn runtime_handle(&self) -> tokio::runtime::Handle {
          self.runtime.as_ref().expect("런타임").handle().clone()
      }
-@@ -1794,6 +1831,11 @@ impl AwdlEngine {
+@@ -1794,6 +1829,11 @@ impl AwdlEngine {
          for _ in 0..ENGINE_COMMAND_CAPACITY {
              let Ok(cmd) = self.cmd_rx.try_recv() else { break };
              match cmd {
@@ -1217,6 +1235,40 @@ index e5d9922..7bb0f10 100644
                  EngineCommand::NudgePeer => {
                      self.extend_awake(now);
                      self.stack.send_mdns_query();
+@@ -2188,6 +2228,7 @@ impl AwdlEngine {
+             self.active_width = width;
+             self.channel_since = now.max(Instant::now());
+             if channel_changed {
++                self.stack.set_bridge_channel(channel, self.phy.outbound_tcp_segment_limit());
+                 let _ = self.events.try_send(PipelineEvent::ChannelChanged(channel));
+             }
+         }
+@@ -2285,6 +2326,10 @@ impl AwdlEngine {
+                 ACTION_RATE
+             } else if five_ghz {
+                 self.tx_rate.rate()
++            } else if self.stack.bridge.is_some() && ethernet.len() > 1000 && self.bulk.is_active(Instant::now()) {
++                // Established 2.4 GHz bulk only. Keep control traffic and
++                // short frames at the original rates, with hardware fallback.
++                TxRate::Ofdm24M
+             } else {
+                 DATA_RATE
+             };
+@@ -2660,6 +2705,14 @@ mod tests {
+         // 2.4 GHz에서는 적응형 속도를 쓰지 않는다.
+         engine.active_channel = AWDL_CHANNEL;
+         assert_eq!(flush(&mut engine), [DATA_RATE, DATA_RATE, ACTION_RATE]);
++        engine.stack.bridge = Some(mpsc::sync_channel(1).0);
++        engine.bulk.active_until = None;
++        assert_eq!(flush(&mut engine), [DATA_RATE, DATA_RATE, ACTION_RATE]);
++        engine.bulk.active_until = Some(Instant::now() + BULK_HOLD);
++        assert_eq!(flush(&mut engine), [TxRate::Ofdm24M, TxRate::Ofdm24M, ACTION_RATE]);
++        engine.active_channel = 44;
++        engine.tx_rate.level = 1;
++        assert_eq!(flush(&mut engine), [TxRate::Ofdm54M, TxRate::Ofdm54M, ACTION_RATE]);
+     }
+
+     #[test]
 diff --git a/crates/rtl8812au-winusb/src/driver.rs b/crates/rtl8812au-winusb/src/driver.rs
 index 2653a60..197f531 100644
 --- a/crates/rtl8812au-winusb/src/driver.rs
