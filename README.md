@@ -8,7 +8,7 @@
 This branch runs Windfall's AirDrop receiver on Linux. [OWL](https://github.com/seemoo-lab/owl)
 provides the Apple Wireless Direct Link (AWDL) interface. Real iPhones have sent
 files to this receiver. On the hardware tested, transfers were slow and often failed.
-Sending from Windfall to an iPhone over AirDrop remains unverified.
+Sending from Linux to an iPhone over AirDrop remains unverified.
 
 **Start here** · [Linux setup and hardware notes](#running-it-on-linux) · [iPhone test results](#where-it-stands-with-an-iphone)
 
@@ -26,7 +26,7 @@ dotnet test WinDrop.Linux.slnf
 | [`main`](https://github.com/UvejsGj/Windfall/tree/main) | Core protocol, Windows app and CLI | Ordinary Windows Wi-Fi supports LAN peers. Native iPhone discovery needs an AWDL radio. |
 | `linux` (this branch) | AirDrop with Linux and OWL | Real iPhone → Linux transfers succeeded intermittently. The reverse direction is unverified. |
 | [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | QR code and Safari over a trusted local network | A real iPhone sent and received files through the browser. |
-| [`codex/archer-t2u`](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | One iPhone photo reached Windows. Windows could not discover the iPhone for sending. |
+| [`codex/archer-t2u`](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | One photo reached Windows and one text file reached the iPhone via the Archer. |
 
 ## Status
 
@@ -66,10 +66,10 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 |---|---|
 | iPhone → Windfall on Linux | **works**, verified on real devices. A share arrives whole or not at all; a failed one leaves nothing behind |
 | Reliability | **about one transfer in three** recently: 3 of 10 in session 10, none of 17 at another place in sessions 11–12, then 3 of 10 there in session 13. Every recent success finished within about 15 s, and whether small files fare better is the open question |
-| AirDrop from Windfall → iPhone | The Windows Archer test stopped at discovery. Two-way transfers have succeeded with simulated peers. |
+| AirDrop from Windfall → iPhone | One Windows → iPhone transfer succeeded with the Archer T2U on 15 December 2026. The tester opened `Windfall-test.txt` on the phone and verified `7M4Q`. Linux sending remains unverified. |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) received one photo through the dedicated Archer T2U (`2357:011F`) with WinUSB on 14 December 2026. No iPhone app or Linux bridge was needed. In the reverse test, Windfall reported “Bluetooth wake unavailable” and the iPhone did not appear. Ordinary LAN mode cannot discover an iPhone over AirDrop. |
+| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) received a photo from an iPhone on 14 December 2026 and sent a text file to it on 15 December. Both tests used a dedicated Archer T2U (`2357:011F`) with WinUSB. No iPhone app or Linux bridge was needed. Repeatability and other adapters remain untested. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the
@@ -401,8 +401,9 @@ wrong in a way that round-trips through itself perfectly:
   possible check. They decoded intact, and they are how the stored-block flag was found.
 
 opendrop is a reimplementation, so a shared misreading of Apple would pass it unnoticed.
-For **receiving**, an Apple device has now settled that. For **sending** it has not:
-nothing has yet been sent to an iPhone.
+Real iPhones have sent files to Windfall on Linux and Windows. A tester also
+opened a text file sent by the Windows Archer preview on an iPhone and
+verified the code inside. Sending from Linux still needs a live test.
 
 ## Contributing
 
