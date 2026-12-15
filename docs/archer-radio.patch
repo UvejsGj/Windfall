@@ -5,7 +5,7 @@ index 004c4d9..d92634c 100644
 @@ -1405,6 +1405,16 @@ dependencies = [
   "managed",
  ]
- 
+
 +[[package]]
 +name = "socket2"
 +version = "0.6.7"
@@ -38,10 +38,19 @@ index 004c4d9..d92634c 100644
   "mt7612u-winusb",
   "mt7921au-winusb",
 diff --git a/crates/airdrop-stack/src/net.rs b/crates/airdrop-stack/src/net.rs
-index 64f9b53..b255df0 100644
+index 64f9b53..61b9a1e 100644
 --- a/crates/airdrop-stack/src/net.rs
 +++ b/crates/airdrop-stack/src/net.rs
-@@ -511,6 +511,7 @@ impl Drop for Conn {
+@@ -486,6 +486,8 @@ struct Conn {
+     tx_waker: Arc<Mutex<Option<Waker>>>,
+     tx_closed: Arc<AtomicBool>,
+     app_closed: bool,
++    // Set only after the final ACK has had a transmit opportunity.
++    time_wait_at: Option<Instant>,
+ }
+
+ impl Conn {
+@@ -511,6 +513,7 @@ impl Drop for Conn {
  /// [`AwdlDevice::pop_tx_frame`]으로 송신 프레임을 꺼낸다. 새 TCP 연결은
  /// [`TcpBridgeStream`]으로 반환되어 tokio에서 TLS/HTTP를 처리할 수 있다.
  pub struct NetStack {
@@ -49,7 +58,7 @@ index 64f9b53..b255df0 100644
      pub device: AwdlDevice,
      iface: Interface,
      sockets: SocketSet<'static>,
-@@ -568,6 +569,7 @@ impl NetStack {
+@@ -568,6 +571,7 @@ impl NetStack {
              sockets,
              config,
              link_local,
@@ -57,16 +66,64 @@ index 64f9b53..b255df0 100644
              mdns_socket,
              mdns: None,
              listeners: Vec::new(),
-@@ -723,7 +725,7 @@ impl NetStack {
+@@ -669,6 +673,23 @@ impl NetStack {
+         self.listeners.len() + self.half_open.len() + self.pending_connects.len() + self.conns.len()
+     }
+
++    // smoltcp keeps the full socket and its buffers for ten seconds in TIME-WAIT.
++    // Prefer retaining them for retransmitted FINs. Under pressure recycle only
++    // the oldest finished exchange, never a live stream, SYN or half-close.
++    fn make_room(&mut self, needed: usize) {
++        while self.total_tcp_sockets() + needed > self.config.max_connections.max(1) {
++            let oldest = self.conns.iter().enumerate().filter_map(|(index, conn)| {
++                let at = conn.time_wait_at?;
++                let socket = self.sockets.get::<tcp::Socket>(conn.handle);
++                (conn.app_closed && conn.pending_tx.is_empty() && socket.send_queue() == 0
++                    && socket.recv_queue() == 0 && socket.state() == tcp::State::TimeWait)
++                    .then_some((at, index))
++            }).min();
++            let Some((_, index)) = oldest else { break };
++            self.sockets.remove(self.conns.swap_remove(index).handle);
++        }
++    }
++
+     /// 아웃바운드 TCP 연결을 시작하고, `Established` 시 스트림을 돌려주는 채널을 반환한다.
+     pub fn connect(
+         &mut self,
+@@ -699,6 +720,9 @@ impl NetStack {
+         let max_pending_out = (max_total / 2).max(1);
+         let reserve_in: usize = if max_total >= 4 { 2 } else { 0 };
+         let extra_reserve = reserve_in.saturating_sub(self.listeners.len());
++        if self.pending_connects.len() < max_pending_out {
++            self.make_room(1 + extra_reserve);
++        }
+         if self.pending_connects.len() >= max_pending_out
+             || self.total_tcp_sockets().saturating_add(extra_reserve) >= max_total
+         {
+@@ -723,7 +747,7 @@ impl NetStack {
          self.notify.notify_one();
      }
- 
+
 -    fn queue_mdns_multicast(&mut self, packet: &[u8]) {
 +    pub fn queue_mdns_multicast(&mut self, packet: &[u8]) {
          let socket = self.sockets.get_mut::<udp::Socket>(self.mdns_socket);
          if let Err(e) = socket.send_slice(packet, IpEndpoint::new(IpAddress::Ipv6(MDNS_GROUP), MDNS_PORT)) {
              log::warn!("Could not queue mDNS multicast: {e:?}");
-@@ -764,7 +766,12 @@ impl NetStack {
+@@ -745,8 +769,12 @@ impl NetStack {
+
+     fn refill_listeners(&mut self) {
+         let max_total = self.config.max_connections.max(1);
++        let backlog = self.config.listen_backlog.clamp(1, max_total);
++        if self.listeners.len() < backlog {
++            self.make_room(backlog - self.listeners.len());
++        }
+         let non_listener = self.conns.len() + self.half_open.len() + self.pending_connects.len();
+-        let target = self.config.listen_backlog.max(1).min(max_total.saturating_sub(non_listener));
++        let target = backlog.min(max_total.saturating_sub(non_listener));
+         while self.listeners.len() > target {
+             if let Some(handle) = self.listeners.pop() {
+                 self.sockets.remove(handle);
+@@ -764,7 +792,12 @@ impl NetStack {
          while self.iface.poll_ingress_single(now, &mut self.device, &mut self.sockets)
              != PollIngressSingleResult::None {}
          self.process_mdns(now);
@@ -80,7 +137,23 @@ index 64f9b53..b255df0 100644
          self.poll_pending_connects(now);
          self.pump_connections();
          if self.hold_egress_for_ack_coalescing(now) {
-@@ -831,7 +838,24 @@ impl NetStack {
+@@ -779,6 +812,15 @@ impl NetStack {
+             let pending = self.device.tx_pending();
+             self.iface.poll_egress(now, &mut self.device, &mut self.sockets);
+             if self.device.tx_pending() == pending {
++                if self.device.tx_gate_open && pending < self.device.max_queue {
++                    for conn in &mut self.conns {
++                        if conn.app_closed && conn.time_wait_at.is_none()
++                            && self.sockets.get::<tcp::Socket>(conn.handle).state() == tcp::State::TimeWait
++                        {
++                            conn.time_wait_at = Some(now);
++                        }
++                    }
++                }
+                 break;
+             }
+         }
+@@ -831,7 +873,24 @@ impl NetStack {
              }
          }
          for (data, src_ip, src) in incoming {
@@ -106,7 +179,7 @@ index 64f9b53..b255df0 100644
                  let peers = self.resolver.handle_packet(&data, src_ip, own_instance, now_ms);
                  for (id, ip) in self.resolver.take_departed_peers() {
                      self.discovered_peers.retain(|p| !(p.ip == ip && p.id.eq_ignore_ascii_case(&id)));
-@@ -860,7 +884,9 @@ impl NetStack {
+@@ -860,7 +919,9 @@ impl NetStack {
          }
          // SRV/AAAA가 빠진 피어에 대한 후속 질의 전송과, 대기 시간이 지난 피어의 폴백 확정
          let (queries, peers) = self.resolver.poll(now_ms);
@@ -117,10 +190,18 @@ index 64f9b53..b255df0 100644
          for query in queries {
              self.queue_mdns_multicast(&query);
          }
-@@ -1121,6 +1147,12 @@ pub struct TcpBridgeStream {
+@@ -993,6 +1054,7 @@ impl NetStack {
+             tx_waker: tx_waker.clone(),
+             tx_closed: tx_closed.clone(),
+             app_closed: false,
++            time_wait_at: None,
+         });
+         TcpBridgeStream {
+             rx: app_rx,
+@@ -1121,6 +1183,12 @@ pub struct TcpBridgeStream {
      pub remote: Option<SocketAddr>,
  }
- 
+
 +/// Windfall handles mDNS and terminates TLS in its own process.
 +pub enum BridgeEvent {
 +    Mdns(Vec<u8>),
@@ -130,10 +211,10 @@ index 64f9b53..b255df0 100644
  impl TcpBridgeStream {
      /// Stop sending buffered bytes on this connection when the transfer is cancelled.
      pub fn abort_handle(&self) -> impl FnOnce() + use<> {
-@@ -1204,6 +1236,39 @@ impl AsyncWrite for TcpBridgeStream {
+@@ -1204,6 +1272,39 @@ impl AsyncWrite for TcpBridgeStream {
  mod tests {
      use super::*;
- 
+
 +    #[test]
 +    fn bridge_requests_split_service_records_without_probing_guessed_peers() {
 +        use crate::mdns::{self, RData, Record, SERVICE, TYPE_PTR, TYPE_SRV};
@@ -168,15 +249,63 @@ index 64f9b53..b255df0 100644
 +    }
 +
      const REMOTE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
- 
+
      #[tokio::test]
+@@ -1571,6 +1672,47 @@ mod tests {
+     }
+
+     /// 대기 중인 아웃바운드 연결은 상한의 절반까지만 허용되고, 초과분은 소켓 할당 없이 거절된다.
++    #[test]
++    fn time_wait_reuse_preserves_active_streams_and_the_final_ack() {
++        let mut cfg = NetConfig::new([2, 0, 0, 0, 0, 1]);
++        cfg.max_connections = 3; // Two listeners and one outbound connection.
++        let (mut pc, mut phone, outgoing, incoming, mut now) =
++            established_pair_with_sender(cfg, NetConfig::new([2, 0, 0, 0, 0, 2]));
++        let addr = phone.link_local();
++        assert!(is_budget_error(&mut pc.connect(addr, AIRDROP_PORT, now)));
++        drop(outgoing);
++        pc.poll(now);
++        while let Some(frame) = pc.device.pop_tx_frame() {
++            assert!(phone.device.push_rx_frame(&frame));
++        }
++        phone.poll(now);
++        // The peer still has a live write half.
++        assert!(is_budget_error(&mut pc.connect(addr, AIRDROP_PORT, now)));
++        drop(incoming);
++        phone.poll(now);
++        pc.device.set_tx_gate(false);
++        while let Some(frame) = phone.device.pop_tx_frame() {
++            assert!(pc.device.push_rx_frame(&frame));
++        }
++        pc.poll(now);
++        assert_eq!(pc.sockets.get::<tcp::Socket>(pc.conns[0].handle).state(), tcp::State::TimeWait);
++        assert!(is_budget_error(&mut pc.connect(addr, AIRDROP_PORT, now)));
++        pc.device.set_tx_gate(true);
++        now += Duration::from_millis(10);
++        pc.poll(now);
++        while let Some(frame) = pc.device.pop_tx_frame() {
++            assert!(phone.device.push_rx_frame(&frame));
++        }
++        phone.poll(now);
++        assert!(phone.conns.is_empty(), "final ACK must reach the peer");
++        assert_eq!(pc.conns.len(), 1, "retain TIME-WAIT while idle");
++        let mut next = pc.connect(addr, AIRDROP_PORT, now);
++        assert!(next.try_recv().is_err());
++        assert_eq!(pc.pending_connects.len(), 1);
++        assert_eq!(pc.listeners.len(), 2);
++        assert_eq!(pc.total_tcp_sockets(), 3);
++    }
++
+     #[test]
+     fn connect_is_refused_when_outbound_budget_is_full() {
+         let now = Instant::from_millis(1);
 diff --git a/crates/app/Cargo.toml b/crates/app/Cargo.toml
 index 0437099..0ded58a 100644
 --- a/crates/app/Cargo.toml
 +++ b/crates/app/Cargo.toml
 @@ -18,6 +18,8 @@ name = "windrop-ui"
  path = "src/bin/windrop_ui.rs"
- 
+
  [dependencies]
 +base64 = "=0.22.1"
 +getrandom = "=0.4.3"
@@ -190,7 +319,7 @@ index 0437099..0ded58a 100644
 -tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 +tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "net", "io-util"] }
  tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
- 
+
  [target.'cfg(windows)'.dependencies.windows]
 @@ -47,6 +49,8 @@ features = [
      "Win32_Foundation",
@@ -364,10 +493,10 @@ index 0000000..2d25062
 +}
 diff --git a/crates/app/src/bin/windfall-t2u.rs b/crates/app/src/bin/windfall-t2u.rs
 new file mode 100644
-index 0000000..f985146
+index 0000000..f4fea7a
 --- /dev/null
 +++ b/crates/app/src/bin/windfall-t2u.rs
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,371 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Local radio companion for Windfall. No driver installer, LAN sockets or file receiver.
 +use airdrop_stack::mdns::MdnsConfig;
@@ -470,14 +599,26 @@ index 0000000..f985146
 +fn outbound(p: &Pipeline, ip: Ipv6Addr, port: u16, id: u64) {
 +    let rx = p.open_stream(ip, port);
 +    p.runtime_handle().spawn(async move {
-+        if let Ok(rx) = rx {
-+            if let Ok(Ok(Ok(tcp))) = timeout(Duration::from_secs(14), rx).await {
-+                if relay(tcp, id).await.is_ok() {
-+                    return;
++        let reason = match rx {
++            Err(_) => "unavailable",
++            Ok(rx) => match timeout(Duration::from_secs(14), rx).await {
++                Ok(Ok(Ok(tcp))) => {
++                    if relay(tcp, id).await.is_ok() {
++                        return;
++                    }
++                    "pipe"
 +                }
++                Ok(Ok(Err(e))) => match e.kind() {
++                    io::ErrorKind::WouldBlock => "capacity",
++                    io::ErrorKind::TimedOut => "timeout",
++                    io::ErrorKind::ConnectionRefused => "refused",
++                    _ => "connect",
++                },
++                Ok(Err(_)) => "unavailable",
++                Err(_) => "timeout",
 +            }
-+        }
-+        emit(json!({"event":"failed","id":id}));
++        };
++        emit(json!({"event":"failed","id":id,"reason":reason}));
 +    });
 +}
 +
@@ -734,7 +875,7 @@ index a21899f..4a55a0e 100644
 @@ -750,7 +750,7 @@ pub fn usb_target(entry: &DongleEntry) -> Option<(nusb::DeviceInfo, u8)> {
      Some((info, interface))
  }
- 
+
 -fn entry_claim(entry: &DongleEntry) -> Option<Result<(), nusb::Error>> {
 +pub(crate) fn entry_claim(entry: &DongleEntry) -> Option<Result<(), nusb::Error>> {
      let (info, interface) = usb_target(entry)?;
@@ -813,7 +954,7 @@ index a21899f..4a55a0e 100644
 -    restore_wifi_binding(instance_id, None)
 +    restore_wifi_binding(instance_id, Some("netrtwlanu.inf"))
  }
- 
+
  #[cfg(windows)]
 @@ -1206,8 +1256,8 @@ fn restore_wifi_binding(instance_id: &str, previous_inf: Option<&str>) -> Result
          Err(code) if code == helper_exit::DEVICE_OPEN_FAILED as u8 => {}
@@ -824,7 +965,7 @@ index a21899f..4a55a0e 100644
 +    // No system-wide device rescan in the Windfall build.
 +    Err(helper_exit::WIFI_DRIVER_FAILED as u8)
  }
- 
+
  /// Zadig 창 없이 무창(Silent)으로 지원되는 동글에 WinUSB 드라이버를 원클릭 설치한다.
 diff --git a/crates/app/src/pipeline.rs b/crates/app/src/pipeline.rs
 index e5d9922..b34829f 100644
@@ -832,7 +973,7 @@ index e5d9922..b34829f 100644
 +++ b/crates/app/src/pipeline.rs
 @@ -486,6 +486,7 @@ struct RadioControls {
  }
- 
+
  enum EngineCommand {
 +    Service(Option<MdnsConfig>),
      NudgePeer,
@@ -840,7 +981,7 @@ index e5d9922..b34829f 100644
          ip: Ipv6Addr,
 @@ -542,7 +543,17 @@ pub struct Pipeline {
  }
- 
+
  impl Pipeline {
 -    pub fn start(mut phy: Box<dyn RadioPhy>, config: PipelineConfig) -> Result<Self, PipelineError> {
 +    pub fn start(phy: Box<dyn RadioPhy>, config: PipelineConfig) -> Result<Self, PipelineError> {
@@ -884,13 +1025,13 @@ index e5d9922..b34829f 100644
 +                sender_id.clone(), config.hostname.clone(), link_local,
 +            )));
 +        }
- 
+
          let sender_identity = SenderIdentity {
              sender_id,
 @@ -862,6 +877,25 @@ impl Pipeline {
          self.link_local
      }
- 
+
 +    pub fn set_bridge_service(&self, config: Option<MdnsConfig>) -> Result<(), String> {
 +        self.cmd_tx.try_send(EngineCommand::Service(config)).map_err(|_| "Radio queue is unavailable".to_string())
 +    }
@@ -969,7 +1110,7 @@ index b78cf95..bc3bbbe 100644
 @@ -436,6 +436,42 @@ fn host_iqk_restores_registers_when_no_ready_bit_arrives() {
                       Err(DriverError::Disconnected)));
  }
- 
+
 +#[test]
 +fn archer_uses_measured_tx_for_rx_then_restores_on_error() {
 +    let mut io = mock(Rtl8821au, 0xff, 0xff);
@@ -1016,7 +1157,7 @@ index b5afadc..7f662d7 100644
 @@ -6,6 +6,8 @@ use crate::{
      efuse::Board, io::RegIo, regs::*, DriverError, Result,
  };
- 
+
 +pub(crate) mod archer;
 +
  const MAC_BB: [u16; 9] = [
@@ -1024,7 +1165,7 @@ index b5afadc..7f662d7 100644
      REG_3WIRE_SWA, REG_3WIRE_SWB, REG_CCA2ND, REG_CCASEL,
 @@ -104,12 +106,21 @@ pub(crate) fn calibrate(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()>
  }
- 
+
  fn measure(io: &mut impl RegIo, b: &Board, t: Tuning) -> Result<()> {
 +    prepare_mac(io)?;
 +    measure_paths(io, b, t)

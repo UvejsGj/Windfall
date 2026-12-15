@@ -9,21 +9,29 @@
 On 14 December 2026, an iPhone photo reached Windows through Share → AirDrop.
 On 15 December, the tester opened `Windfall-test.txt` on the iPhone and
 verified the code **7M4Q** after sending it from Windows with Preview 5.
-These were single successes on different builds. Both used a dedicated
-TP-Link Archer T2U with WinUSB alongside Intel Wi-Fi. No iPhone app or Linux
-bridge was needed. Repeatability and other adapters remain untested.
+Two additional Preview 5 round trips matched byte for byte before the
+third send failed. Tests used a dedicated TP-Link Archer T2U with WinUSB
+alongside Intel Wi-Fi. No iPhone app or Linux bridge was needed.
 
-Preview 4 found the phone but stalled after confirmation. Preview 5 opens a
-fresh connection after confirmation, checks that the receiver certificate
-matches the one seen during discovery, and limits the wait for an answer
-to the offer to 45 seconds. Always check the recipient before sending.
+**Preview 7** refreshes the phone's address and port when you select a
+file or press **F5**. It retries refused connections before the offer,
+keeps the receiver certificate check across confirmation, and frees
+completed connections when the radio runs out of slots. Always check the
+recipient before sending. This is an experimental build.
+
+**Live Preview 7 test, 15 December 2026.** The tester confirmed that all
+ten selected 100-byte files arrived on the iPhone in one Windows session.
+Windows received ten individual returns. Five were copies of one earlier
+test file and five were files 06–10. All ten SHA-256 hashes matched their
+respective originals, covering six distinct files. This run measured small
+transfers on one setup. Larger files and other adapters need separate tests.
 
 | What we checked | Result |
 |---|---|
 | TP-Link Archer T2U, USB ID `2357:011F` | Windows switched the dedicated adapter to WinUSB. Host-side transmit and receive calibration passed. |
 | Two simulated radios | A dropped upload left no files. A decline and a fresh 65,537-byte transfer both worked on the same simulated link. |
-| Independent software endpoints | Windfall and a Rust peer sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
-| Windfall automated tests | 328 protocol tests and 10 Windows app tests passed. The radio simulations run separately. |
+| Independent software endpoints | Preview 7 completed 50 consecutive simulated round trips. Each sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
+| Windfall automated tests | 337 protocol tests and 10 Windows app tests passed. The Rust radio suites passed 206 tests and skipped one hardware test. |
 | Physical Archer with WinUSB and an iPhone | The Windows inbox gained a photo. The tester verified the contents of the text file sent back to the phone. |
 
 [Try the simulation](#archer-t2u-on-windows) · [Use an existing AWDL interface](docs/windows-awdl.md) · [Use Safari for transfers now](https://github.com/UvejsGj/Windfall/tree/phone-page)
@@ -35,7 +43,7 @@ to the offer to 45 seconds. Always check the recipient before sending.
 | [`main`](https://github.com/UvejsGj/Windfall/tree/main) | Core protocol, Windows app and CLI | Ordinary Windows Wi-Fi supports LAN peers. Native iPhone discovery needs an AWDL radio. |
 | [`linux`](https://github.com/UvejsGj/Windfall/tree/linux) | AirDrop with Linux and OWL | Real iPhone → Linux transfers succeeded intermittently. The reverse direction is unverified. |
 | [`phone-page`](https://github.com/UvejsGj/Windfall/tree/phone-page) | QR code and Safari over a trusted local network | A real iPhone sent and received files through the browser. |
-| `codex/archer-t2u` (this branch) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | One photo reached Windows and one text file reached the iPhone via the Archer. |
+| `codex/archer-t2u` (this branch) | Windows AWDL preview with an Archer T2U or an existing `awdl0` | The tester confirmed ten Windows sends in one Preview 7 session. All ten returns matched their source files. |
 
 ## Archer T2U on Windows
 
@@ -60,6 +68,13 @@ dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio
 
 Expect four PASS messages for interruption, decline, a small file and a
 two-file round trip. The helper and Windfall must come from the same build.
+To check repeated transfers, use the following command. Expect 13 PASS
+messages including ten round trips without restarting the virtual radios.
+
+```powershell
+dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio --rounds 10
+```
+
 Run `& $radio --probe` to inspect an attached Archer. A result of
 `"ready":false` is expected with the stock Wi-Fi driver. For a read-only
 check of both driver choices and link state, run
@@ -148,10 +163,10 @@ whose upload mixed compressed and stored DVZip blocks. The log of every session 
 |---|---|
 | iPhone → Windfall on Linux | **works**, verified on real devices. A share arrives whole or not at all; a failed one leaves nothing behind |
 | Reliability | **about one transfer in three** recently: 3 of 10 in session 10, none of 17 at another place in sessions 11–12, then 3 of 10 there in session 13. Every recent success finished within about 15 s, and whether small files fare better is the open question |
-| AirDrop from Windfall → iPhone | One Windows → iPhone transfer succeeded with the Archer T2U on 15 December 2026. The tester opened `Windfall-test.txt` on the phone and verified `7M4Q`. Linux sending remains unverified. |
+| AirDrop from Windfall → iPhone | The tester received ten small text files on an iPhone from Windows using Preview 7 and an Archer T2U on 15 December 2026. Linux sending remains unverified. |
 | Speed | **12–27 KB/s** in recent sessions on the one card tested (Intel AX211), 15–40 KB/s earlier. A 200 KB photo takes ~15 s, a 2.5 MB one ~100 s. Largest to arrive: 3.6 MB as one file, 6.4 MB as a four-photo share (267 s). ~25 MB fails |
 | Phone setting | **Everyone for 10 Minutes** only. Contacts Only requires an Apple-issued identity, which a non-Apple device cannot hold |
-| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) received a photo from an iPhone on 14 December 2026 and sent a text file to it on 15 December. Both tests used a dedicated Archer T2U (`2357:011F`) with WinUSB. No iPhone app or Linux bridge was needed. Repeatability and other adapters remain untested. |
+| Windows AirDrop | The [Windows preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) received a photo from an iPhone on 14 December 2026 and sent a text file to it on 15 December. Both tests used a dedicated Archer T2U (`2357:011F`) with WinUSB. No iPhone app or Linux bridge was needed. See the [repeat tests](https://github.com/UvejsGj/Windfall/blob/codex/archer-t2u/docs/archer.md) for results on that adapter. Other adapters remain untested. |
 
 **The speed is the radio, not the protocol, and that is measured.** The AX211 can only
 run plain monitor mode, not *active* monitor mode, so it never acknowledges the frames the

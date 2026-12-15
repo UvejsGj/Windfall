@@ -4,11 +4,17 @@ using Windfall.Protocol.Discovery;
 using Windfall.Protocol.Tls;
 
 // No real adapters. Two virtual radios and two TCP streams carry Windfall TLS traffic.
-if (args.Length != 1) throw new ArgumentException("Specify the path to the built windfall-t2u.exe");
-using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
-var ct = deadline.Token;
-await LoopbackAsync(args[0], ct);
-await Interop.RunAsync(args[0], ct);
+int rounds = 1;
+if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
+    || !int.TryParse(args[2], out rounds) || rounds is < 1 or > 50))
+{
+    Console.Error.WriteLine("Usage: Windfall.UsbCheck <windfall-t2u.exe> [--rounds 1..50]");
+    return 2;
+}
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55 + (rounds - 1) * 5));
+await LoopbackAsync(args[0], deadline.Token);
+await Interop.RunAsync(args[0], rounds, deadline.Token);
+return 0;
 
 static async Task LoopbackAsync(string helper, CancellationToken ct)
 {

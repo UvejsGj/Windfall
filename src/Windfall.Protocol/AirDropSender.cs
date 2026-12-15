@@ -161,6 +161,10 @@ public sealed class AirDropSenderSession : IAsyncDisposable
             tls = null;
             return transfer;
         }
+        catch (T2uTransport.ConnectionRefused ex)
+        {
+            throw new IOException($"{step} failed. {ex.Message}", ex);
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             throw new TimeoutException($"{step} timed out.");

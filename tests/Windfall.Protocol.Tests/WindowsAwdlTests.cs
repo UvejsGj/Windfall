@@ -13,6 +13,90 @@ public sealed class WindowsAwdlTests
     private static readonly AirDropServiceRecord Service = new("Windfall-test", 8770, AirDropReceiverFlags.SupportsDvZip);
 
     [Fact]
+    public void Radio_failure_messages_distinguish_capacity_from_timeouts_and_ignore_unknown_codes()
+    {
+        Assert.Contains("busy", T2uTransport.FailureMessage("capacity"));
+        Assert.Contains("timed out", T2uTransport.FailureMessage("timeout"));
+        Assert.Equal(T2uTransport.FailureMessage(null), T2uTransport.FailureMessage("unexpected"));
+        Assert.DoesNotContain("USB", T2uTransport.FailureMessage(null));
+    }
+
+    private sealed class FastClock : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan due, TimeSpan period)
+            => new Timer(callback, state, TimeSpan.Zero, period);
+    }
+
+    [Fact]
+    public async Task Receiver_can_start_listening_after_the_first_two_tcp_attempts()
+    {
+        int calls = 0, queries = 0;
+        using var expected = new MemoryStream();
+        Task<Stream> Open(CancellationToken ct) => ++calls < 3
+            ? Task.FromException<Stream>(T2uTransport.ConnectionFailure("refused"))
+            : Task.FromResult<Stream>(expected);
+        var result = await T2uTransport.ConnectWhenReadyAsync(Open, () => queries++, default, new FastClock());
+        Assert.Same(expected, result);
+        Assert.Equal(3, calls);
+        Assert.Equal(1, queries);
+    }
+
+    [Theory]
+    [InlineData("refused", 8)]
+    [InlineData("pipe", 1)]
+    [InlineData("capacity", 1)]
+    [InlineData("timeout", 1)]
+    [InlineData(null, 1)]
+    public async Task Only_a_refused_tcp_handshake_is_retried_and_attempts_are_limited(string? code, int expected)
+    {
+        int calls = 0;
+        Task<Stream> Open(CancellationToken ct)
+        {
+            calls++;
+            throw T2uTransport.ConnectionFailure(code);
+        }
+        await Assert.ThrowsAnyAsync<IOException>(() =>
+            T2uTransport.ConnectWhenReadyAsync(Open, () => { }, default, new FastClock()));
+        Assert.Equal(expected, calls);
+    }
+
+    [Fact]
+    public async Task Cancellation_during_recovery_stops_before_a_second_connection()
+    {
+        using var stop = new CancellationTokenSource();
+        int calls = 0;
+        Task<Stream> Open(CancellationToken ct)
+        {
+            calls++;
+            throw T2uTransport.ConnectionFailure("refused");
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            T2uTransport.ConnectWhenReadyAsync(Open, stop.Cancel, stop.Token));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void A_new_AWDL_endpoint_replaces_the_old_one_without_repeating_duplicates()
+    {
+        var assembler = new ServiceAssembler("Archer", Link);
+        DnsMessage Announcement(string host, int port) => AirDropRecords.BuildAnnouncement(
+            Service with { Port = port }, "phone.local", [IPAddress.Parse(host)]);
+        var first = Announcement("fe80::44", 8770);
+        var original = Assert.Single(assembler.Absorb(first, 27));
+        Assert.Empty(assembler.Absorb(first, 27));
+        var changed = Announcement("fe80::54", 8771);
+        Assert.Empty(assembler.Absorb(changed, 28));
+        var replacement = Assert.Single(assembler.Absorb(changed, 27));
+        Assert.Equal(IPAddress.Parse("fe80::54%27"), replacement.EndPoint.Address);
+        Assert.Equal(8771, replacement.EndPoint.Port);
+        Assert.Equal(8770, original.EndPoint.Port);
+        Assert.Empty(assembler.Absorb(changed, 27));
+        Assert.Equal(8772, Assert.Single(assembler.Absorb(Announcement("fe80::54", 8772), 27)).EndPoint.Port);
+        Assert.Empty(assembler.Absorb(AirDropRecords.BuildGoodbye(Service, "phone.local"), 27));
+        Assert.Single(assembler.Absorb(changed, 27));
+    }
+
+    [Fact]
     public async Task Only_the_tunnel_address_goes_into_the_announcement()
     {
         var selected = AwdlLink.Select("tunnel", 27,

@@ -7,9 +7,24 @@ The [README](../README.md#archer-t2u-on-windows) covers the test setup.
 
 On 15 December 2026, Preview 4 found the iPhone but waited without an alert
 appearing on the phone. With Preview 5, the tester received the file on the
-iPhone and verified **7M4Q**. Each direction has one confirmed success on
-this hardware across separate builds. Receiving on Preview 5 still needs
-a live retest.
+iPhone and verified **7M4Q**. In a separate Preview 5 session, two 100-byte
+files traveled from Windows to the phone and back with matching SHA-256
+hashes. The third send failed. Preview 6 distinguished a refused connection
+from a local capacity problem, and the tester saw connection refusals on
+successive sends even with AirDrop visibility enabled.
+
+Preview 7 starts fresh discovery on a new selection or **F5**. If the
+receiver refuses a TCP connection, Windfall retries the same endpoint up
+to seven times with a short delay. It never repeats the offer or the file
+upload. The app still asks you to confirm the receiver and checks its
+certificate again before the offer.
+
+**Live Preview 7 test, 15 December 2026.** The tester confirmed that all
+ten selected 100-byte files arrived on the iPhone in one Windows session.
+Windows received ten individual returns. Five were copies of one earlier
+test file and five were files 06–10. All ten SHA-256 hashes matched their
+respective originals, covering six distinct files. This run measured small
+transfers on one setup. Larger files and other adapters need separate tests.
 
 ## Start without changing the driver
 
@@ -18,6 +33,14 @@ The two virtual radios communicate in memory. The second test uses a separate
 Rust AirDrop implementation. It accepts files only on the simulated link and
 sends the saved copies back over a new TLS connection. These tests bypass
 real radio timing, USB initialization, Bluetooth and the iPhone.
+
+For repeat testing, run **Test 10 round trips.cmd** or append
+`--rounds 10` to the UsbCheck command in the README. The first three checks
+cover an interrupted transfer, a decline and a single file. The next ten
+send two files each way on one running pair of simulated radios. UsbCheck
+compares the returned names and bytes, stopping at the first failure.
+It accepts 1 to 50 rounds. Starting the program ten times would reset the
+connection pool each time and miss the original failure.
 
 Use Windows x64. Only the Archer with USB ID `2357:011F` and the original
 `netrtwlanu.inf` Wi-Fi driver is eligible for this switch. Leave Windows
@@ -81,6 +104,9 @@ within 45 seconds, check its visibility and press **F5** to rediscover it.
 | Bluetooth signal sent | Windows reported an active broadcast for eight seconds. This does not confirm that the iPhone received it. Keep the phone unlocked and press **F5** if necessary. |
 | Archer · AWDL sync detected | The radio observed a nearby AWDL peer. Wait for a selectable device. |
 | Bluetooth discovery stopped | Record the Windows error shown. Check PC Bluetooth and press **F5**. |
+| Receiver discovery failed | Windfall could not open the initial connection. Keep the phone awake, press **F5** and wait for a fresh device listing. |
+| Reconnecting to the confirmed receiver failed | The connection failed before the file offer. Check the receiver again when retrying. |
+| All AirDrop connections are busy | Let any transfers finish before retrying. This is a local connection limit. |
 
 The app never toggles PC Bluetooth. Choosing a file starts a short
 discovery broadcast with no contact hashes. Clearing the selection or
@@ -126,5 +152,8 @@ The [patch](archer-radio.patch) adapts
 under GPL-2.0-only. Changes made on 14 December 2026 include the radio
 helper, the interactive setup tool, driver checks, simulated endpoints
 and the connection between the Rust and .NET processes. On 15 December
-2026 the helper gained follow-up discovery queries. Apply the patch to a
+2026 the helper gained follow-up discovery queries and separate connection
+error codes. When connection slots run out, it reclaims the oldest drained
+TIME-WAIT socket after a chance to send the final acknowledgment. The
+eight-socket limit is unchanged. Apply the patch to a
 clean checkout of that commit. Both programs must use protocol 2.

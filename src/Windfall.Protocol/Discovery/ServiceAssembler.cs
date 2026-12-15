@@ -9,7 +9,7 @@ namespace Windfall.Protocol.Discovery;
 /// A service is described across four record types — PTR names the instance, SRV gives
 /// its host and port, TXT carries the capability flags, and A/AAAA resolve the host —
 /// and they need not arrive together or in order. This holds the partial state until an
-/// instance has enough to be usable, then reports it once.
+/// instance has enough to be usable. On AWDL a changed endpoint is reported again.
 ///
 /// Shared by every transport, because the assembly is identical whether the records came
 /// off a local multicast socket or were relayed from a bridge. Only the delivery differs.
@@ -40,10 +40,10 @@ public sealed class ServiceAssembler
         public AirDropReceiverFlags Flags;
         public IPAddress? Address;
         public int InterfaceIndex;
+        public IPEndPoint? Reported;
     }
 
     private readonly Dictionary<string, Pending> _pending = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _reported = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Instance name we advertise ourselves, so we never report ourselves as a peer.</summary>
     public string? OwnInstance { get; set; }
@@ -65,7 +65,14 @@ public sealed class ServiceAssembler
                 if (record is AddressRecord a && !_link.Accepts(a.Address, interfaceIndex)) continue;
                 if (record.Ttl == 0)
                 {
-                    if (record is AddressRecord) _earlyAddresses.Remove(record.Name);
+                    if (record is AddressRecord expired)
+                    {
+                        if (_earlyAddresses.TryGetValue(record.Name, out var cached)
+                            && expired.Address.Equals(cached.Address)) _earlyAddresses.Remove(record.Name);
+                        foreach (var slot in _pending.Values)
+                            if (record.Name.Equals(slot.Host, StringComparison.OrdinalIgnoreCase)
+                                && expired.Address.Equals(slot.Address)) slot.Address = null;
+                    }
                     if (record is SrvRecord) _pending.Remove(record.Name);
                     if (record is PtrRecord ptr && ptr.Name.Equals(AirDropServiceRecord.ServiceType,
                         StringComparison.OrdinalIgnoreCase)) _pending.Remove(ptr.Target);
@@ -126,7 +133,8 @@ public sealed class ServiceAssembler
                     if (!string.Equals(slot.Host, address.Name, StringComparison.OrdinalIgnoreCase)) continue;
 
                     // Prefer link-local IPv6, which is what AirDrop actually uses.
-                    if (slot.Address is null || (address.Address.IsIPv6LinkLocal && !slot.Address.IsIPv6LinkLocal))
+                    if (_link is not null || slot.Address is null
+                        || (address.Address.IsIPv6LinkLocal && !slot.Address.IsIPv6LinkLocal))
                     {
                         slot.Address = address.Address;
                         slot.InterfaceIndex = interfaceIndex;
@@ -157,7 +165,6 @@ public sealed class ServiceAssembler
                 && _earlyAddresses.TryGetValue(slot.Host, out var early)
                 && early.Until > _clock.GetUtcNow()) slot.Address = early.Address;
             if (slot.Address is null || slot.Port == 0) continue;
-            if (!_reported.Add(instance)) continue;
 
             string display = instance.EndsWith(AirDropServiceRecord.ServiceType, StringComparison.OrdinalIgnoreCase)
                 ? instance[..^(AirDropServiceRecord.ServiceType.Length + 1)]
@@ -175,7 +182,10 @@ public sealed class ServiceAssembler
             if (address.IsIPv6LinkLocal)
                 address = new IPAddress(address.GetAddressBytes(), slot.InterfaceIndex);
 
-            ready.Add(new AirDropPeer(display, new IPEndPoint(address, slot.Port), slot.Flags, _transportName));
+            var endpoint = new IPEndPoint(address, slot.Port);
+            if (slot.Reported is not null && (_link is null || slot.Reported.Equals(endpoint))) continue;
+            slot.Reported = endpoint;
+            ready.Add(new AirDropPeer(display, endpoint, slot.Flags, _transportName));
         }
 
         return ready;

@@ -23,7 +23,8 @@ public sealed class T2uTransport : IAirDropTransport
     private readonly SemaphoreSlim _start = new(1), _send = new(1);
     private readonly SemaphoreSlim _refresh = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
-    private readonly Channel<AirDropPeer> _peers = Channel.CreateBounded<AirDropPeer>(128);
+    private readonly Channel<(ServiceAssembler Search, AirDropPeer Peer)> _peers =
+        Channel.CreateBounded<(ServiceAssembler, AirDropPeer)>(128);
     private readonly Channel<string> _incoming = Channel.CreateBounded<string>(12);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<string>> _pending = new();
     public event Action? Synchronized;
@@ -32,7 +33,7 @@ public sealed class T2uTransport : IAirDropTransport
     private bool _started;
     private Task? _pump;
     private AwdlLink _link = null!;
-    private ServiceAssembler _assembler = null!;
+    private volatile ServiceAssembler _assembler = null!;
 
     public T2uTransport() : this(Path.Combine(AppContext.BaseDirectory, "windfall-t2u.exe"), false) { }
     internal T2uTransport(string helper, bool simulate, bool interop = false)
@@ -108,13 +109,19 @@ public sealed class T2uTransport : IAirDropTransport
                     DnsMessage msg;
                     try { msg = DnsMessage.Parse(e.GetProperty("data").GetBytesFromBase64()); }
                     catch (DnsFormatException) { continue; }
-                    foreach (var peer in _assembler.Absorb(msg, 0)) _peers.Writer.TryWrite(peer);
+                    var search = _assembler;
+                    foreach (var peer in search.Absorb(msg, 0)) _peers.Writer.TryWrite((search, peer));
                     continue;
                 }
                 long id = e.GetProperty("id").GetInt64();
                 if (kind == "failed")
                 {
-                    if (_pending.TryGetValue(id, out var failed)) failed.TrySetException(new IOException("USB connection failed."));
+                    if (_pending.TryGetValue(id, out var failed))
+                    {
+                        var reason = e.TryGetProperty("reason", out var code) && code.ValueKind == JsonValueKind.String
+                            ? code.GetString() : null;
+                        failed.TrySetException(ConnectionFailure(reason));
+                    }
                     continue;
                 }
                 if (kind != "stream") throw new IOException("Unknown radio event.");
@@ -133,6 +140,21 @@ public sealed class T2uTransport : IAirDropTransport
             foreach (var task in _pending.Values) task.TrySetException(failure ?? new IOException("Radio stopped."));
         }
     }
+
+    internal sealed class ConnectionRefused() : IOException(
+        "The AirDrop receiver is not ready. Press F5 and choose it again.");
+
+    internal static IOException ConnectionFailure(string? reason) =>
+        reason == "refused" ? new ConnectionRefused() : new IOException(FailureMessage(reason));
+
+    internal static string FailureMessage(string? reason) => reason switch
+    {
+        "capacity" => "All AirDrop connections are busy. Wait a few seconds and try again.",
+        "timeout" => "AirDrop connection timed out. Check that the phone is awake and visible, then refresh discovery.",
+        "unavailable" => "The Archer radio is unavailable. Close and reopen Windfall.",
+        "pipe" => "Windfall lost contact with its local radio helper. Reopen Windfall.",
+        _ => "Could not connect to the AirDrop receiver. Refresh discovery and try again."
+    };
 
     public async Task<IAsyncDisposable> AdvertiseAsync(AirDropServiceRecord record, CancellationToken ct = default)
     {
@@ -156,6 +178,14 @@ public sealed class T2uTransport : IAirDropTransport
             try { await owner.WriteAsync(new { op = "withdraw" }, timeout.Token); }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException) { }
         }
+    }
+
+    /// <summary>Forget old endpoints for an explicit search without touching active streams.</summary>
+    public void RestartBrowse()
+    {
+        if (_ad is not { } ad) return;
+        _assembler = new ServiceAssembler(Name, _link) { OwnInstance = ad.InstanceName };
+        RefreshBrowse();
     }
 
     /// <summary>Coalesce an AWDL sync or Bluetooth wake with the next service query.</summary>
@@ -184,7 +214,11 @@ public sealed class T2uTransport : IAirDropTransport
             catch (Exception e) { _peers.Writer.TryComplete(e); }
         }
         Task query = QueryAsync();
-        try { await foreach (var peer in _peers.Reader.ReadAllAsync(token)) yield return peer; }
+        try
+        {
+            await foreach (var (search, peer) in _peers.Reader.ReadAllAsync(token))
+                if (ReferenceEquals(search, _assembler)) yield return peer;
+        }
         finally { lifetime.Cancel(); await query; }
     }
 
@@ -221,6 +255,30 @@ public sealed class T2uTransport : IAirDropTransport
         await StartAsync(ct);
         if (!_link.Accepts(peer.EndPoint.Address, 0) || peer.EndPoint.Port == 0)
             throw new ArgumentException("Expected a remote link-local IPv6 address on the Archer.");
+        return await ConnectWhenReadyAsync(token => ConnectOnceAsync(peer, token), RefreshBrowse, ct);
+    }
+
+    // A peer can advertise before it is listening. Only retry a refused TCP
+    // handshake, always with the same endpoint. No TLS or HTTP has started yet.
+    internal static async Task<Stream> ConnectWhenReadyAsync(Func<CancellationToken, Task<Stream>> connect,
+        Action refresh, CancellationToken ct, TimeProvider? clock = null)
+    {
+        clock ??= TimeProvider.System;
+        long started = clock.GetTimestamp();
+        for (int attempt = 0; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return await connect(ct); }
+            catch (ConnectionRefused) when (attempt < 7 && clock.GetElapsedTime(started) < TimeSpan.FromSeconds(7))
+            {
+                if (attempt % 3 == 0) refresh();
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1200, 400 * (attempt + 1))), clock, ct);
+            }
+        }
+    }
+
+    private async Task<Stream> ConnectOnceAsync(AirDropPeer peer, CancellationToken ct)
+    {
         long id = Interlocked.Increment(ref _id);
         var request = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = request;

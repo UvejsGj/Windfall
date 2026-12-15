@@ -241,7 +241,7 @@ public partial class MainWindow : Window
     }
 
     // File changes, retries and shutdown must never leave two publishers running.
-    private void RefreshDiscovery()
+    private void RefreshDiscovery(bool newSearch = false)
     {
         _wake?.Cancel();
         if (_shutdown.IsCancellationRequested || _advertisement is null
@@ -249,6 +249,12 @@ public partial class MainWindow : Window
 
         DiscoveryHeading.Text = "Looking for people nearby";
         DiscoveryHint.Text = AirDropHint;
+        if (newSearch && _transport is T2uTransport usb)
+        {
+            usb.RestartBrowse();
+            for (int i = _peers.Count - 1; i >= 0; i--)
+                if (_peers[i].State != PeerState.Sending) _peers.RemoveAt(i);
+        }
         if (_files.Count == 0) return;
         _wake = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
         _wakeTask = WakeNearbyAsync(_wake, _wakeTask);
@@ -380,16 +386,14 @@ public partial class MainWindow : Window
         {
             await foreach (AirDropPeer peer in _transport!.BrowseAsync(ct))
             {
-                AirDropPeer captured = peer;
-
-                await Dispatcher.InvokeAsync(() =>
-                {
-                    // The transport can surface the same instance more than once as
-                    // records arrive piecemeal; keep one tile per instance.
-                    if (_peers.Any(p => p.Peer.InstanceName == captured.InstanceName)) return;
-
-                    _peers.Add(new PeerViewModel(captured));
-                });
+                // The loop resumes on the dispatcher. Do not queue a stale
+                // announcement behind a later F5 or file selection.
+                var existing = _peers.FirstOrDefault(p => string.Equals(p.Peer.InstanceName,
+                    peer.InstanceName, StringComparison.OrdinalIgnoreCase));
+                if (existing is null) _peers.Add(new PeerViewModel(peer));
+                else if (_transport is T2uTransport && existing.State != PeerState.Sending
+                    && !existing.Peer.EndPoint.Equals(peer.EndPoint))
+                    _peers[_peers.IndexOf(existing)] = new PeerViewModel(peer);
             }
         }
         catch (OperationCanceledException) { }
@@ -604,7 +608,12 @@ public partial class MainWindow : Window
             var outgoing = selection.Select(AirDropOutgoingFile.FromPath).ToList();
             var transport = _transport ?? throw new IOException("The radio is offline.");
             var usb = transport as T2uTransport;
-            if (usb is not null) peer.Status = "Preparing…";
+            if (usb is not null)
+            {
+                peer.Status = "Preparing…";
+                if (_wake is null) RefreshDiscovery();
+                usb.RefreshBrowse();
+            }
             await using var prepared = usb is null ? null : await Task.Run(
                 () => AwdlUpload.PrepareAsync(outgoing, peer.Peer, _shutdown.Token), _shutdown.Token);
             long total = prepared?.Length ?? outgoing.Sum(f => f.TotalBytes);
@@ -618,7 +627,8 @@ public partial class MainWindow : Window
                 if (approved)
                 {
                     peer.Status = "Reconnecting";
-                    RefreshDiscovery();
+                    if (_wake is null) RefreshDiscovery();
+                    usb.RefreshBrowse();
                 }
                 return Task.FromResult(approved);
             }
@@ -806,7 +816,7 @@ public partial class MainWindow : Window
 
         _files.Clear();
         _files.AddRange(files);
-        RefreshDiscovery();
+        RefreshDiscovery(newSearch: true);
 
         int selection = ++_selection;
 
@@ -816,6 +826,7 @@ public partial class MainWindow : Window
 
         foreach (PeerViewModel peer in _peers)
         {
+            if (peer.State == PeerState.Sending) continue;
             peer.State = PeerState.Idle;
             peer.Progress = 0;
             peer.Status = "";
@@ -914,7 +925,7 @@ public partial class MainWindow : Window
         if (e.Key == Key.F5 && _pendingConsent is null && _files.Count > 0
             && _transport?.CanReachAppleDevices == true)
         {
-            if (!e.IsRepeat) RefreshDiscovery();
+            if (!e.IsRepeat) RefreshDiscovery(newSearch: true);
             e.Handled = true;
             return;
         }
