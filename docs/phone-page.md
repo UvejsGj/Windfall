@@ -5,11 +5,9 @@ hardware. WinDrop serves a small web page on the local network. The iPhone's cam
 scans a QR code on the PC, Safari opens the page, and files go both ways at ordinary
 Wi-Fi speed.
 
-**It is not AirDrop.** The PC does not appear in the iPhone's AirDrop list, and nothing
-here changes what [ADR-001](adr-001-transport-selection.md) found: an iPhone only does
-AirDrop over AWDL, which Windows cannot drive. This is the honest alternative for the
-person who has a Windows PC and an iPhone today. The AirDrop work over Linux and OWL
-carries on alongside it.
+This version transfers files through Safari. For the iPhone’s AirDrop list, see the
+[Windows Archer preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) or the
+[Linux receiver](https://github.com/UvejsGj/Windfall/tree/linux). [ADR-001](adr-001-transport-selection.md) explains the radio requirements.
 
 ## Using it
 
