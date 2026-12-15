@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-  <img src="assets/banner-light.png" width="100%" alt="Windfall">
+  <img src="assets/banner-light.png" width="100%" alt="Windfall for Linux: receive AirDrop from an iPhone on Linux">
 </picture>
 
 # Windfall for Linux
