@@ -9,8 +9,8 @@ as the code that does it.
 
 - For anything bigger than a small fix, open an issue first, so the approach can be agreed
   before the work is done.
-- Read [The one thing to understand first](README.md#the-one-thing-to-understand-first) in
-  the README, and skim [docs/protocol-notes.md](docs/protocol-notes.md) for the area you are
+- Read the [radio requirements](docs/technical-guide.md#radio-requirements) and skim
+  [docs/protocol-notes.md](docs/protocol-notes.md) for the area you are
   touching. Most of the protocol's surprises are recorded there with their evidence.
 
 ## Building and testing
@@ -22,7 +22,7 @@ dotnet test
 
 You need the .NET 8 SDK. The app is WPF and needs Windows; the protocol library and the CLI
 also run on Linux. Every test must pass. Python 3.12 is only needed to regenerate the bplist
-fixtures, which are committed. On Windows, see the README's note on Smart App Control.
+fixtures, which are committed. On Windows, see the [development environment notes](docs/technical-guide.md#windows-development-environment).
 
 ## How changes are judged
 
@@ -34,7 +34,7 @@ fixtures, which are committed. On Windows, see the README's note on Smart App Co
 - **Test against something we did not write.** A codec can be wrong in a way that
   round-trips through itself perfectly. Existing layers are checked against Python's
   `plistlib`, bsdtar/libarchive, python-zeroconf and opendrop; see
-  [On testing](README.md#on-testing). New parsers should be too, where an independent
+  [On testing](docs/technical-guide.md#on-testing). New parsers should be too, where an independent
   implementation exists.
 - **Comments explain why.** The code comments the reasoning and the evidence behind
   decisions that are not obvious, not what the next line does. Please match that.
@@ -45,10 +45,9 @@ fixtures, which are committed. On Windows, see the README's note on Smart App Co
 
 ## Tests with real devices
 
-Reaching an iPhone needs Linux with [OWL](https://github.com/seemoo-lab/owl) and a
-suitable Wi-Fi card; [docs/bridge-hardware-setup.md](docs/bridge-hardware-setup.md) is the
-runbook. Results from real devices are the most valuable thing you can contribute, working
-or not, and there is an issue template for them.
+For iPhone tests, see the [Linux receiver](https://github.com/UvejsGj/Windfall/blob/linux/docs/technical-guide.md#running-it-on-linux)
+and the [Windows Archer preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u).
+Use the device test issue template to report successes and failures.
 
 The repository is public, so redact before you share a log or a capture: device names,
 MAC addresses, UUIDs, IP addresses, and file names beyond the `IMG_xxxx` pattern.
