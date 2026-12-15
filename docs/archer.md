@@ -29,16 +29,24 @@ transfers on one setup. Other adapters still need separate tests.
 ## Measuring transfer speed
 
 Close other copies of Windfall first. Run **Measure speed.cmd** from the
-extracted Preview 8 folder, or start `Windfall.exe --t2u --measure` from a
+extracted Preview 9 folder, or start `Windfall.exe --t2u --measure` from a
 writable working directory. The app creates a fresh `Windfall-speed-*.csv`
-there. It records completed transfers only, with direction, item count,
-file bytes, encoded body bytes and durations in milliseconds. It omits file
-names, contents and device identifiers. Close Windfall to stop recording.
+there. It records completed transfers and interrupted uploads after approval.
+The columns cover direction, item count, file and archive sizes, elapsed
+time and consent wait in milliseconds, outcome and outgoing bytes written.
+It omits names, contents, device identifiers and error text. Close Windfall to stop recording.
 The usual launcher displays results without writing a log.
 
 - **Sending** starts after the iPhone accepts and ends when Windfall reads
   the successful upload response. Preparation, discovery and approval
   time are excluded.
+- **Confirming** means the PC has written the archive and is waiting for
+  the receiver's answer. A failed send shows how far the PC got. Check the
+  phone before retrying. Windfall never sends the same offer again on its own.
+- For speed comparisons, use only rows with `outcome=completed`.
+  `body_bytes_written` measures the sender's local progress. Some of those
+  bytes may still be waiting to go over Wi-Fi when a connection closes.
+  Failed uploads can report `io`, `idle`, `response`, `radio_stopped` or `failed`.
 - **Receiving** measures from the start of the approved upload read until
   the files are saved. The log separately records how long the upload
   waited for consent. Data buffered during this wait can inflate the

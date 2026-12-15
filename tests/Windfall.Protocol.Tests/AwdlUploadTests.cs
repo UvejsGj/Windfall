@@ -68,6 +68,87 @@ public sealed class AwdlUploadTests : IDisposable
     }
 
     [Fact]
+    public async Task Prepared_chunks_use_one_write_each_even_for_short_final_reads()
+    {
+        const int payload = 65536 - 8;
+        foreach (int tail in new[] { 0, 1, 15, 16, 255, 256, 4095, 4096, payload - 1 })
+        {
+            byte[] bytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(payload + tail);
+            using var wire = new UploadWire();
+            var body = new ChunkedWriteStream(wire);
+            int written = 0;
+            await body.CopyFromAsync(new MemoryStream(bytes), n => written += n, default);
+            await body.CompleteAsync();
+            Assert.Equal(tail == 0 ? 2 : 3, wire.Writes);
+            Assert.Equal(bytes.Length, written);
+            wire.Position = 0;
+            await using var reader = new HttpConnection(wire, false);
+            var decoded = await reader.ReadBodyAsync(new HttpHeaders().Set("Transfer-Encoding", "chunked"), 2 * payload);
+            Assert.True(bytes.AsSpan().SequenceEqual(decoded));
+        }
+    }
+
+    private sealed class UploadWire(int breakOn = -1) : MemoryStream
+    {
+        internal int Writes { get; private set; }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        {
+            if (++Writes == breakOn) throw new IOException("Pipe is broken.");
+            return base.WriteAsync(buffer, ct);
+        }
+    }
+
+    [Fact]
+    public async Task Mid_upload_disconnect_counts_only_finished_chunks_and_never_replays()
+    {
+        var file = FileWith("sample.zip", "");
+        File.WriteAllBytes(file.LocalPath, System.Security.Cryptography.RandomNumberGenerator.GetBytes(200_000));
+        await using var prepared = await AwdlUpload.PrepareAsync([file], Peer, default);
+        using var wire = new UploadWire(breakOn: 3); // request head, one chunk, then a broken pipe
+        await using var http = new HttpConnection(wire, false);
+        await Assert.ThrowsAsync<IOException>(() => prepared.SendAsync(http, [file], null, default));
+        Assert.Equal(65536 - 8, prepared.BodyBytesWritten);
+        Assert.True(prepared.BodyBytesWritten < prepared.Length);
+        Assert.False(wire.ToArray().AsSpan().EndsWith("\r\n0\r\n\r\n"u8));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => prepared.SendAsync(http, [file], null, default));
+        Assert.Equal(3, wire.Writes);
+    }
+
+    private sealed class SilentPhone : MemoryStream
+    {
+        private bool _accepted;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (_accepted)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return 0;
+            }
+            _accepted = true;
+            var ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+            ok.CopyTo(buffer);
+            return ok.Length;
+        }
+    }
+
+    [Fact]
+    public async Task Missing_upload_response_times_out_and_requires_another_offer()
+    {
+        var file = FileWith("one", "some data");
+        await using var prepared = await AwdlUpload.PrepareAsync([file], Peer, default);
+        using var wire = new SilentPhone();
+        await using var session = new AirDropSenderSession(wire, Peer.Flags, prepared: prepared)
+        {
+            UploadIdleTimeout = TimeSpan.FromMilliseconds(150)
+        };
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.True(await session.AskAsync(Ask(file), guard.Token));
+        await Assert.ThrowsAsync<TimeoutException>(() => session.UploadAsync([file], ct: guard.Token));
+        Assert.Equal(prepared.Length, prepared.BodyBytesWritten);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.UploadAsync([file]));
+    }
+
+    [Fact]
     public async Task Rejected_or_changed_selection_never_sends_a_body()
     {
         var a = FileWith("one", "one");

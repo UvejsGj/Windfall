@@ -13,9 +13,12 @@ public sealed class AwdlUpload : IAsyncDisposable
     private readonly FileStream _spool;
     private readonly AirDropOutgoingFile[] _selection;
     private readonly string _host;
+    private int _started;
     private readonly string _transferId = Guid.NewGuid().ToString("D").ToUpperInvariant();
     public long Length => _spool.Length;
     public long FileBytes { get; private init; }
+    /// <summary>Encoded bytes written locally. Only the final response confirms receipt.</summary>
+    public long BodyBytesWritten { get; private set; }
 
     private AwdlUpload(FileStream spool, AirDropOutgoingFile[] files, AirDropPeer peer)
     {
@@ -109,20 +112,16 @@ public sealed class AwdlUpload : IAsyncDisposable
     internal Task SendAsync(HttpConnection connection, IReadOnlyList<AirDropOutgoingFile> files,
         IProgress<long>? progress, CancellationToken ct)
     {
-        if (!_selection.SequenceEqual(files) || _spool.Position != 0)
+        if (!_selection.SequenceEqual(files) || Interlocked.Exchange(ref _started, 1) != 0)
             throw new InvalidOperationException("This upload must use the original selection exactly once.");
         var headers = Headers().Set("TransferID", _transferId)
             .Set("TotalBytes", Length.ToString(CultureInfo.InvariantCulture)).Set("Content-Type", "application/x-dvzip");
-        return connection.WriteStreamingRequestAsync("POST", "/Upload", headers, async (body, token) =>
-        {
-            var buffer = new byte[64 * 1024];
-            int count;
-            while ((count = await _spool.ReadAsync(buffer, token)) > 0)
+        return connection.WriteChunkedRequestAsync("POST", "/Upload", headers, (body, token) =>
+            body.CopyFromAsync(_spool, count =>
             {
-                await body.WriteAsync(buffer.AsMemory(0, count), token);
-                progress?.Report(_spool.Position);
-            }
-        }, ct);
+                BodyBytesWritten += count;
+                progress?.Report(BodyBytesWritten);
+            }, token), ct);
     }
 
     public ValueTask DisposeAsync() => _spool.DisposeAsync();

@@ -9,7 +9,7 @@ using Windfall.Protocol.Tls;
 // Both radios are in memory, there is no route to the host network or USB.
 internal static class Interop
 {
-    public static async Task RunAsync(string helper, int rounds, CancellationToken ct)
+    public static async Task RunAsync(string helper, int rounds, bool large, CancellationToken ct)
     {
         var folder = Directory.CreateTempSubdirectory("windfall-independent-");
         try
@@ -99,16 +99,34 @@ internal static class Interop
 
             async Task RoundTripAsync(int n, AirDropPeer peer)
             {
-                var source = new Dictionary<string, byte[]>
+                int bytes = large ? (n switch { 1 => 10, 2 => 50, _ => 100 }) * 1024 * 1024
+                    : 3 * 1024 * 1024 + 19;
+                var sizes = new Dictionary<string, int>
                 {
-                    [$"picture-{n}.bin"] = RandomNumberGenerator.GetBytes(3 * 1024 * 1024 + 19),
-                    [$"notes-{n}.txt"] = new byte[200001],
+                    [$"picture-{n}.bin"] = bytes,
+                    [$"notes-{n}.txt"] = 200001,
                 };
+                var source = new Dictionary<string, byte[]>();
                 var outgoing = new List<AirDropOutgoingFile>();
-                foreach (var (name, bytes) in source)
+                var buffer = new byte[256 * 1024];
+                foreach (var (name, size) in sizes)
                 {
                     string path = Path.Combine(folder.FullName, name);
-                    await File.WriteAllBytesAsync(path, bytes, ct);
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    await using (var file = File.Create(path))
+                    {
+                        if (name.EndsWith(".txt", StringComparison.Ordinal)) Array.Clear(buffer);
+                        for (int left = size; left > 0;)
+                        {
+                            int count = Math.Min(left, buffer.Length);
+                            if (name.EndsWith(".bin", StringComparison.Ordinal))
+                                RandomNumberGenerator.Fill(buffer.AsSpan(0, count));
+                            hash.AppendData(buffer, 0, count);
+                            await file.WriteAsync(buffer.AsMemory(0, count), ct);
+                            left -= count;
+                        }
+                    }
+                    source.Add(name, hash.GetHashAndReset());
                     outgoing.Add(AirDropOutgoingFile.FromPath(path));
                 }
                 await using var prepared = await AwdlUpload.PrepareAsync(outgoing, peer, ct);
@@ -119,14 +137,21 @@ internal static class Interop
                     var ask = new AirDropAskRequest("Windows-Test", "Windows", id, AirDropAskRequest.FinderBundleId,
                         outgoing.Select(f => f.ToEntry()).ToList());
                     if (!await session.AskAsync(ask, ct)) throw new IOException("Independent receiver declined.");
+                    long started = Stopwatch.GetTimestamp();
                     await session.UploadAsync(outgoing, null, ct);
+                    var elapsed = Stopwatch.GetElapsedTime(started);
+                    if (prepared.BodyBytesWritten != prepared.Length) throw new IOException("Short upload.");
+                    Console.WriteLine($"Simulated upload: {prepared.FileBytes} file bytes, {prepared.Length} encoded, {elapsed.TotalMilliseconds:F1} ms.");
                     Console.WriteLine("Rust accepted the upload. Waiting for a separate transfer back.");
                 }
                 var received = await results.Reader.ReadAsync(ct);
                 if (requests != n || received.Files.Count != source.Count) throw new IOException("Unexpected transfer count.");
                 foreach (var path in received.Files)
+                {
+                    await using var returned = File.OpenRead(path);
                     if (!source.Remove(Path.GetFileName(path), out var data)
-                        || !data.SequenceEqual(await File.ReadAllBytesAsync(path, ct))) throw new IOException("Round trip mismatch.");
+                        || !data.SequenceEqual(await SHA256.HashDataAsync(returned, ct))) throw new IOException("Round trip mismatch.");
+                }
                 Console.WriteLine($"PASS: Rust and .NET transferred {received.TotalBytes} bytes across two files in both directions.");
             }
         }

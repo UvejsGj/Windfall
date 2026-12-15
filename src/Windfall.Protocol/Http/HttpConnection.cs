@@ -168,12 +168,19 @@ public sealed class HttpConnection(Stream stream, bool ownsStream = true) : IAsy
     /// for /Upload, where the archive is generated on the fly and buffering it whole to
     /// learn its length would defeat the point of streaming.
     /// </summary>
-    public async Task WriteStreamingRequestAsync(
+    public Task WriteStreamingRequestAsync(
         string method,
         string target,
         HttpHeaders headers,
         Func<Stream, CancellationToken, Task> writeBody,
-        CancellationToken ct = default)
+        CancellationToken ct = default) => WriteChunkedRequestAsync(method, target, headers, writeBody, ct);
+
+    internal async Task WriteChunkedRequestAsync(
+        string method,
+        string target,
+        HttpHeaders headers,
+        Func<ChunkedWriteStream, CancellationToken, Task> writeBody,
+        CancellationToken ct)
     {
         headers.Set("Transfer-Encoding", "chunked");
 
@@ -421,6 +428,29 @@ internal sealed class ChunkedReadStream(HttpConnection connection) : Stream
 internal sealed class ChunkedWriteStream(Stream inner) : Stream
 {
     private bool _completed;
+
+    // Read a prepared archive directly into a reusable frame. Include the hex
+    // length and both CRLFs in one TLS write instead of two tiny extra records.
+    internal async Task CopyFromAsync(Stream source, Action<int> advanced, CancellationToken ct)
+    {
+        const int header = 6, trailer = 2;
+        var frame = new byte[64 * 1024];
+        var payload = frame.AsMemory(header, frame.Length - header - trailer);
+        frame[4] = (byte)'\r';
+        frame[5] = (byte)'\n';
+        while (true)
+        {
+            int count = await source.ReadAsync(payload, ct).ConfigureAwait(false);
+            if (count == 0) return;
+            if (!count.TryFormat(frame.AsSpan(0, 4), out int digits, "X", CultureInfo.InvariantCulture))
+                throw new InvalidOperationException("Chunk is too large.");
+            int start = 4 - digits;
+            frame.AsSpan(0, digits).CopyTo(frame.AsSpan(start));
+            "\r\n"u8.CopyTo(frame.AsSpan(header + count));
+            await inner.WriteAsync(frame.AsMemory(start, header + count + trailer - start), ct).ConfigureAwait(false);
+            advanced(count);
+        }
+    }
 
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
     {

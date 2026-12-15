@@ -244,10 +244,41 @@ public sealed class AirDropSenderSession : IAsyncDisposable
         if (_prepared is not null)
         {
             _accepted = false;
-            await _prepared.SendAsync(_connection, files, progress, ct);
+            // A slow archive can take minutes. Bound only a lack of progress,
+            // including a stalled final response. Never replay an accepted offer.
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            idle.CancelAfter(UploadIdleTimeout);
+            try
+            {
+                var watchdog = new UploadWatchdog(idle, UploadIdleTimeout, progress);
+                await _prepared.SendAsync(_connection, files, watchdog, idle.Token).ConfigureAwait(false);
+                idle.CancelAfter(UploadIdleTimeout);
+                await CheckUploadResponseAsync(idle.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && idle.IsCancellationRequested)
+            {
+                throw new TimeoutException("AirDrop stopped making progress.");
+            }
+            return;
         }
-        else await StreamArchiveAsync(files, progress, ct);
+        await StreamArchiveAsync(files, progress, ct);
+        await CheckUploadResponseAsync(ct);
+    }
 
+    internal TimeSpan UploadIdleTimeout { get; init; } = TimeSpan.FromSeconds(90);
+
+    private sealed class UploadWatchdog(CancellationTokenSource idle, TimeSpan delay, IProgress<long>? progress)
+        : IProgress<long>
+    {
+        public void Report(long value)
+        {
+            idle.CancelAfter(delay);
+            progress?.Report(value);
+        }
+    }
+
+    private async Task CheckUploadResponseAsync(CancellationToken ct)
+    {
         HttpResponseHead response = await _connection.ReadResponseHeadAsync(ct);
         await _connection.ReadBodyAsync(response.Headers, 64 * 1024, ct);
         if (!response.IsSuccess)

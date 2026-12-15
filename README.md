@@ -34,6 +34,6 @@ Open a photo or file, tap **Share → AirDrop**, then choose your PC. Accept onl
 
 ## How well does it work?
 
-Start with a small file. A photo and a short video opened on the iPhone. A ZIP of about 10 MB took 30 seconds. A larger ZIP of about 52 MB failed partway through. Keep the original until you've checked the copy.
+Start with a small file. A photo and a short video opened on the iPhone. In one Preview 9 test, a 10 MB ZIP took about 32 seconds and a 52 MB ZIP took just over four minutes. Large files can take a while. Keep the original until you've checked the copy.
 
 [Troubleshooting](docs/archer.md#sending-from-windows) · [Measure speed](docs/archer.md#measuring-transfer-speed) · [Technical guide](docs/technical-guide.md) · [All versions](https://github.com/UvejsGj/Windfall)

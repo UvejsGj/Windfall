@@ -18,6 +18,7 @@ public sealed class T2uTransport : IAirDropTransport
     public string InstanceId { get; } = Convert.ToHexString(
         System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
     public bool CanReachAppleDevices => _mode == "--t2u";
+    public bool RadioStopped => _pump is { IsCompleted: true } || (_started && _child.HasExited);
     private readonly string _mode;
     private readonly Process _child;
     private readonly SemaphoreSlim _start = new(1), _send = new(1);

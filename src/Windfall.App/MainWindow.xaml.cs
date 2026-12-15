@@ -674,13 +674,25 @@ public partial class MainWindow : Window
 
             var progress = new Progress<long>(sent =>
             {
-                if (total <= 0) return;
+                if (total <= 0 || peer.State != PeerState.Sending) return;
                 peer.Progress = Math.Min(1.0, (double)sent / total);
-                peer.Status = $"{peer.Progress * 100:0}%";
+                peer.Status = sent >= total ? "Confirming" : $"{Math.Min(99, peer.Progress * 100):0}%";
             });
 
             long started = Stopwatch.GetTimestamp();
-            await session.UploadAsync(outgoing, progress, _shutdown.Token);
+            try
+            {
+                await session.UploadAsync(outgoing, progress, _shutdown.Token);
+            }
+            catch (Exception error) when (prepared is not null && usb is not null && !_shutdown.IsCancellationRequested)
+            {
+                var attempt = new TransferSpeed(true, selection.Length, prepared.FileBytes, prepared.Length,
+                    Stopwatch.GetElapsedTime(started), TimeSpan.Zero);
+                var failure = attempt.Interrupted(prepared.BodyBytesWritten, error, usb.RadioStopped);
+                try { _measurements?.WriteLine(failure.Row); }
+                catch (IOException) { /* Keep the original failure visible. */ }
+                throw new IOException(failure.Message, error);
+            }
             var elapsed = Stopwatch.GetElapsedTime(started);
 
             peer.Progress = 1;

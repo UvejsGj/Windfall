@@ -38,6 +38,18 @@ messages including ten round trips without restarting the virtual radios.
 dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio --rounds 10
 ```
 
+For the large file check, run **Test large transfers.cmd** in the extracted
+preview or use the commands below. The first command simulates a receiver
+disconnecting mid-upload and verifies recovery on the same pair of radios.
+It also sends 10, 50 and 100 MiB random files with a small companion file
+to an independent Rust receiver and checks SHA-256 on the returns. Expect
+seven PASS lines. The second command tests packet loss in virtual time.
+
+```powershell
+dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio --large
+cargo test --manifest-path ..\Windfall-radio\Cargo.toml --locked --release -p airdrop-stack --lib bridge_upload_ -- --nocapture
+```
+
 Run `& $radio --probe` to inspect an attached Archer. A result of
 `"ready":false` is expected with the stock Wi-Fi driver. For a read-only
 check of both driver choices and link state, run
@@ -231,8 +243,55 @@ transfers on one setup. Other adapters still need separate tests.
 | TP-Link Archer T2U, USB ID `2357:011F` | Windows switched the dedicated adapter to WinUSB. Host-side transmit and receive calibration passed. |
 | Two simulated radios | A dropped upload left no files. A decline and a fresh 65,537-byte transfer both worked on the same simulated link. |
 | Independent software endpoints | Preview 7 completed 50 consecutive simulated round trips. Each sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
-| Windfall automated tests | 337 protocol tests and 13 Windows app tests passed. The Rust radio suites passed 206 tests and skipped one hardware test. |
+| Windfall automated tests | Preview 9 passed 340 protocol tests and 14 Windows app tests. The Rust radio suites passed 208 tests and skipped one hardware test. |
 | Physical Archer with WinUSB and an iPhone | The Windows inbox gained a photo. The tester verified the contents of the text file sent back to the phone. |
+
+### Preview 9 transfer measurements
+
+On 15 December 2026 the same iPhone received both ZIPs in one Windows
+session with the Archer T2U. The tester confirmed both arrivals.
+
+| Windows to iPhone | Preview 8 | Preview 9 | Preview 9 file speed |
+|---|---:|---:|---:|
+| ZIP, 10 MiB | 29.76 s | 31.64 s | 0.33 MB/s |
+| ZIP, 50 MiB | Failed partway | 248.66 s | 0.21 MB/s |
+
+The 50 MiB send completed on this attempt. The 10 MiB send was about
+6% slower by throughput. Each measurement is a single run.
+
+The iPhone returned the 50 MiB ZIP in 44.36 s at 1.18 MB/s. Windows
+recorded 52,429,122 bytes across the 52,428,946-byte ZIP and a 176-byte
+`._` companion file. The ZIP's SHA-256 matched the Windows original.
+The receive time excludes 0.91 s of consent wait.
+
+### Preview 9 software tests
+
+The helper limits outgoing connections on the Windows bridge to 18 TCP
+segments of unacknowledged data, with up to 12 queued frames per burst.
+This gives smoltcp 0.12 less data to finish sending before it can retransmit
+a missing segment. The receive buffer stays unchanged. Windfall combines
+each prepared HTTP chunk and its framing into one write to the TLS stream.
+The app stops a stalled upload after 90 seconds without local progress.
+The timeout restarts as chunks finish. A successful response is still required.
+
+Both versions used the same virtual link with a 160 ms transmit window
+every 256 ms and 4 ms of added ACK delay. The 4 MiB cases allowed two
+frames per open millisecond. The 50 MiB case allowed one. These figures
+measure simulated time to receive the payload, excluding TLS and file handling.
+
+| Virtual link | Original settings | Preview 9 |
+|---|---:|---:|
+| 4 MiB, no drops | 2.372 s | 2.418 s |
+| 4 MiB, every 113th frame dropped | 4.864 s | 2.847 s |
+| 4 MiB, every 43rd frame dropped | 49.796 s | 3.955 s |
+| 50 MiB, about 1% scattered loss, fixed seed | 88.666 s | 69.500 s |
+
+On the 50 MiB case the new settings increased throughput by about 28%.
+Some clean simulated links ran slower with the smaller queue. A separate
+test closed a real Windows named pipe through a simulated receiver after
+1 MiB. The sender reported failure, then handled a decline and a successful
+transfer without restarting. These tests cannot establish what closed the
+connection on the physical iPhone in Preview 8.
 
 ### Preview 8 transfer measurements
 

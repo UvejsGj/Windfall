@@ -1,22 +1,25 @@
 using System.Security.Cryptography;
 using Windfall.Protocol;
 using Windfall.Protocol.Discovery;
+using Windfall.Protocol.Http;
 using Windfall.Protocol.Tls;
 
 // No real adapters. Two virtual radios and two TCP streams carry Windfall TLS traffic.
 int rounds = 1;
-if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
+bool large = args.Length == 2 && args[1] == "--large";
+if (large) rounds = 3;
+else if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
     || !int.TryParse(args[2], out rounds) || rounds is < 1 or > 50))
 {
-    Console.Error.WriteLine("Usage: Windfall.UsbCheck <windfall-t2u.exe> [--rounds 1..50]");
+    Console.Error.WriteLine("Usage: Windfall.UsbCheck <windfall-t2u.exe> [--rounds 1..50 | --large]");
     return 2;
 }
-using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55 + (rounds - 1) * 5));
-await LoopbackAsync(args[0], deadline.Token);
-await Interop.RunAsync(args[0], rounds, deadline.Token);
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(large ? 300 : 55 + (rounds - 1) * 5));
+await LoopbackAsync(args[0], large, deadline.Token);
+await Interop.RunAsync(args[0], rounds, large, deadline.Token);
 return 0;
 
-static async Task LoopbackAsync(string helper, CancellationToken ct)
+static async Task LoopbackAsync(string helper, bool large, CancellationToken ct)
 {
     await using var radio = new T2uTransport(helper, simulate: true);
     var folder = Directory.CreateTempSubdirectory("windfall-usb-check-");
@@ -39,6 +42,47 @@ static async Task LoopbackAsync(string helper, CancellationToken ct)
         // Kill the first stream during an accepted upload, then make sure a
         // fresh connection can still decline or succeed with the same name.
         await InterruptAsync(radio, peer, client, server, folder.FullName, file, flags, ct);
+        if (large)
+        {
+            // Exercise a real broken named pipe on the sending side. The
+            // next two offers must still work without restarting the helper.
+            string path2 = Path.Combine(folder.FullName, "disconnect.bin");
+            await File.WriteAllBytesAsync(path2, RandomNumberGenerator.GetBytes(4 * 1024 * 1024), ct);
+            var sample = AirDropOutgoingFile.FromPath(path2);
+            await using var prepared = await AwdlUpload.PrepareAsync([sample], peer, ct);
+            async Task DropAfterFirstMiB()
+            {
+                await using var listener = radio.AcceptAsync(8770, ct).GetAsyncEnumerator();
+                if (!await listener.MoveNextAsync()) throw new IOException("Missing connection.");
+                await using var raw = listener.Current;
+                await using var tls = await AirDropTls.AuthenticateAsServerAsync(raw, server, ct);
+                await using var http = new HttpConnection(tls, ownsStream: false);
+                var ask = await http.ReadRequestHeadAsync(ct);
+                if (ask?.Target != "/Ask") throw new IOException("Missing offer.");
+                await http.ReadBodyAsync(ask.Headers, 65536, ct);
+                await http.WriteResponseAsync(200, "OK", new(), ReadOnlyMemory<byte>.Empty, ct);
+                var upload = await http.ReadRequestHeadAsync(ct);
+                if (upload?.Target != "/Upload") throw new IOException("Missing upload.");
+                await using var body = http.OpenBody(upload.Headers);
+                await body.ReadExactlyAsync(new byte[1024 * 1024], ct);
+            }
+            var drop = DropAfterFirstMiB();
+            await using var raw = await radio.ConnectAsync(peer, ct);
+            await using var tls = await AirDropTls.AuthenticateAsClientAsync(raw, client, ct);
+            await using var session = new AirDropSenderSession(tls, flags, prepared: prepared);
+            if (!await session.AskAsync(new("Test", "Windows", "1234", AirDropAskRequest.FinderBundleId,
+                [sample.ToEntry()]), ct)) throw new IOException("Offer declined.");
+            try
+            {
+                await session.UploadAsync([sample], null, ct);
+                throw new InvalidOperationException("A disconnected upload was reported as successful.");
+            }
+            catch (IOException) when (prepared.BodyBytesWritten > 0 && prepared.BodyBytesWritten < prepared.Length)
+            {
+                await drop.WaitAsync(ct);
+                Console.WriteLine($"PASS: Receiver disconnected at 1 MiB, sender stopped at {prepared.BodyBytesWritten} local bytes.");
+            }
+        }
         foreach (bool allow in new[] { false, true })
         {
             int asks = 0;

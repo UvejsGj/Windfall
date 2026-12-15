@@ -12,7 +12,7 @@ public class TransferSpeedTests
             TimeSpan.FromSeconds(2.5), TimeSpan.FromSeconds(7));
         Assert.Equal(2, sample.MegabytesPerSecond);
         Assert.Contains("2.00 MB/s", sample.Summary);
-        Assert.Equal("receive,2,5000000,3000000,2500.000,7000.000", sample.Row);
+        Assert.Equal("receive,2,5000000,3000000,2500.000,7000.000,completed,", sample.Row);
     }
 
     [Fact]
@@ -26,10 +26,24 @@ public class TransferSpeedTests
             CultureInfo.CurrentCulture = comma;
             var sample = new TransferSpeed(true, 1, 500_000, 300_000,
                 TimeSpan.FromMilliseconds(250.5), TimeSpan.Zero);
-            Assert.Equal("send,1,500000,300000,250.500,0.000", sample.Row);
+            Assert.Equal("send,1,500000,300000,250.500,0.000,completed,300000", sample.Row);
             Assert.Equal(TransferSpeed.Header.Split(',').Length, sample.Row.Split(',').Length);
         }
         finally { CultureInfo.CurrentCulture = original; }
+    }
+
+    [Fact]
+    public void Broken_pipe_reports_only_local_progress_and_omits_private_details()
+    {
+        var sample = new TransferSpeed(true, 1, 800_000, 400_000, TimeSpan.FromSeconds(12), TimeSpan.Zero);
+        var failure = sample.Interrupted(100_000, new IOException("private-phone-name"), false);
+        Assert.Equal("send,1,800000,400000,12000.000,0.000,io,100000", failure.Row);
+        Assert.Contains("25%", failure.Message);
+        Assert.DoesNotContain("private", failure.Message);
+        var pending = sample.Interrupted(400_000, new TimeoutException(), false);
+        Assert.Contains("confirmation", pending.Message);
+        Assert.Contains(",idle,", pending.Row);
+        Assert.Contains(",radio_stopped,", sample.Interrupted(0, new IOException(), true).Row);
     }
 
     [Fact]
