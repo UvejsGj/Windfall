@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-  <img src="assets/banner-light.png" width="100%" alt="Windfall">
+  <img src="assets/banner-light.png" width="100%" alt="Windfall phone page: your iPhone and PC, both ways, through Safari and a QR code">
 </picture>
 
 # Windfall for iPhone and Windows over Wi-Fi
