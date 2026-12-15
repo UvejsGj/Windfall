@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-  <img src="assets/banner-light.png" width="100%" alt="Windfall">
+  <img src="assets/banner-light.png" width="100%" alt="Windfall: share files between your PC and iPhone four ways, nothing to install on the phone">
 </picture>
 
 # Windfall
@@ -17,6 +17,31 @@ Windfall is an open-source app for sharing photos, videos and other files betwee
 | Share between two PCs | [Use this version](#share-between-two-pcs) | Windfall running on both computers |
 
 **For most iPhone users, start with Safari.** Scan a QR code on the PC and share files in either direction. Both AirDrop versions are experimental.
+
+## The other versions
+
+Each version lives on its own branch. Click a banner to open it.
+
+<a href="https://github.com/UvejsGj/Windfall/tree/phone-page">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banners/phone-page-dark.png">
+    <img src="assets/banners/phone-page-light.png" width="100%" alt="Phone page: your iPhone and PC, both ways, through Safari and a QR code">
+  </picture>
+</a>
+
+<a href="https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banners/archer-t2u-dark.png">
+    <img src="assets/banners/archer-t2u-light.png" width="100%" alt="AirDrop preview for Windows through a TP-Link Archer T2U">
+  </picture>
+</a>
+
+<a href="https://github.com/UvejsGj/Windfall/tree/linux">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banners/linux-dark.png">
+    <img src="assets/banners/linux-light.png" width="100%" alt="Windfall for Linux: receive AirDrop from an iPhone">
+  </picture>
+</a>
 
 ## Share between two PCs
 
