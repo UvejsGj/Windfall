@@ -1,8 +1,12 @@
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Windfall.Protocol.Archive;
 using Windfall.Protocol.Compression;
 using Windfall.Protocol.Discovery;
 using Windfall.Protocol.Http;
 using Windfall.Protocol.Plist;
+using Windfall.Protocol.Tls;
 
 namespace Windfall.Protocol;
 
@@ -112,6 +116,65 @@ public sealed class AirDropSenderSession : IAsyncDisposable
 
     public bool UsesDvZip => _prepared is not null || AirDropCompression.ShouldUseDvZip(_peerFlags);
 
+    /// <summary>Release the USB discovery connection before the user considers the
+    /// offer. Match the certificate on the fresh connection before sending any file
+    /// metadata, then use that one connection for both Ask and Upload.</summary>
+    public static async Task<AirDropSenderSession?> OpenAsync(IAirDropTransport transport,
+        AirDropPeer peer, X509Certificate2 certificate, AwdlUpload? prepared,
+        Func<AirDropReceiverIdentity?, Task<bool>> confirm, CancellationToken ct)
+    {
+        async Task<SslStream> Connect(CancellationToken token)
+        {
+            var raw = await transport.ConnectAsync(peer, token);
+            return await AirDropTls.AuthenticateAsClientAsync(raw, certificate, token);
+        }
+
+        using var phase = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (prepared is not null) phase.CancelAfter(TimeSpan.FromSeconds(30));
+        SslStream? tls = null;
+        string step = "Receiver discovery";
+        try
+        {
+            tls = await Connect(phase.Token);
+            var discovery = new AirDropSenderSession(tls, peer.Flags, ownsStream: true, prepared: prepared);
+            var identity = await discovery.DiscoverAsync(phase.Token);
+            if (prepared is null)
+            {
+                if (!await confirm(identity)) return null;
+                tls = null; // The session now owns the stream.
+                return discovery;
+            }
+            var pin = Fingerprint(tls);
+            await discovery.DisposeAsync();
+            tls = null;
+            phase.CancelAfter(Timeout.InfiniteTimeSpan);
+            if (string.IsNullOrWhiteSpace(identity?.ComputerName) || identity.ComputerName.Trim() == "Unknown")
+                throw new IOException("Missing receiver name. Check AirDrop visibility and try again.");
+            if (!await confirm(identity)) return null;
+            ct.ThrowIfCancellationRequested();
+            step = "Reconnecting to the confirmed receiver";
+            phase.CancelAfter(TimeSpan.FromSeconds(30));
+            tls = await Connect(phase.Token);
+            if (!CryptographicOperations.FixedTimeEquals(pin, Fingerprint(tls)))
+                throw new IOException("The receiver certificate changed. Choose the device again.");
+            var transfer = new AirDropSenderSession(tls, peer.Flags, ownsStream: true, prepared: prepared);
+            tls = null;
+            return transfer;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{step} timed out.");
+        }
+        finally
+        {
+            if (tls is not null) await tls.DisposeAsync();
+        }
+    }
+
+    private static byte[] Fingerprint(SslStream tls) =>
+        tls.RemoteCertificate?.GetCertHash(HashAlgorithmName.SHA256)
+        ?? throw new IOException("Missing receiver certificate.");
+
     /// <summary>
     /// Optional identity exchange. In Contacts-Only mode this is where the two sides
     /// compare contact hashes; in Everyone mode it yields nothing but the receiver's
@@ -137,13 +200,28 @@ public sealed class AirDropSenderSession : IAsyncDisposable
     public async Task<bool> AskAsync(AirDropAskRequest request, CancellationToken ct = default)
     {
         _accepted = false;
-        await PostPlistAsync("/Ask", BinaryPlistWriter.Write(_prepared?.Offer(request) ?? request.ToPlist()), ct);
-
-        HttpResponseHead response = await _connection.ReadResponseHeadAsync(ct);
-        await _connection.ReadBodyAsync(response.Headers, 1024 * 1024, ct);
-
-        _accepted = response.IsSuccess;
-        return _accepted;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (_prepared is not null) timeout.CancelAfter(TimeSpan.FromSeconds(45));
+        string step = "sending the offer";
+        try
+        {
+            await PostPlistAsync("/Ask", BinaryPlistWriter.Write(_prepared?.Offer(request) ?? request.ToPlist()), timeout.Token);
+            step = "waiting for the receiver to answer";
+            HttpResponseHead response = await _connection.ReadResponseHeadAsync(timeout.Token);
+            if (_prepared is not null && response.StatusCode != 200)
+            {
+                if (response.StatusCode is 401 or 403) return false;
+                throw new AirDropHttpException($"AirDrop offer returned HTTP {response.StatusCode}.");
+            }
+            step = "reading the answer";
+            await _connection.ReadBodyAsync(response.Headers, 1024 * 1024, timeout.Token);
+            _accepted = response.IsSuccess;
+            return _accepted;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Timed out {step}.");
+        }
     }
 
     /// <summary>

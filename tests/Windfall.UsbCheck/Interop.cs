@@ -74,12 +74,10 @@ internal static class Interop
                 var peer = browser.Current;
                 Console.WriteLine($"Discovered {peer}.");
                 await using var prepared = await AwdlUpload.PrepareAsync(outgoing, peer, ct);
-                await using (var raw = await radio.ConnectAsync(peer, ct))
-                await using (var tls = await AirDropTls.AuthenticateAsClientAsync(raw, certificate, ct))
-                await using (var session = new AirDropSenderSession(tls, peer.Flags, prepared: prepared))
+                await using (var session = await AirDropSenderSession.OpenAsync(radio, peer, certificate,
+                    prepared, identity => Task.FromResult(identity?.ComputerName == "Rust-Peer"), ct))
                 {
-                    if ((await session.DiscoverAsync(ct))?.ComputerName != "Rust-Peer")
-                        throw new IOException("Independent receiver identity did not match.");
+                    if (session is null) throw new IOException("Independent receiver identity did not match.");
                     var ask = new AirDropAskRequest("Windows-Test", "Windows", id, AirDropAskRequest.FinderBundleId,
                         outgoing.Select(f => f.ToEntry()).ToList());
                     if (!await session.AskAsync(ask, ct)) throw new IOException("Independent receiver declined.");

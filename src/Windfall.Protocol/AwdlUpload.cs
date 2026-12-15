@@ -73,7 +73,28 @@ public sealed class AwdlUpload : IAsyncDisposable
     {
         if (!request.Files.Select(f => f.FileName).SequenceEqual(_selection.Select(f => f.FileName)))
             throw new InvalidOperationException("Offer does not match the prepared files.");
-        var body = request.ToPlist();
+        // Use the text-only form for USB transfers. Windows shell thumbnails
+        // can be JPEGs, while the native file offer expects JPEG 2000.
+        var body = (request with { FileIcon = null }).ToPlist();
+        body["Files"] = request.Files.Select(f =>
+        {
+            var item = f.ToPlist();
+            item["ConvertMediaFormats"] = f.ConvertMediaFormats;
+            if (f.FileType == AirDropFileEntry.DefaultFileType && !f.IsDirectory)
+                item["FileType"] = Path.GetExtension(f.FileName).ToLowerInvariant() switch
+                {
+                    ".txt" or ".md" or ".log" => "public.plain-text",
+                    ".pdf" => "com.adobe.pdf",
+                    ".jpg" or ".jpeg" => "public.jpeg",
+                    ".png" => "public.png",
+                    ".heic" => "public.heic",
+                    ".mp4" => "public.mpeg-4",
+                    ".mov" => "com.apple.quicktime-movie",
+                    ".zip" => "public.zip-archive",
+                    _ => f.FileType
+                };
+            return (object?)item;
+        }).ToList();
         body["TransferID"] = new Dictionary<string, object?> { ["id"] = _transferId };
         body["TransferType"] = new Dictionary<string, object?> { ["files"] = new Dictionary<string, object?>() };
         return body;

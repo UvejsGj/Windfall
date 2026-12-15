@@ -261,7 +261,7 @@ public partial class MainWindow : Window
             if (source.IsCancellationRequested) return;
             DiscoveryHeading.Text = title;
             DiscoveryHint.Text = detail;
-            if (_peers.Count > 0) SetStatus(title);
+            if (_peers.Count > 0 && !_peers.Any(p => p.State == PeerState.Sending)) SetStatus(title);
         }
 
         try
@@ -609,22 +609,27 @@ public partial class MainWindow : Window
                 () => AwdlUpload.PrepareAsync(outgoing, peer.Peer, _shutdown.Token), _shutdown.Token);
             long total = prepared?.Length ?? outgoing.Sum(f => f.TotalBytes);
             peer.Status = "Connecting…";
-            await using Stream raw = await transport.ConnectAsync(peer.Peer, _shutdown.Token);
-            await using var ssl = await AirDropTls.AuthenticateAsClientAsync(raw, _certificate!, _shutdown.Token);
-            await using var session = new AirDropSenderSession(ssl, peer.Peer.Flags, prepared: prepared);
-            var identity = await session.DiscoverAsync(_shutdown.Token);
-            if (usb is not null)
+            Task<bool> Confirm(AirDropReceiverIdentity? identity)
             {
-                string name = PeerText.Printable(identity?.ComputerName ?? "");
-                if (string.IsNullOrWhiteSpace(name)) throw new IOException("The receiver did not return a name. Check AirDrop visibility.");
-                if (MessageBox.Show(this, $"Send {outgoing.Count} item(s) to {name}?\n\nThis name is supplied by the nearby device. Verify it before sending.",
-                    "Confirm AirDrop receiver", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                if (usb is null) return Task.FromResult(true);
+                string name = PeerText.Printable(identity!.ComputerName);
+                bool approved = MessageBox.Show(this, $"Send {outgoing.Count} item(s) to {name}?\n\nThis name is supplied by the nearby device. Verify it before sending.",
+                    "Confirm AirDrop receiver", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+                if (approved)
                 {
-                    peer.State = PeerState.Declined;
-                    peer.Status = "Cancelled";
-                    SetRoute(peer, RouteStep.Discover, failed: true);
-                    return;
+                    peer.Status = "Reconnecting";
+                    RefreshDiscovery();
                 }
+                return Task.FromResult(approved);
+            }
+            await using var session = await AirDropSenderSession.OpenAsync(transport, peer.Peer,
+                _certificate!, prepared, Confirm, _shutdown.Token);
+            if (session is null)
+            {
+                peer.State = PeerState.Declined;
+                peer.Status = "Cancelled";
+                SetRoute(peer, RouteStep.Discover, failed: true);
+                return;
             }
             peer.Status = "Waiting";
             SetRoute(peer, RouteStep.Ask);
@@ -635,7 +640,7 @@ public partial class MainWindow : Window
                 usb?.InstanceId ?? Guid.NewGuid().ToString(),
                 AirDropAskRequest.FinderBundleId,
                 outgoing.Select(f => f.ToEntry()).ToList(),
-                FileIcon: await fileIcon);
+                FileIcon: usb is null ? await fileIcon : null);
 
             if (!await session.AskAsync(ask, _shutdown.Token))
             {
@@ -670,7 +675,10 @@ public partial class MainWindow : Window
             peer.Status = "Failed";
             peer.Progress = 0;
             SetRoute(peer, reached, failed: true);
-            SetStatus($"Send failed: {PeerText.Printable(ex.Message)}");
+            string error = PeerText.Printable(ex.Message);
+            SetStatus($"Send failed: {error}");
+            if (_transport is T2uTransport && !_shutdown.IsCancellationRequested)
+                MessageBox.Show(this, error, "AirDrop send failed", MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }
 
@@ -829,7 +837,7 @@ public partial class MainWindow : Window
         // The protocol carries one preview for the whole request, taken from the first
         // item — the same choice opendrop makes. Started now rather than at send time, so
         // it is ready by the time someone taps a peer.
-        _fileIcon = File.Exists(_files[0])
+        _fileIcon = _transport is not T2uTransport && File.Exists(_files[0])
             ? FileIconCodec.CreateAsync(_files[0])
             : Task.FromResult<byte[]?>(null);
 

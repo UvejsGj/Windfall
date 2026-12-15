@@ -4,10 +4,12 @@ On 14 December 2026 a tester sent one photo through **Share → AirDrop**
 on an iPhone and confirmed it arrived on Windows. The inbox gained one
 file. We did not inspect the private photo or compare its bytes.
 The [README](../README.md#archer-t2u-on-windows) covers the test setup.
-The reverse test stopped before a recipient appeared. Windows reported
-Bluetooth off during a later check. That check cannot establish the radio
-state at the time of the failed transfer. Preview 4 still needs a live test
-in both directions.
+
+On 15 December 2026, Preview 4 found the iPhone but waited without an alert
+appearing on the phone. With Preview 5, the tester received the file on the
+iPhone and verified **7M4Q**. Each direction has one confirmed success on
+this hardware across separate builds. Receiving on Preview 5 still needs
+a live retest.
 
 ## Start without changing the driver
 
@@ -65,6 +67,12 @@ working setup, go to [Sending from Windows](#sending-from-windows).
    so the name alone cannot prove its identity. Cancel if unsure.
 4. Open the received file and check its contents. The bundled file has
    code **7M4Q**. Restore your usual AirDrop visibility when finished.
+
+Preview 5 reconnects after confirmation and compares the receiver's
+certificate with the one seen during discovery. This checks continuity.
+It cannot establish who owns the device. If the certificate changes,
+Windfall withholds the offer. If the phone does not respond to the offer
+within 45 seconds, check its visibility and press **F5** to rediscover it.
 
 | Message | What to do |
 |---|---|

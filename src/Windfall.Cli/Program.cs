@@ -420,20 +420,16 @@ static async Task<int> SendAsync(string[] args, CancellationToken ct)
 
     using X509Certificate2 certificate = AirDropCertificate.CreateSelfSigned(Environment.MachineName);
 
-    await using Stream raw = await transport.ConnectAsync(target, ct);
-    await using var ssl = await AirDropTls.AuthenticateAsClientAsync(raw, certificate, ct);
-    await using var session = new AirDropSenderSession(ssl, target.Flags, prepared: prepared);
-
-    AirDropReceiverIdentity? identity = await session.DiscoverAsync(ct);
-    if (identity is not null)
-        Console.WriteLine($"Peer identifies as '{PeerText.Printable(identity.ComputerName)}' ({PeerText.Printable(identity.ModelName)})");
-
-    if (usb is not null)
+    async Task<bool> Confirm(AirDropReceiverIdentity? identity)
     {
-        if (string.IsNullOrWhiteSpace(identity?.ComputerName)) throw new IOException("Receiver did not return a name.");
+        if (identity is not null)
+            Console.WriteLine($"Peer identifies as '{PeerText.Printable(identity.ComputerName)}' ({PeerText.Printable(identity.ModelName)})");
+        if (usb is null) return true;
         Console.Write("Check the receiver name. Send to this device? [y/N] ");
-        if (!string.Equals(await Console.In.ReadLineAsync(ct), "y", StringComparison.OrdinalIgnoreCase)) return 1;
+        return string.Equals(await Console.In.ReadLineAsync(ct), "y", StringComparison.OrdinalIgnoreCase);
     }
+    await using var session = await AirDropSenderSession.OpenAsync(transport, target, certificate, prepared, Confirm, ct);
+    if (session is null) return 1;
     var request = new AirDropAskRequest(
         Environment.MachineName,
         "Windows",
