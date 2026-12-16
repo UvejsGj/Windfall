@@ -419,6 +419,7 @@ public partial class MainWindow : Window
             DownloadDirectory = _downloadDirectory,
             Flags = flags,
             ConsentHandler = AskUserAsync,
+            ReceiveFailed = _measurements is null ? null : LogInterruptedReceive,
         });
 
         try
@@ -432,6 +433,17 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { await NetworkFailedAsync(ex); }
+    }
+
+    private void LogInterruptedReceive(AirDropReceiveFailure failure)
+    {
+        // Use the same dispatcher as the send and success rows. Only the
+        // anonymous counters go to disk, even if an exception contains a name.
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            try { _measurements?.WriteLine(TransferSpeed.InterruptedReceiveRow(failure)); }
+            catch (IOException) { /* Preserve the transfer error. */ }
+        });
     }
 
     private async Task ServeAsync(AirDropReceiver receiver, Stream raw, CancellationToken ct)
@@ -611,6 +623,7 @@ public partial class MainWindow : Window
         _routeOwner = peer;
         SetRoute(peer, RouteStep.Discover);
 
+        bool connectingToArcherPeer = false;
         try
         {
             var outgoing = selection.Select(AirDropOutgoingFile.FromPath).ToList();
@@ -640,6 +653,7 @@ public partial class MainWindow : Window
                 }
                 return Task.FromResult(approved);
             }
+            connectingToArcherPeer = usb is not null;
             await using var session = await AirDropSenderSession.OpenAsync(transport, peer.Peer,
                 _certificate!, prepared, Confirm, _shutdown.Token);
             if (session is null)
@@ -687,8 +701,9 @@ public partial class MainWindow : Window
             catch (Exception error) when (prepared is not null && usb is not null && !_shutdown.IsCancellationRequested)
             {
                 var attempt = new TransferSpeed(true, selection.Length, prepared.FileBytes, prepared.Length,
-                    Stopwatch.GetElapsedTime(started), TimeSpan.Zero);
-                var failure = attempt.Interrupted(prepared.BodyBytesWritten, error, usb.RadioStopped);
+                    Stopwatch.GetElapsedTime(started), TimeSpan.Zero, prepared.MaxWriteGap);
+                var failure = attempt.Interrupted(prepared.BodyBytesWritten, error, usb.RadioStopped,
+                    prepared.RequestWritten);
                 try { _measurements?.WriteLine(failure.Row); }
                 catch (IOException) { /* Keep the original failure visible. */ }
                 throw new IOException(failure.Message, error);
@@ -701,7 +716,7 @@ public partial class MainWindow : Window
             SetRoute(peer, RouteStep.Done);
             if (prepared is not null)
                 ShowTransfer("Sent", new(true, selection.Length, prepared.FileBytes, prepared.Length,
-                    elapsed, TimeSpan.Zero));
+                    elapsed, TimeSpan.Zero, prepared.MaxWriteGap));
         }
         catch (Exception ex)
         {
@@ -713,7 +728,14 @@ public partial class MainWindow : Window
             string error = PeerText.Printable(ex.Message);
             SetStatus($"Send failed: {error}");
             if (_transport is T2uTransport && !_shutdown.IsCancellationRequested)
+            {
+                // A connection can die while the phone changes its advertised
+                // endpoint. Forget old addresses, never repeat the offer or data.
+                if (connectingToArcherPeer && _transport is T2uTransport { RadioStopped: false }
+                    && ex is IOException or TimeoutException or Windfall.Protocol.Http.AirDropHttpException)
+                    RefreshDiscovery(newSearch: true);
                 MessageBox.Show(this, error, "AirDrop send failed", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
         }
     }
 

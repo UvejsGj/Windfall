@@ -314,11 +314,29 @@ internal sealed class DvZipBlockStream(Stream source, long length) : Stream
 /// Buffers written bytes into fixed-size blocks and emits each as a length-prefixed
 /// zlib stream. Does not close the underlying stream: the HTTP body outlives it.
 /// </summary>
-public sealed class DvZipWriteStream(Stream inner, int blockSize = DvZip.DefaultBlockSize) : Stream
+public sealed class DvZipWriteStream : Stream
 {
-    private readonly byte[] _buffer = new byte[blockSize];
+    private readonly Stream _inner;
+    private readonly int _blockSize;
+    private readonly byte[] _buffer;
+    private readonly MemoryStream?[] _frames;
     private int _buffered;
     private bool _completed;
+
+    public DvZipWriteStream(Stream inner, int blockSize = DvZip.DefaultBlockSize)
+        : this(inner, blockSize, 1) { }
+
+    // Only the offline Archer spool batches work. Streaming callers keep
+    // their one-block latency. No tasks or file handles outlive the batch.
+    internal DvZipWriteStream(Stream inner, int blockSize, int batchSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        _inner = inner;
+        _blockSize = blockSize;
+        _buffer = new byte[checked(blockSize * batchSize)];
+        _frames = new MemoryStream?[batchSize];
+    }
 
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
     {
@@ -332,7 +350,7 @@ public sealed class DvZipWriteStream(Stream inner, int blockSize = DvZip.Default
             buffer = buffer[take..];
 
             if (_buffered == _buffer.Length)
-                await FlushBlockAsync(ct);
+                await FlushBatchAsync(ct);
         }
     }
 
@@ -346,31 +364,37 @@ public sealed class DvZipWriteStream(Stream inner, int blockSize = DvZip.Default
 
         // A trailing partial block is emitted; an empty one is not, because a
         // zero-length block is not a legal frame.
-        if (_buffered > 0) await FlushBlockAsync(ct);
+        if (_buffered > 0) await FlushBatchAsync(ct);
 
-        await inner.FlushAsync(ct);
+        await _inner.FlushAsync(ct);
     }
 
-    private async Task FlushBlockAsync(CancellationToken ct)
+    private async Task FlushBatchAsync(CancellationToken ct)
     {
-        using var compressed = new MemoryStream();
-
-        // leaveOpen so the MemoryStream survives; disposing ZLibStream is what flushes
-        // the final deflate block and writes the Adler-32 trailer, so it must happen
-        // before the bytes are read back.
-        await using (var deflate = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+        int bytes = _buffered;
+        _buffered = 0; // DisposeAsync must never replay a partially written batch.
+        int count = 1 + (bytes - 1) / _blockSize;
+        void Encode(int i)
         {
-            await deflate.WriteAsync(_buffer.AsMemory(0, _buffered), ct);
+            int start = i * _blockSize;
+            var frame = _frames[i] ??= new MemoryStream(_blockSize + 1024);
+            frame.SetLength(0);
+            frame.Position = 4;
+            using (var zlib = new ZLibStream(frame, CompressionLevel.Optimal, leaveOpen: true))
+                zlib.Write(_buffer, start, Math.Min(bytes - start, _blockSize));
+            BinaryPrimitives.WriteUInt32BigEndian(frame.GetBuffer(), (uint)(frame.Length - 4));
         }
 
-        var header = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)compressed.Length);
-
-        await inner.WriteAsync(header, ct);
-        compressed.Position = 0;
-        await compressed.CopyToAsync(inner, ct);
-
-        _buffered = 0;
+        ct.ThrowIfCancellationRequested();
+        if (count == 1) Encode(0);
+        else Parallel.For(0, count, new ParallelOptions { CancellationToken = ct }, Encode);
+        // Every zlib trailer is complete. Write in archive order even if
+        // an easily compressed later block finished first.
+        for (int i = 0; i < count; i++)
+        {
+            var frame = _frames[i]!;
+            await _inner.WriteAsync(frame.GetBuffer().AsMemory(0, (int)frame.Length), ct);
+        }
     }
 
     public override bool CanRead => false;

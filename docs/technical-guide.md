@@ -38,15 +38,17 @@ messages including ten round trips without restarting the virtual radios.
 dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio --rounds 10
 ```
 
-For the large file check, run **Test large transfers.cmd** in the extracted
-preview or use the commands below. The first command simulates a receiver
-disconnecting mid-upload and verifies recovery on the same pair of radios.
-It also sends 10, 50 and 100 MiB random files with a small companion file
-to an independent Rust receiver and checks SHA-256 on the returns. Expect
-seven PASS lines. The second command tests packet loss in virtual time.
+**Test large transfers.cmd** uses 10, 50 and 100 MiB random files.
+**Test 1 GiB.cmd** uses 100 MiB, 500 MiB and 1 GiB. The latter needs at
+least 6 GiB free on the temporary drive. Each run tests a broken stream
+and a missing final response, rediscovers the peer, then sends each file
+with a small companion to the independent Rust endpoint. The return trip
+uses a separate connection. Both SHA-256 digests must match. Expect eight
+PASS lines per run. The Cargo command tests packet loss in virtual time.
 
 ```powershell
 dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio --large
+dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio --stress
 cargo test --manifest-path ..\Windfall-radio\Cargo.toml --locked --release -p airdrop-stack --lib bridge_upload_ -- --nocapture
 ```
 
@@ -245,6 +247,46 @@ transfers on one setup. Other adapters still need separate tests.
 | Independent software endpoints | Preview 7 completed 50 consecutive simulated round trips. Each sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
 | Windfall automated tests | Preview 9 passed 340 protocol tests and 14 Windows app tests. The Rust radio suites passed 208 tests and skipped one hardware test. |
 | Physical Archer with WinUSB and an iPhone | The Windows inbox gained a photo. The tester verified the contents of the text file sent back to the phone. |
+
+### Preview 11 large transfers and recovery
+
+On 16 December 2026 an Archer T2U and an iPhone completed a live
+Windows-to-iPhone upload of a 104,857,740-byte ZIP. Windfall received the
+success response after 222.48 seconds (0.47 MB/s). On the first return
+the iPhone reported Sent, but Windows reported a closed connection before
+a chunk header. No ZIP was saved. That error alone cannot tell how much
+of the archive reached the PC.
+
+On a second return in the same Windows session, the ZIP matched the
+original SHA-256. The PC recorded 104,857,916 bytes including 176 bytes
+of companion data in 85.78 seconds (1.22 MB/s), excluding 2.01 seconds
+waiting for approval. These are single observations on one setup.
+The 500 MiB and 1 GiB results below are software tests.
+
+The USB sender prepares up to four independent 128 KiB DVZip blocks at
+once and writes them in order. In an initial local comparison, preparing
+a 100 MiB random file and a 200,001-byte companion took 1.99 seconds
+with serial compression and 0.65 seconds with batching. The measurement
+excludes wireless transfer. The radio helper and settings are unchanged
+from Preview 9 Fast.
+
+The simulated .NET and Rust peers exchanged 100 MiB, 500 MiB and 1 GiB
+files plus the companion in one session. Both hashes matched on each
+return. When the receiver disconnected after 1 MiB, the sender detected
+a closed Windows pipe. In another test the receiver read the whole
+request but closed before replying. Neither counted as success.
+Discovery restarted after each interruption. A decline and a fresh
+approved transfer worked on the same virtual radios. Windfall never
+replays an accepted offer. The cause of Preview 8's physical disconnect
+is still unknown.
+
+During live testing the first Archer calibration failed because the
+samples disagreed. Reopening the app worked. The packaged build retries
+that specific startup failure once. The [optional timing log](archer.md#measuring-transfer-speed)
+records the longest local write gap, whether the request was flushed and
+how far interrupted receives got. These changes were tested separately
+from the live transfers. Preview 11 passed 354 protocol tests and
+16 Windows app tests.
 
 ### Preview 9 transfer measurements
 

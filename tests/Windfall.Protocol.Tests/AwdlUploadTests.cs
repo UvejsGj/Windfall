@@ -44,6 +44,7 @@ public sealed class AwdlUploadTests : IDisposable
         using var wire = new MemoryStream();
         await using var connection = new HttpConnection(wire, ownsStream: false);
         await prepared.SendAsync(connection, [file], null, default);
+        Assert.True(prepared.RequestWritten);
         wire.Position = 0;
         var head = Assert.IsType<HttpRequestHead>(await connection.ReadRequestHeadAsync());
         Assert.True(head.Headers.IsChunked);
@@ -108,10 +109,67 @@ public sealed class AwdlUploadTests : IDisposable
         await using var http = new HttpConnection(wire, false);
         await Assert.ThrowsAsync<IOException>(() => prepared.SendAsync(http, [file], null, default));
         Assert.Equal(65536 - 8, prepared.BodyBytesWritten);
+        Assert.False(prepared.RequestWritten);
         Assert.True(prepared.BodyBytesWritten < prepared.Length);
         Assert.False(wire.ToArray().AsSpan().EndsWith("\r\n0\r\n\r\n"u8));
         await Assert.ThrowsAsync<InvalidOperationException>(() => prepared.SendAsync(http, [file], null, default));
         Assert.Equal(3, wire.Writes);
+    }
+
+    [Fact]
+    public async Task All_body_bytes_do_not_imply_the_final_chunk_was_sent()
+    {
+        var file = FileWith("tail.txt", "small");
+        await using var prepared = await AwdlUpload.PrepareAsync([file], Peer, default);
+        using var wire = new UploadWire(breakOn: 3); // headers, whole body, failing terminator
+        await using var http = new HttpConnection(wire, false);
+        await Assert.ThrowsAsync<IOException>(() => prepared.SendAsync(http, [file], null, default));
+        Assert.Equal(prepared.Length, prepared.BodyBytesWritten);
+        Assert.False(prepared.RequestWritten);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => prepared.SendAsync(http, [file], null, default));
+        Assert.Equal(3, wire.Writes);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(131071)]
+    [InlineData(131072)]
+    [InlineData(524288)]
+    [InlineData(1048583)]
+    public async Task Batched_encoding_preserves_block_order_and_wire_bytes(int bytes)
+    {
+        var source = new byte[bytes];
+        new Random(11).NextBytes(source);
+        // Alternate easy and difficult blocks across two batches.
+        for (int i = 0; i + 131072 <= bytes; i += 262144)
+            Array.Clear(source, i, 131072);
+        async Task<byte[]> Encode(int batchSize)
+        {
+            using var output = new MemoryStream();
+            await using var encoder = new DvZipWriteStream(output, 131072, batchSize);
+            for (int pos = 0; pos < bytes; pos += 50000)
+                await encoder.WriteAsync(source.AsMemory(pos, Math.Min(50000, bytes - pos)));
+            await encoder.CompleteAsync();
+            return output.ToArray();
+        }
+        byte[] encoded = await Encode(4);
+        byte[] serial = await Encode(1);
+        Assert.True(encoded.AsSpan().SequenceEqual(serial));
+        using var decoded = new MemoryStream();
+        await DvZip.DecompressAsync(new MemoryStream(encoded), decoded);
+        Assert.True(decoded.ToArray().AsSpan().SequenceEqual(source));
+    }
+
+    [Fact]
+    public async Task A_failed_batch_is_never_replayed_at_disposal()
+    {
+        using var wire = new UploadWire(breakOn: 2);
+        await using (var encoder = new DvZipWriteStream(wire, 1024, 4))
+        {
+            await Assert.ThrowsAsync<IOException>(() => encoder.WriteAsync(new byte[4096]).AsTask());
+        }
+        Assert.Equal(2, wire.Writes);
     }
 
     private sealed class SilentPhone : MemoryStream
@@ -145,6 +203,7 @@ public sealed class AwdlUploadTests : IDisposable
         Assert.True(await session.AskAsync(Ask(file), guard.Token));
         await Assert.ThrowsAsync<TimeoutException>(() => session.UploadAsync([file], ct: guard.Token));
         Assert.Equal(prepared.Length, prepared.BodyBytesWritten);
+        Assert.True(prepared.RequestWritten);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.UploadAsync([file]));
     }
 

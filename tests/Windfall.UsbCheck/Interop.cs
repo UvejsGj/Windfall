@@ -9,7 +9,7 @@ using Windfall.Protocol.Tls;
 // Both radios are in memory, there is no route to the host network or USB.
 internal static class Interop
 {
-    public static async Task RunAsync(string helper, int rounds, bool large, CancellationToken ct)
+    public static async Task RunAsync(string helper, int rounds, int[]? sizesMiB, CancellationToken ct)
     {
         var folder = Directory.CreateTempSubdirectory("windfall-independent-");
         try
@@ -99,8 +99,9 @@ internal static class Interop
 
             async Task RoundTripAsync(int n, AirDropPeer peer)
             {
-                int bytes = large ? (n switch { 1 => 10, 2 => 50, _ => 100 }) * 1024 * 1024
+                int bytes = sizesMiB is not null ? checked(sizesMiB[n - 1] * 1024 * 1024)
                     : 3 * 1024 * 1024 + 19;
+                Console.WriteLine($"Generating {bytes:N0} random bytes and a companion file.");
                 var sizes = new Dictionary<string, int>
                 {
                     [$"picture-{n}.bin"] = bytes,
@@ -129,7 +130,9 @@ internal static class Interop
                     source.Add(name, hash.GetHashAndReset());
                     outgoing.Add(AirDropOutgoingFile.FromPath(path));
                 }
+                long preparing = Stopwatch.GetTimestamp();
                 await using var prepared = await AwdlUpload.PrepareAsync(outgoing, peer, ct);
+                Console.WriteLine($"Prepared {prepared.FileBytes:N0} bytes in {Stopwatch.GetElapsedTime(preparing).TotalMilliseconds:F1} ms.");
                 await using (var session = await AirDropSenderSession.OpenAsync(radio, peer, certificate,
                     prepared, identity => Task.FromResult(identity?.ComputerName == "Rust-Peer"), ct))
                 {
@@ -152,7 +155,11 @@ internal static class Interop
                     if (!source.Remove(Path.GetFileName(path), out var data)
                         || !data.SequenceEqual(await SHA256.HashDataAsync(returned, ct))) throw new IOException("Round trip mismatch.");
                 }
-                Console.WriteLine($"PASS: Rust and .NET transferred {received.TotalBytes} bytes across two files in both directions.");
+                if (source.Count != 0 || received.TotalBytes != prepared.FileBytes)
+                    throw new IOException("Returned selection is incomplete.");
+                Console.WriteLine($"PASS: Rust and .NET transferred {received.TotalBytes} bytes across two files in both directions. SHA-256 matched.");
+                foreach (var path in received.Files) File.Delete(path);
+                foreach (var file in outgoing) File.Delete(file.LocalPath);
             }
         }
         finally { folder.Delete(recursive: true); }

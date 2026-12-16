@@ -34,6 +34,8 @@ Open a photo or file, tap **Share → AirDrop**, then choose your PC. Accept onl
 
 ## How well does it work?
 
-Start with a small file. A photo and a short video opened on the iPhone. With the faster Preview 9 settings, a 10 MB ZIP took about 18 seconds and a 52 MB ZIP took 1 minute 24 seconds. Those times are from one PC and iPhone. Keep the original until you've checked the copy.
+Start with a small file. On our test PC and iPhone, a photo and a short video opened on the phone. Sending a 105 MB ZIP took 3 minutes 42 seconds in Preview 11. Speed varies, so keep the original until you've checked the copy.
+
+If a send breaks, Windfall looks for nearby devices again. **Check the phone before sending again.** A file can arrive even if the PC misses the confirmation. Windfall won't resend it on its own.
 
 [Troubleshooting](docs/archer.md#sending-from-windows) · [Measure speed](docs/archer.md#measuring-transfer-speed) · [Technical guide](docs/technical-guide.md) · [All versions](https://github.com/UvejsGj/Windfall)

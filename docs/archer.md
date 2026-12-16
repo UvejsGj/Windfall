@@ -29,9 +29,9 @@ transfers on one setup. Other adapters still need separate tests.
 ## Measuring transfer speed
 
 Close other copies of Windfall first. Run **Measure speed.cmd** from the
-extracted Preview 9 folder, or start `Windfall.exe --t2u --measure` from a
+extracted Preview 11 folder, or start `Windfall.exe --t2u --measure` from a
 writable working directory. The app creates a fresh `Windfall-speed-*.csv`
-there. It records completed transfers and interrupted uploads after approval.
+there. It records completed transfers and interruptions during approved uploads.
 The columns cover direction, item count, file and archive sizes, elapsed
 time and consent wait in milliseconds, outcome and outgoing bytes written.
 It omits names, contents, device identifiers and error text. Close Windfall to stop recording.
@@ -46,11 +46,22 @@ The usual launcher displays results without writing a log.
 - For speed comparisons, use only rows with `outcome=completed`.
   `body_bytes_written` measures the sender's local progress. Some of those
   bytes may still be waiting to go over Wi-Fi when a connection closes.
-  Failed uploads can report `io`, `idle`, `response`, `radio_stopped` or `failed`.
+  Failed uploads can report `pipe_closed`, `io`, `idle`, `response`, `radio_stopped` or `failed`.
+- Preview 11 adds two send-only columns. `max_write_gap_ms` is the longest
+  interval between completed local chunks, including the first write and
+  the final flush or failed write. It excludes the wait for the receiver's
+  reply. `request_flushed` is 1 if the final HTTP chunk and flush completed
+  locally, or 0 if interrupted earlier. Both fields are empty on receive.
+  A local flush cannot establish that a file arrived.
 - **Receiving** measures from the start of the approved upload read until
   the files are saved. The log separately records how long the upload
   waited for consent. Data buffered during this wait can inflate the
   apparent receive speed, especially for small files.
+- If receiving fails, `receive_incomplete` means the archive's end marker
+  was never reached. `receive_after_trailer` means the marker was read but
+  the transfer still failed. `body_bytes` counts bytes read before failure.
+  Neither outcome counts as a saved file. Keep the original on the phone
+  until the PC shows **Saved** and you have checked the copy.
 - **MB/s** uses original file bytes divided by elapsed seconds and
   1,000,000. Compression can make this differ from the encoded body rate.
   Empty or sub-100 ms transfers get no speed estimate in the app.
@@ -73,6 +84,12 @@ send two files each way on one running pair of simulated radios. UsbCheck
 compares the returned names and bytes, stopping at the first failure.
 It accepts 1 to 50 rounds. Starting the program ten times would reset the
 connection pool each time and miss the original failure.
+
+**Test large transfers.cmd** checks 10, 50 and 100 MiB. **Test 1 GiB.cmd**
+checks 100 MiB, 500 MiB and 1 GiB. Allow at least 6 GiB free on the
+temporary drive for the latter. Both use generated files on simulated
+radios, interrupt a send, drop a final reply and compare SHA-256 hashes
+after each round trip. Expect eight PASS messages in either run.
 
 Use Windows x64. Only the Archer with USB ID `2357:011F` and the original
 `netrtwlanu.inf` Wi-Fi driver is eligible for this switch. Leave Windows
@@ -139,6 +156,8 @@ within 45 seconds, check its visibility and press **F5** to rediscover it.
 | Receiver discovery failed | Windfall could not open the initial connection. Keep the phone awake, press **F5** and wait for a fresh device listing. |
 | Reconnecting to the confirmed receiver failed | The connection failed before the file offer. Check the receiver again when retrying. |
 | All AirDrop connections are busy | Let any transfers finish before retrying. This is a local connection limit. |
+| The connection to the local AirDrop helper closed | Check Files or Photos on the phone. Windfall refreshes discovery if the helper is still running. Select the phone again only if the file is missing. |
+| Waiting for confirmation | The PC finished writing the request but hasn't confirmed delivery. Check the phone before starting a new transfer. |
 
 The app never toggles PC Bluetooth. Choosing a file starts a short
 discovery broadcast with no contact hashes. Clearing the selection or
@@ -161,7 +180,10 @@ and receive measurements before starting discovery. The routine follows
 [Linux rtw88](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/realtek/rtw88/rtw8821a.c)
 and uses the separate TX and RX mask registers from
 [Realtek PHYDM](https://github.com/aircrack-ng/rtl8812au/blob/v5.6.4.2/hal/phydm/halrf/rtl8821a/halrf_iqk_8821a_ce.c).
-If calibration fails, record the error and stop. Keep the matching app
+If the initial measurements disagree, Preview 11 waits for the helper to
+exit and tries a fresh calibration once within the same 25-second startup
+deadline. The checks are unchanged. Other errors stop startup immediately.
+If calibration still fails, record the error and stop. Keep the matching app
 and helper together. A successful check alone cannot verify discovery.
 
 ## Restore normal Wi-Fi

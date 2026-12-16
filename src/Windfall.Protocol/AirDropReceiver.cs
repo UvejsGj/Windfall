@@ -31,6 +31,9 @@ public sealed class AirDropReceiverOptions
     /// </summary>
     public Action<string>? Log { get; init; }
 
+    /// <summary>Failure counters for approved uploads, without file or peer details.</summary>
+    public Action<AirDropReceiveFailure>? ReceiveFailed { get; init; }
+
     public const long DefaultMaxExtractedBytes = 8L * 1024 * 1024 * 1024;
 
     /// <summary>The most an /Upload body may be as sent, before decompression.</summary>
@@ -68,6 +71,9 @@ public sealed class AirDropReceiverOptions
     /// </summary>
     public TimeSpan ClosingChunkGrace { get; init; } = TimeSpan.FromSeconds(5);
 }
+
+public readonly record struct AirDropReceiveFailure(long BodyBytes, TimeSpan ReadDuration,
+    TimeSpan ConsentWaitDuringUpload, bool TrailerReached);
 
 public sealed record AirDropTransferResult(IReadOnlyList<string> Files, long TotalBytes)
 {
@@ -437,11 +443,10 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
             return (null, false);
         }
 
+        // iOS may already have started sending while the user was deciding.
+        long started = Stopwatch.GetTimestamp();
         try
         {
-            // iOS can begin transmitting before the Windows user accepts. Report
-            // this interval separately because the socket may already hold data.
-            long started = Stopwatch.GetTimestamp();
             AirDropTransferResult result = await ReadUploadAsync(limited, progress, consented, ct);
             return (result with
             {
@@ -453,6 +458,8 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             options.Log?.Invoke(progress.DescribeFailure());
+            options.ReceiveFailed?.Invoke(new(watched.Received, Stopwatch.GetElapsedTime(started),
+                Stopwatch.GetElapsedTime(arrived, started), progress.TrailerReached));
             throw;
         }
     }

@@ -1342,6 +1342,27 @@ public class ConnectionEndTests : IDisposable
     }
 
     [Fact]
+    public async Task Closing_between_chunks_records_the_stage_and_keeps_no_unconfirmed_copy()
+    {
+        var body = await DvZipAsync(await PhotoArchiveAsync(new byte[5000], trailer: false));
+        byte[] requests = await AskAndUploadAsync(body, closingChunk: false);
+        var failures = new List<AirDropReceiveFailure>();
+        var receiver = new AirDropReceiver(new AirDropReceiverOptions
+        {
+            DownloadDirectory = _root,
+            ConsentHandler = (_, _) => Task.FromResult(true),
+            ReceiveFailed = failures.Add
+        });
+        var error = await Assert.ThrowsAsync<AirDropHttpException>(() =>
+            receiver.HandleConnectionAsync(new ScriptedStream(requests, resetAfterInput: false)));
+        Assert.Contains("before a chunk header", error.Message);
+        var failure = Assert.Single(failures);
+        Assert.Equal(body.Length, failure.BodyBytes);
+        Assert.False(failure.TrailerReached);
+        Assert.Empty(AirDropFlowTests.LeftBehind(_root));
+    }
+
+    [Fact]
     public async Task An_archive_cut_before_its_trailer_is_not_saved_without_its_closing_chunk()
     {
         // Cut cleanly between members, an archive looks whole to a reader that does not insist

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Windfall.Protocol.Archive;
 using Windfall.Protocol.Compression;
@@ -19,6 +20,10 @@ public sealed class AwdlUpload : IAsyncDisposable
     public long FileBytes { get; private init; }
     /// <summary>Encoded bytes written locally. Only the final response confirms receipt.</summary>
     public long BodyBytesWritten { get; private set; }
+    /// <summary>The terminating HTTP chunk and flush also finished locally.</summary>
+    public bool RequestWritten { get; private set; }
+    /// <summary>Longest wait between local writes, excluding the receiver's reply.</summary>
+    public TimeSpan MaxWriteGap { get; private set; }
 
     private AwdlUpload(FileStream spool, AirDropOutgoingFile[] files, AirDropPeer peer)
     {
@@ -41,7 +46,10 @@ public sealed class AwdlUpload : IAsyncDisposable
             131072, FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
         try
         {
-            await using var encoder = new DvZipWriteStream(spool, 128 * 1024);
+            // Keep the existing 128 KiB wire format, with at most four
+            // independent blocks in progress (about 1 MiB including output).
+            await using var encoder = new DvZipWriteStream(spool, 128 * 1024,
+                Math.Min(4, Environment.ProcessorCount));
             var archive = new CpioWriter(encoder, odc: true);
             long fileBytes = 0;
             await archive.WriteDirectoryAsync(".", ct);
@@ -109,19 +117,33 @@ public sealed class AwdlUpload : IAsyncDisposable
     internal HttpHeaders Headers() => new HttpHeaders().Set("Host", _host).Set("User-Agent", "AirDrop/1.0")
         .Set("Accept", "*/*").Set("Accept-Encoding", "identity").Set("Connection", "keep-alive");
 
-    internal Task SendAsync(HttpConnection connection, IReadOnlyList<AirDropOutgoingFile> files,
+    internal async Task SendAsync(HttpConnection connection, IReadOnlyList<AirDropOutgoingFile> files,
         IProgress<long>? progress, CancellationToken ct)
     {
         if (!_selection.SequenceEqual(files) || Interlocked.Exchange(ref _started, 1) != 0)
             throw new InvalidOperationException("This upload must use the original selection exactly once.");
         var headers = Headers().Set("TransferID", _transferId)
             .Set("TotalBytes", Length.ToString(CultureInfo.InvariantCulture)).Set("Content-Type", "application/x-dvzip");
-        return connection.WriteChunkedRequestAsync("POST", "/Upload", headers, (body, token) =>
-            body.CopyFromAsync(_spool, count =>
-            {
-                BodyBytesWritten += count;
-                progress?.Report(BodyBytesWritten);
-            }, token), ct);
+        long previous = Stopwatch.GetTimestamp();
+        void RecordGap()
+        {
+            long now = Stopwatch.GetTimestamp();
+            var gap = Stopwatch.GetElapsedTime(previous, now);
+            if (gap > MaxWriteGap) MaxWriteGap = gap;
+            previous = now;
+        }
+        try
+        {
+            await connection.WriteChunkedRequestAsync("POST", "/Upload", headers, (body, token) =>
+                body.CopyFromAsync(_spool, count =>
+                {
+                    RecordGap();
+                    BodyBytesWritten += count;
+                    progress?.Report(BodyBytesWritten);
+                }, token), ct).ConfigureAwait(false);
+            RequestWritten = true;
+        }
+        finally { RecordGap(); } // Include a stalled write or the closing chunk and flush.
     }
 
     public ValueTask DisposeAsync() => _spool.DisposeAsync();

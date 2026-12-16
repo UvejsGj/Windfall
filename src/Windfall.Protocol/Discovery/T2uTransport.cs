@@ -57,6 +57,24 @@ public sealed class T2uTransport : IAirDropTransport
         return msg;
     }
 
+    // A cold Archer can return three inconsistent IQ samples. Only this
+    // specific pre-ready failure may start a fresh, fully checked calibration.
+    // The failed helper must release USB first. Never restart a live session.
+    internal static async Task<JsonElement> StartCalibratedAsync(
+        Func<CancellationToken, Task<JsonElement>> start, Func<CancellationToken, Task> waitForExit,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        try { return await start(ct); }
+        catch (IOException e) when (e.Message.StartsWith(
+            "timeout: Archer IQ calibration did not converge (", StringComparison.Ordinal))
+        {
+            await waitForExit(ct);
+            ct.ThrowIfCancellationRequested();
+            return await start(ct);
+        }
+    }
+
     private async Task StartAsync(CancellationToken ct)
     {
         await _start.WaitAsync(ct);
@@ -64,11 +82,28 @@ public sealed class T2uTransport : IAirDropTransport
         {
             _stop.Token.ThrowIfCancellationRequested();
             if (_pump is not null) return;
-            if (_started || !_child.Start()) throw new IOException("Restart Windfall to reconnect the USB radio.");
-            _started = true;
+            if (_started) throw new IOException("Restart Windfall to reconnect the USB radio.");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(25));
-            var msg = await NextAsync(timeout.Token);
+            Task<JsonElement> Launch(CancellationToken token)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!_child.Start()) throw new IOException("Could not start the USB radio.");
+                _started = true;
+                return NextAsync(token);
+            }
+            async Task Release(CancellationToken token)
+            {
+                await _child.WaitForExitAsync(token);
+                _started = false;
+                _child.StandardInput.Dispose();
+                _child.StandardOutput.Dispose();
+                _child.Close();
+                await Task.Delay(500, token);
+            }
+            var msg = CanReachAppleDevices
+                ? await StartCalibratedAsync(Launch, Release, timeout.Token)
+                : await Launch(timeout.Token);
             if (!msg.TryGetProperty("protocol", out var version) || version.GetInt32() != 2)
                 throw new IOException("Use the matching windfall-t2u.exe from this Windfall build.");
             if (msg.GetProperty("event").GetString() != "ready" ||

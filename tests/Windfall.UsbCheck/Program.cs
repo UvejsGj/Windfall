@@ -6,17 +6,33 @@ using Windfall.Protocol.Tls;
 
 // No real adapters. Two virtual radios and two TCP streams carry Windfall TLS traffic.
 int rounds = 1;
-bool large = args.Length == 2 && args[1] == "--large";
-if (large) rounds = 3;
+int[]? sizesMiB = args.Length == 2 ? args[1] switch
+{
+    "--large" => [10, 50, 100],
+    "--stress" => [100, 500, 1024],
+    _ => null
+} : null;
+if (sizesMiB is not null) rounds = sizesMiB.Length;
 else if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
     || !int.TryParse(args[2], out rounds) || rounds is < 1 or > 50))
 {
-    Console.Error.WriteLine("Usage: Windfall.UsbCheck <windfall-t2u.exe> [--rounds 1..50 | --large]");
+    Console.Error.WriteLine("Usage: Windfall.UsbCheck <windfall-t2u.exe> [--rounds 1..50 | --large | --stress]");
     return 2;
 }
-using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(large ? 300 : 55 + (rounds - 1) * 5));
-await LoopbackAsync(args[0], large, deadline.Token);
-await Interop.RunAsync(args[0], rounds, large, deadline.Token);
+if (sizesMiB is not null)
+{
+    // Room for the source, both spools, the Rust copy and the incoming copy.
+    var temp = new DriveInfo(Path.GetTempPath());
+    if (temp.AvailableFreeSpace < 6L * sizesMiB.Max() * 1024 * 1024)
+    {
+        Console.Error.WriteLine("Insufficient temporary disk space for the large transfer test.");
+        return 2;
+    }
+}
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(
+    sizesMiB is null ? 55 + (rounds - 1) * 5 : Math.Max(300, sizesMiB.Sum())));
+await LoopbackAsync(args[0], sizesMiB is not null, deadline.Token);
+await Interop.RunAsync(args[0], rounds, sizesMiB, deadline.Token);
 return 0;
 
 static async Task LoopbackAsync(string helper, bool large, CancellationToken ct)
@@ -44,13 +60,12 @@ static async Task LoopbackAsync(string helper, bool large, CancellationToken ct)
         await InterruptAsync(radio, peer, client, server, folder.FullName, file, flags, ct);
         if (large)
         {
-            // Exercise a real broken named pipe on the sending side. The
-            // next two offers must still work without restarting the helper.
+            // Exercise both a broken pipe and the ambiguous case where the
+            // phone got the whole request but disconnected before replying.
             string path2 = Path.Combine(folder.FullName, "disconnect.bin");
             await File.WriteAllBytesAsync(path2, RandomNumberGenerator.GetBytes(4 * 1024 * 1024), ct);
             var sample = AirDropOutgoingFile.FromPath(path2);
-            await using var prepared = await AwdlUpload.PrepareAsync([sample], peer, ct);
-            async Task DropAfterFirstMiB()
+            async Task DropConnectionAsync(bool readAll)
             {
                 await using var listener = radio.AcceptAsync(8770, ct).GetAsyncEnumerator();
                 if (!await listener.MoveNextAsync()) throw new IOException("Missing connection.");
@@ -64,23 +79,40 @@ static async Task LoopbackAsync(string helper, bool large, CancellationToken ct)
                 var upload = await http.ReadRequestHeadAsync(ct);
                 if (upload?.Target != "/Upload") throw new IOException("Missing upload.");
                 await using var body = http.OpenBody(upload.Headers);
-                await body.ReadExactlyAsync(new byte[1024 * 1024], ct);
+                if (readAll) await body.CopyToAsync(Stream.Null, ct);
+                else await body.ReadExactlyAsync(new byte[1024 * 1024], ct);
             }
-            var drop = DropAfterFirstMiB();
-            await using var raw = await radio.ConnectAsync(peer, ct);
-            await using var tls = await AirDropTls.AuthenticateAsClientAsync(raw, client, ct);
-            await using var session = new AirDropSenderSession(tls, flags, prepared: prepared);
-            if (!await session.AskAsync(new("Test", "Windows", "1234", AirDropAskRequest.FinderBundleId,
-                [sample.ToEntry()]), ct)) throw new IOException("Offer declined.");
-            try
+            foreach (bool readAll in new[] { false, true })
             {
-                await session.UploadAsync([sample], null, ct);
-                throw new InvalidOperationException("A disconnected upload was reported as successful.");
-            }
-            catch (IOException) when (prepared.BodyBytesWritten > 0 && prepared.BodyBytesWritten < prepared.Length)
-            {
-                await drop.WaitAsync(ct);
-                Console.WriteLine($"PASS: Receiver disconnected at 1 MiB, sender stopped at {prepared.BodyBytesWritten} local bytes.");
+                await using var prepared = await AwdlUpload.PrepareAsync([sample], peer, ct);
+                var drop = DropConnectionAsync(readAll);
+                await using (var raw = await radio.ConnectAsync(peer, ct))
+                await using (var tls = await AirDropTls.AuthenticateAsClientAsync(raw, client, ct))
+                await using (var session = new AirDropSenderSession(tls, flags, prepared: prepared))
+                {
+                    if (!await session.AskAsync(new("Test", "Windows", "1234", AirDropAskRequest.FinderBundleId,
+                        [sample.ToEntry()]), ct)) throw new IOException("Offer declined.");
+                    try
+                    {
+                        await session.UploadAsync([sample], null, ct);
+                        throw new InvalidOperationException("A disconnected upload was reported as successful.");
+                    }
+                    catch (Exception ex) when (ex is IOException or AirDropHttpException)
+                    {
+                        await drop.WaitAsync(ct);
+                        if (prepared.RequestWritten != readAll || prepared.BodyBytesWritten == 0 ||
+                            (prepared.BodyBytesWritten == prepared.Length) != readAll)
+                            throw new IOException("Unexpected interruption stage.", ex);
+                        Console.WriteLine($"Lost connection: {ex.GetBaseException().HResult:X8}, {prepared.BodyBytesWritten} local bytes.");
+                    }
+                }
+                radio.RestartBrowse();
+                if (!await browser.MoveNextAsync() || browser.Current.InstanceName != peer.InstanceName ||
+                    ReferenceEquals(peer, browser.Current))
+                    throw new IOException("Failed to rediscover after interruption.");
+                peer = browser.Current;
+                Console.WriteLine(readAll ? "PASS: Missing final response was not success. Rediscovered peer."
+                    : "PASS: Receiver disconnected at 1 MiB. Rediscovered peer.");
             }
         }
         foreach (bool allow in new[] { false, true })

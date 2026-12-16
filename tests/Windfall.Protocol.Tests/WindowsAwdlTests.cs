@@ -21,6 +21,48 @@ public sealed class WindowsAwdlTests
         Assert.DoesNotContain("USB", T2uTransport.FailureMessage(null));
     }
 
+    private const string UnstableIq = "timeout: Archer IQ calibration did not converge (TX [], RX [])";
+
+    [Fact]
+    public async Task Retry_calibration_only_after_the_first_process_has_exited()
+    {
+        int calls = 0;
+        bool exited = false;
+        Task<System.Text.Json.JsonElement> Start(CancellationToken ct)
+        {
+            if (++calls == 1) throw new IOException(UnstableIq);
+            Assert.True(exited);
+            return Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement("ready"));
+        }
+        var result = await T2uTransport.StartCalibratedAsync(Start,
+            _ => { exited = true; return Task.CompletedTask; }, default);
+        Assert.Equal("ready", result.GetString());
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData(UnstableIq, 2)]
+    [InlineData("USB radio stopped.", 1)]
+    [InlineData("timeout: firmware IQ calibration completion", 1)]
+    public async Task No_loop_or_retry_of_unrelated_startup_errors(string failure, int attempts)
+    {
+        int calls = 0;
+        await Assert.ThrowsAsync<IOException>(() => T2uTransport.StartCalibratedAsync(
+            _ => { calls++; throw new IOException(failure); }, _ => Task.CompletedTask, default));
+        Assert.Equal(attempts, calls);
+    }
+
+    [Fact]
+    public async Task Stop_during_calibration_recovery_prevents_a_second_launch()
+    {
+        using var stop = new CancellationTokenSource();
+        int calls = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => T2uTransport.StartCalibratedAsync(
+            _ => { calls++; throw new IOException(UnstableIq); },
+            _ => { stop.Cancel(); return Task.CompletedTask; }, stop.Token));
+        Assert.Equal(1, calls);
+    }
+
     private sealed class FastClock : TimeProvider
     {
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan due, TimeSpan period)
