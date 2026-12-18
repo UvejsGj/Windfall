@@ -1,8 +1,17 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 004c4d9..d92634c 100644
+index 004c4d9..ecb400e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1405,6 +1405,16 @@ dependencies = [
+@@ -1393,8 +1393,6 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+ [[package]]
+ name = "smoltcp"
+ version = "0.12.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dad095989c1533c1c266d9b1e8d70a1329dd3723c3edac6d03bbd67e7bf6f4bb"
+ dependencies = [
+  "bitflags 1.3.2",
+  "byteorder",
+@@ -1405,6 +1403,16 @@ dependencies = [
   "managed",
  ]
 
@@ -19,7 +28,7 @@ index 004c4d9..d92634c 100644
  [[package]]
  name = "spin"
  version = "0.9.9"
-@@ -1535,6 +1545,7 @@ dependencies = [
+@@ -1535,6 +1543,7 @@ dependencies = [
   "mio",
   "pin-project-lite",
   "signal-hook-registry",
@@ -27,7 +36,7 @@ index 004c4d9..d92634c 100644
   "tokio-macros",
   "windows-sys 0.61.2",
  ]
-@@ -1948,7 +1959,9 @@ version = "0.1.0"
+@@ -1948,7 +1957,9 @@ version = "0.1.0"
  dependencies = [
   "airdrop-stack",
   "awdl-core",
@@ -37,20 +46,32 @@ index 004c4d9..d92634c 100644
   "log",
   "mt7612u-winusb",
   "mt7921au-winusb",
+diff --git a/Cargo.toml b/Cargo.toml
+index 841b93a..7c7adde 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -24,3 +24,6 @@ license = "GPL-2.0-only"
+ [workspace.dependencies]
+ thiserror = "2"
+ log = "0.4"
++
++[patch.crates-io]
++smoltcp = { path = "smoltcp-0.12.0" }
 diff --git a/crates/airdrop-stack/src/net.rs b/crates/airdrop-stack/src/net.rs
-index 64f9b53..81f42c5 100644
+index 64f9b53..f6d6306 100644
 --- a/crates/airdrop-stack/src/net.rs
 +++ b/crates/airdrop-stack/src/net.rs
-@@ -429,6 +429,8 @@ pub struct NetConfig {
+@@ -429,6 +429,9 @@ pub struct NetConfig {
      pub tcp_rx_buffer: usize,
      pub tcp_tx_buffer: usize,
      pub outbound_tcp_segment_limit: Option<usize>,
++    pub bridge_data_rto_limit: Option<Duration>,
 +    // Leave further data in the TCP socket while the radio is busy.
 +    pub tx_burst_frames: usize,
      /// 동시에 Listen 상태로 둘 소켓 수.
      pub listen_backlog: usize,
      /// Listen + 반개방(`SynReceived`) + 수립된 연결을 합친 TCP 소켓 총수 상한.
-@@ -451,12 +453,23 @@ pub struct NetConfig {
+@@ -451,12 +454,27 @@ pub struct NetConfig {
  }
 
  impl NetConfig {
@@ -62,6 +83,9 @@ index 64f9b53..81f42c5 100644
 +        let (segments, burst) = if channel <= 14 { (12, 6) } else { (18, 12) };
 +        self.outbound_tcp_segment_limit = Some(hardware_limit.unwrap_or(segments).min(segments));
 +        self.tx_burst_frames = burst;
++        // Two 256 ms radio schedules. Never change the connect, close or
++        // idle timeouts, or the settings on incoming or non-bridge sockets.
++        self.bridge_data_rto_limit = Some(Duration::from_millis(512));
 +    }
 +
      pub fn new(mac: MacAddr) -> Self {
@@ -70,11 +94,12 @@ index 64f9b53..81f42c5 100644
              tcp_rx_buffer: 512 * 1024,
              tcp_tx_buffer: 512 * 1024,
              outbound_tcp_segment_limit: None,
++            bridge_data_rto_limit: None,
 +            tx_burst_frames: 16,
              listen_backlog: 2,
              max_connections: 8,
              syn_timeout: Duration::from_secs(15),
-@@ -474,9 +487,6 @@ impl NetConfig {
+@@ -474,9 +492,6 @@ impl NetConfig {
  /// 이 상한 덕분에 대용량 파일 송신 시 UI 진행률과 실제 무선 전송률이 동기화되면서도 5 GHz 버스트가 마르지 않는다.
  const TX_IN_FLIGHT_CAP: usize = 256 * 1024;
 
@@ -84,7 +109,7 @@ index 64f9b53..81f42c5 100644
  struct Conn {
      handle: SocketHandle,
      to_app: Option<mpsc::Sender<Vec<u8>>>,
-@@ -486,6 +496,8 @@ struct Conn {
+@@ -486,6 +501,8 @@ struct Conn {
      tx_waker: Arc<Mutex<Option<Waker>>>,
      tx_closed: Arc<AtomicBool>,
      app_closed: bool,
@@ -93,7 +118,7 @@ index 64f9b53..81f42c5 100644
  }
 
  impl Conn {
-@@ -511,6 +523,7 @@ impl Drop for Conn {
+@@ -511,6 +528,7 @@ impl Drop for Conn {
  /// [`AwdlDevice::pop_tx_frame`]으로 송신 프레임을 꺼낸다. 새 TCP 연결은
  /// [`TcpBridgeStream`]으로 반환되어 tokio에서 TLS/HTTP를 처리할 수 있다.
  pub struct NetStack {
@@ -101,7 +126,7 @@ index 64f9b53..81f42c5 100644
      pub device: AwdlDevice,
      iface: Interface,
      sockets: SocketSet<'static>,
-@@ -535,6 +548,14 @@ pub struct NetStack {
+@@ -535,6 +553,14 @@ pub struct NetStack {
  }
 
  impl NetStack {
@@ -116,7 +141,7 @@ index 64f9b53..81f42c5 100644
      pub fn new(config: NetConfig, now: Instant) -> Self {
          let mut device = AwdlDevice::new(config.mac);
          for peer in &config.static_peers {
-@@ -568,6 +589,7 @@ impl NetStack {
+@@ -568,6 +594,7 @@ impl NetStack {
              sockets,
              config,
              link_local,
@@ -124,7 +149,7 @@ index 64f9b53..81f42c5 100644
              mdns_socket,
              mdns: None,
              listeners: Vec::new(),
-@@ -669,6 +691,23 @@ impl NetStack {
+@@ -669,6 +696,23 @@ impl NetStack {
          self.listeners.len() + self.half_open.len() + self.pending_connects.len() + self.conns.len()
      }
 
@@ -148,7 +173,7 @@ index 64f9b53..81f42c5 100644
      /// 아웃바운드 TCP 연결을 시작하고, `Established` 시 스트림을 돌려주는 채널을 반환한다.
      pub fn connect(
          &mut self,
-@@ -699,6 +738,9 @@ impl NetStack {
+@@ -699,6 +743,9 @@ impl NetStack {
          let max_pending_out = (max_total / 2).max(1);
          let reserve_in: usize = if max_total >= 4 { 2 } else { 0 };
          let extra_reserve = reserve_in.saturating_sub(self.listeners.len());
@@ -158,7 +183,15 @@ index 64f9b53..81f42c5 100644
          if self.pending_connects.len() >= max_pending_out
              || self.total_tcp_sockets().saturating_add(extra_reserve) >= max_total
          {
-@@ -723,7 +765,7 @@ impl NetStack {
+@@ -711,6 +758,7 @@ impl NetStack {
+             self.config.tcp_tx_buffer.min(segments.max(1).saturating_mul(mss))
+         });
+         let mut s = self.new_tcp_socket(tx_bytes);
++        s.set_local_data_rto_limit(self.config.bridge_data_rto_limit);
+         let local_port = self.next_ephemeral_port;
+         self.next_ephemeral_port = if self.next_ephemeral_port >= 65000 { 49152 } else { self.next_ephemeral_port + 1 };
+         let remote = IpEndpoint::new(IpAddress::Ipv6(remote_ip), remote_port);
+@@ -723,7 +771,7 @@ impl NetStack {
          self.notify.notify_one();
      }
 
@@ -167,7 +200,7 @@ index 64f9b53..81f42c5 100644
          let socket = self.sockets.get_mut::<udp::Socket>(self.mdns_socket);
          if let Err(e) = socket.send_slice(packet, IpEndpoint::new(IpAddress::Ipv6(MDNS_GROUP), MDNS_PORT)) {
              log::warn!("Could not queue mDNS multicast: {e:?}");
-@@ -745,8 +787,12 @@ impl NetStack {
+@@ -745,8 +793,12 @@ impl NetStack {
 
      fn refill_listeners(&mut self) {
          let max_total = self.config.max_connections.max(1);
@@ -181,7 +214,7 @@ index 64f9b53..81f42c5 100644
          while self.listeners.len() > target {
              if let Some(handle) = self.listeners.pop() {
                  self.sockets.remove(handle);
-@@ -764,7 +810,12 @@ impl NetStack {
+@@ -764,7 +816,12 @@ impl NetStack {
          while self.iface.poll_ingress_single(now, &mut self.device, &mut self.sockets)
              != PollIngressSingleResult::None {}
          self.process_mdns(now);
@@ -195,7 +228,7 @@ index 64f9b53..81f42c5 100644
          self.poll_pending_connects(now);
          self.pump_connections();
          if self.hold_egress_for_ack_coalescing(now) {
-@@ -775,10 +826,19 @@ impl NetStack {
+@@ -775,10 +832,19 @@ impl NetStack {
          self.device.rx_prompt = false;
          // ACK after the bridge drains RX, with the window actually available to the peer.
          // smoltcp 0.12 dispatches at most one segment per socket per egress pass.
@@ -216,7 +249,7 @@ index 64f9b53..81f42c5 100644
                  break;
              }
          }
-@@ -831,7 +891,24 @@ impl NetStack {
+@@ -831,7 +897,24 @@ impl NetStack {
              }
          }
          for (data, src_ip, src) in incoming {
@@ -242,7 +275,7 @@ index 64f9b53..81f42c5 100644
                  let peers = self.resolver.handle_packet(&data, src_ip, own_instance, now_ms);
                  for (id, ip) in self.resolver.take_departed_peers() {
                      self.discovered_peers.retain(|p| !(p.ip == ip && p.id.eq_ignore_ascii_case(&id)));
-@@ -860,7 +937,9 @@ impl NetStack {
+@@ -860,7 +943,9 @@ impl NetStack {
          }
          // SRV/AAAA가 빠진 피어에 대한 후속 질의 전송과, 대기 시간이 지난 피어의 폴백 확정
          let (queries, peers) = self.resolver.poll(now_ms);
@@ -253,7 +286,7 @@ index 64f9b53..81f42c5 100644
          for query in queries {
              self.queue_mdns_multicast(&query);
          }
-@@ -993,6 +1072,7 @@ impl NetStack {
+@@ -993,6 +1078,7 @@ impl NetStack {
              tx_waker: tx_waker.clone(),
              tx_closed: tx_closed.clone(),
              app_closed: false,
@@ -261,7 +294,7 @@ index 64f9b53..81f42c5 100644
          });
          TcpBridgeStream {
              rx: app_rx,
-@@ -1121,6 +1201,12 @@ pub struct TcpBridgeStream {
+@@ -1121,6 +1207,12 @@ pub struct TcpBridgeStream {
      pub remote: Option<SocketAddr>,
  }
 
@@ -274,7 +307,7 @@ index 64f9b53..81f42c5 100644
  impl TcpBridgeStream {
      /// Stop sending buffered bytes on this connection when the transfer is cancelled.
      pub fn abort_handle(&self) -> impl FnOnce() + use<> {
-@@ -1204,6 +1290,39 @@ impl AsyncWrite for TcpBridgeStream {
+@@ -1204,6 +1296,39 @@ impl AsyncWrite for TcpBridgeStream {
  mod tests {
      use super::*;
 
@@ -314,7 +347,7 @@ index 64f9b53..81f42c5 100644
      const REMOTE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 
      #[tokio::test]
-@@ -1318,6 +1437,104 @@ mod tests {
+@@ -1318,6 +1443,150 @@ mod tests {
          smoltcp::wire::TcpPacket::new_checked(&frame[ETH_HEADER_LEN + 40..]).unwrap().payload().len()
      }
 
@@ -372,6 +405,52 @@ index 64f9b53..81f42c5 100644
 +    }
 +
 +    #[tokio::test]
++    async fn bridge_recovers_when_a_burst_of_losses_inflates_the_retry_timer() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        // Lose every copy of a single segment for several seconds. The
++        // receiver must get exactly one copy soon after the link returns.
++        for (outage, bridge) in [(3000, false), (3000, true), (10_000, false), (10_000, true)] {
++            let mut cfg = NetConfig::new([2, 0, 0, 0, 0, 1]);
++            if bridge { cfg.limit_bridge_uploads(6, None); }
++            let peer = NetConfig::new([2, 0, 0, 0, 0, 2]);
++            let (mut pc, mut phone, mut tx, mut rx, mut now) = established_pair_with_sender(cfg, peer);
++            let payload = [37u8; 1200];
++            tx.write_all(&payload).await.unwrap();
++            let mut arrived = None;
++            let mut attempts = 0;
++            for ms in 1..=21_000 {
++                now += Duration::from_millis(1);
++                pc.poll(now);
++                while let Some(f) = pc.device.pop_tx_frame() {
++                    if tcp_payload_len(&f) > 0 {
++                        attempts += 1;
++                        if ms < outage { continue; }
++                    }
++                    assert!(phone.device.push_rx_frame(&f));
++                }
++                phone.poll(now);
++                while let Some(f) = phone.device.pop_tx_frame() {
++                    assert!(pc.device.push_rx_frame(&f));
++                }
++                if !rx.rx.is_empty() {
++                    arrived = Some(ms);
++                    break;
++                }
++            }
++            let mut saved = [0u8; 1200];
++            let ms = arrived.expect("link did not recover");
++            rx.read_exact(&mut saved).await.unwrap();
++            assert_eq!(saved, payload);
++            assert!(rx.rx.is_empty());
++            println!("{outage} ms outage, bridge={bridge}: {ms} virtual ms, {attempts} transmissions");
++            if bridge {
++                assert!((outage..=outage + 512).contains(&ms));
++                assert!(attempts < 30, "unbounded rapid retransmissions");
++            }
++        }
++    }
++
++    #[tokio::test]
 +    async fn bridge_upload_recovers_loss_across_radio_windows() {
 +        let mut cfg = NetConfig::new([2, 0, 0, 0, 0, 1]);
 +        cfg.limit_bridge_uploads(6, Some(8));
@@ -419,7 +498,7 @@ index 64f9b53..81f42c5 100644
      #[tokio::test]
      async fn outbound_segment_limit_bounds_unacknowledged_upload_across_polls() {
          use tokio::io::AsyncWriteExt;
-@@ -1571,6 +1788,47 @@ mod tests {
+@@ -1571,6 +1840,47 @@ mod tests {
      }
 
      /// 대기 중인 아웃바운드 연결은 상한의 절반까지만 허용되고, 초과분은 소켓 할당 없이 거절된다.
@@ -661,10 +740,10 @@ index 0000000..2d25062
 +}
 diff --git a/crates/app/src/bin/windfall-t2u.rs b/crates/app/src/bin/windfall-t2u.rs
 new file mode 100644
-index 0000000..f4fea7a
+index 0000000..b9c8d95
 --- /dev/null
 +++ b/crates/app/src/bin/windfall-t2u.rs
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,456 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Local radio companion for Windfall. No driver installer, LAN sockets or file receiver.
 +use airdrop_stack::mdns::MdnsConfig;
@@ -753,15 +832,100 @@ index 0000000..f4fea7a
 +        .create(format!(r"\\.\pipe\{name}"))?;
 +    emit(json!({"event":"stream","id":request,"name":name}));
 +    timeout(Duration::from_secs(8), pipe.connect()).await??;
-+    // Windows pipes cannot half-close. Release the pipe on remote EOF so the
-+    // .NET receiver sees the end of a declined or completed AirDrop session.
-+    let (mut pr, mut pw) = tokio::io::split(&mut pipe);
-+    let (mut tr, mut tw) = tokio::io::split(&mut tcp);
++    // Only inbound requests need a response from Windows. If a receiver
++    // leaves mid-upload, immediately stop accepting outbound file bytes.
++    let grace = if request == 0 { Duration::from_secs(2) } else { Duration::ZERO };
++    bridge_io(&mut pipe, &mut tcp, grace).await
++}
++
++// A TCP FIN ends only the phone's write half. Windows byte pipes have no
++// half-close, so keep the reverse path alive for the local TLS/HTTP reply.
++// Bound the wait: a local reader may itself be waiting for EOF. Never wait
++// for a reply on an empty connection, an error, or an explicit local close.
++async fn bridge_io(
++    pipe: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
++    tcp: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
++    grace: Duration,
++) -> io::Result<()> {
++    use tokio::io::{BufReader, copy_buf, split};
++    let (pr, mut pw) = split(pipe);
++    let (tr, mut tw) = split(tcp);
++    let mut local = BufReader::with_capacity(64 * 1024, pr);
++    let mut remote = BufReader::with_capacity(64 * 1024, tr);
++    let reply = copy_buf(&mut local, &mut tw);
++    tokio::pin!(reply);
 +    tokio::select! {
-+        result = tokio::io::copy(&mut pr, &mut tw) => { result?; }
-+        result = tokio::io::copy(&mut tr, &mut pw) => { result?; }
++        result = &mut reply => { result?; }
++        result = copy_buf(&mut remote, &mut pw) => {
++            if result? > 0 && !grace.is_zero() {
++                timeout(grace, reply).await??;
++            }
++        }
 +    }
 +    Ok(())
++}
++
++#[cfg(test)]
++mod relay_tests {
++    use super::*;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
++
++    #[tokio::test]
++    async fn phone_fin_preserves_final_bytes_and_late_reply() {
++        let (mut app, mut pipe) = duplex(257);
++        let (mut phone, mut tcp) = duplex(511);
++        let relay = tokio::spawn(async move {
++            bridge_io(&mut pipe, &mut tcp, Duration::from_secs(2)).await
++        });
++        let data = vec![0xa5; 131_077];
++        let (_, _) = tokio::join!(async {
++            phone.write_all(&data).await.unwrap();
++            phone.shutdown().await.unwrap();
++        }, async {
++            let mut saved = vec![0; data.len()];
++            app.read_exact(&mut saved).await.unwrap();
++            assert_eq!(saved, data);
++        });
++        tokio::time::sleep(Duration::from_millis(10)).await;
++        app.write_all(b"final response").await.unwrap();
++        app.shutdown().await.unwrap();
++        let mut response = Vec::new();
++        phone.read_to_end(&mut response).await.unwrap();
++        assert_eq!(response, b"final response");
++        relay.await.unwrap().unwrap();
++    }
++
++    #[tokio::test]
++    async fn receiver_fin_stops_outbound_upload_without_waiting() {
++        let (mut app, mut pipe) = duplex(128);
++        let (mut phone, mut tcp) = duplex(128);
++        phone.write_all(b"declined").await.unwrap();
++        phone.shutdown().await.unwrap();
++        timeout(Duration::from_secs(1), bridge_io(&mut pipe, &mut tcp, Duration::ZERO))
++            .await.unwrap().unwrap();
++        drop(pipe);
++        let mut response = Vec::new();
++        app.read_to_end(&mut response).await.unwrap();
++        assert_eq!(response, b"declined");
++        assert!(app.write_all(b"file").await.is_err());
++    }
++
++    #[tokio::test]
++    async fn eof_wait_is_bounded_and_skipped_for_empty_connections() {
++        for sent in [false, true] {
++            let (_app, mut pipe) = duplex(64);
++            let (mut phone, mut tcp) = duplex(64);
++            if sent { phone.write_all(b"x").await.unwrap(); }
++            phone.shutdown().await.unwrap();
++            let result = timeout(Duration::from_secs(1),
++                bridge_io(&mut pipe, &mut tcp, Duration::from_millis(15))).await.unwrap();
++            if sent {
++                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
++            } else {
++                result.unwrap();
++            }
++        }
++    }
 +}
 +
 +fn outbound(p: &Pipeline, ip: Ipv6Addr, port: u16, id: u64) {
@@ -1136,9 +1300,18 @@ index a21899f..4a55a0e 100644
 
  /// Zadig 창 없이 무창(Silent)으로 지원되는 동글에 WinUSB 드라이버를 원클릭 설치한다.
 diff --git a/crates/app/src/pipeline.rs b/crates/app/src/pipeline.rs
-index e5d9922..65b2625 100644
+index e5d9922..f32a102 100644
 --- a/crates/app/src/pipeline.rs
 +++ b/crates/app/src/pipeline.rs
+@@ -49,7 +49,7 @@ const AW_GUARD_TU: u16 = 1;
+ const MAX_RX_PER_TICK: usize = 512;
+ /// Block Ack 수신 윈도우 크기 (USB 2.0 + 24 KB RXFF 오버플로 방지와 집계 효율의 균형점).
+ const BA_WINDOW_SIZE: u16 = 32;
+-/// 5 GHz 짧은 유니캐스트 프레임(TCP ACK·제어 패킷)의 송신 속도 사다리. 항상 첫 단계에서 시작한다.
++/// 5 GHz unicast and large 2.4 GHz bridge frames only. Start at 24M.
+ /// `radio_phy::TxRate`에 `Ofdm48M`이 생기면 두 단계 사이에 넣는다.
+ const ADAPTIVE_RATES: [TxRate; 2] = [TxRate::Ofdm24M, TxRate::Ofdm54M];
+ /// 링크 품질을 한 번 판정하는 데 필요한 수신 데이터 프레임 수.
 @@ -486,6 +486,7 @@ struct RadioControls {
  }
 
@@ -1223,7 +1396,68 @@ index e5d9922..65b2625 100644
      pub fn runtime_handle(&self) -> tokio::runtime::Handle {
          self.runtime.as_ref().expect("런타임").handle().clone()
      }
-@@ -1794,6 +1829,11 @@ impl AwdlEngine {
+@@ -1206,7 +1241,7 @@ impl From<&EngineStats> for LinkSample {
+     }
+ }
+
+-/// 5 GHz 유니캐스트 프레임의 적응형 송신 속도 제어기.
++/// Adaptive unicast rate controller.
+ ///
+ /// 수신 프레임 [`RATE_WINDOW_FRAMES`]개마다 재전송 비율을 평가해, 연속 [`RATE_HEALTHY_WINDOWS`]개 창이
+ /// 건강하면 [`ADAPTIVE_RATES`]를 한 단계 올린다. 재전송 급증(>35%), 송신 오류, 마스터 전환, 5 GHz 이탈,
+@@ -1216,7 +1251,7 @@ struct AdaptiveTxRate {
+     max_tx_rate: Option<TxRate>,
+     level: usize,
+     healthy_windows: u8,
+-    /// 현재 평가 창의 시작 표본. 5 GHz 링크 밖에서는 `None`.
++    /// First sample of the current eligible window.
+     window: Option<LinkSample>,
+     /// 마지막으로 본 `data_rx`와 그 값이 마지막으로 늘어난 시각.
+     progress: Option<(u64, Instant)>,
+@@ -1227,11 +1262,10 @@ impl AdaptiveTxRate {
+         ADAPTIVE_RATES[self.level]
+     }
+
+-    fn observe(&mut self, stats: &EngineStats, five_ghz: bool, now: Instant) {
++    fn observe(&mut self, stats: &EngineStats, eligible: bool, now: Instant) {
+         let sample = LinkSample::from(stats);
+-        let (Some(base), true) = (self.window, five_ghz) else {
+-            // 5 GHz 링크를 벗어나면 다음 링크는 처음부터 다시 검증한다.
+-            *self = Self { max_tx_rate: self.max_tx_rate, window: five_ghz.then_some(sample), progress: Some((sample.data_rx, now)), ..Self::default() };
++        let (Some(base), true) = (self.window, eligible) else {
++            *self = Self { max_tx_rate: self.max_tx_rate, window: eligible.then_some(sample), progress: Some((sample.data_rx, now)), ..Self::default() };
+             return;
+         };
+         let progress_at = match self.progress {
+@@ -1565,10 +1599,10 @@ impl AwdlEngine {
+         // 항상 PSF/MIF 액션 프레임을 먼저 송신한 뒤 데이터를 내보낸다.
+         self.maybe_send_action(Instant::now())?;
+         let five_ghz = self.phy.capabilities().supports_5ghz && self.active_channel > 14;
+-        self.tx_rate.observe(&self.stats, five_ghz, now);
+         self.check_ba_stall(now)?;
+         let connections = self.stack.active_connections();
+         let bulk = self.bulk.observe(self.stats.data_rx + self.unicast_tx, connections > 0, now);
++        self.observe_link_rate(five_ghz, bulk, now);
+         self.send_periodic_discovery(now, connections, bulk);
+         for stream in self.stack.poll(smol_now(self.epoch)) {
+             self.spawn_connection(stream, now);
+@@ -1611,6 +1645,15 @@ impl AwdlEngine {
+         Ok(self.stats.frames_rx != prev_rx || self.stats.data_tx != prev_tx)
+     }
+
++    fn observe_link_rate(&mut self, five_ghz: bool, bulk: bool, now: Instant) {
++        // A stalled uplink need not produce RX retries. On 2.4 GHz go back
++        // to the proven 24M rate before waiting for a long TCP timeout.
++        let stalled = self.tx_rate.progress.is_some_and(|(rx, at)|
++            rx == self.stats.addressed_data_rx && now.saturating_duration_since(at) >= Duration::from_millis(250));
++        let eligible = five_ghz || (self.stack.bridge.is_some() && bulk && !stalled);
++        self.tx_rate.observe(&self.stats, eligible, now);
++    }
++
+     /// 주기적 mDNS 알림과 탐색 질의. 필수 PSF/MIF 동기화 프레임은 [`Self::maybe_send_action`]이 따로 보내므로
+     /// 여기서 무엇을 미루든 피어 동기화에는 영향이 없다.
+     ///
+@@ -1794,6 +1837,11 @@ impl AwdlEngine {
          for _ in 0..ENGINE_COMMAND_CAPACITY {
              let Ok(cmd) = self.cmd_rx.try_recv() else { break };
              match cmd {
@@ -1235,7 +1469,7 @@ index e5d9922..65b2625 100644
                  EngineCommand::NudgePeer => {
                      self.extend_awake(now);
                      self.stack.send_mdns_query();
-@@ -2188,6 +2228,7 @@ impl AwdlEngine {
+@@ -2188,6 +2236,7 @@ impl AwdlEngine {
              self.active_width = width;
              self.channel_since = now.max(Instant::now());
              if channel_changed {
@@ -1243,25 +1477,36 @@ index e5d9922..65b2625 100644
                  let _ = self.events.try_send(PipelineEvent::ChannelChanged(channel));
              }
          }
-@@ -2285,6 +2326,10 @@ impl AwdlEngine {
+@@ -2283,7 +2332,7 @@ impl AwdlEngine {
+             let five_ghz = self.phy.capabilities().supports_5ghz && self.active_channel > 14;
+             let rate = if is_multicast {
                  ACTION_RATE
-             } else if five_ghz {
+-            } else if five_ghz {
++            } else if five_ghz || (self.stack.bridge.is_some() && ethernet.len() > 1000 && self.bulk.is_active(Instant::now())) {
                  self.tx_rate.rate()
-+            } else if self.stack.bridge.is_some() && ethernet.len() > 1000 && self.bulk.is_active(Instant::now()) {
-+                // Established 2.4 GHz bulk only. Keep control traffic and
-+                // short frames at the original rates, with hardware fallback.
-+                TxRate::Ofdm24M
              } else {
                  DATA_RATE
-             };
-@@ -2660,6 +2705,14 @@ mod tests {
-         // 2.4 GHz에서는 적응형 속도를 쓰지 않는다.
+@@ -2657,9 +2706,26 @@ mod tests {
+         let _ = flush(&mut engine);
+         assert_eq!(flush(&mut engine), [TxRate::Ofdm24M, TxRate::Ofdm24M, ACTION_RATE]);
+
+-        // 2.4 GHz에서는 적응형 속도를 쓰지 않는다.
++        // On 2.4 GHz only a sustained bridge transfer can step up.
          engine.active_channel = AWDL_CHANNEL;
          assert_eq!(flush(&mut engine), [DATA_RATE, DATA_RATE, ACTION_RATE]);
 +        engine.stack.bridge = Some(mpsc::sync_channel(1).0);
 +        engine.bulk.active_until = None;
 +        assert_eq!(flush(&mut engine), [DATA_RATE, DATA_RATE, ACTION_RATE]);
 +        engine.bulk.active_until = Some(Instant::now() + BULK_HOLD);
++        assert_eq!(flush(&mut engine), [TxRate::Ofdm24M, TxRate::Ofdm24M, ACTION_RATE]);
++        engine.observe_link_rate(false, false, now);
++        engine.observe_link_rate(false, true, now);
++        for _ in 0..RATE_HEALTHY_WINDOWS {
++            engine.stats.addressed_data_rx += RATE_WINDOW_FRAMES;
++            engine.observe_link_rate(false, true, now);
++        }
++        assert_eq!(flush(&mut engine), [TxRate::Ofdm54M, TxRate::Ofdm54M, ACTION_RATE]);
++        engine.observe_link_rate(false, true, now + Duration::from_millis(251));
 +        assert_eq!(flush(&mut engine), [TxRate::Ofdm24M, TxRate::Ofdm24M, ACTION_RATE]);
 +        engine.active_channel = 44;
 +        engine.tx_rate.level = 1;
@@ -1624,3 +1869,57 @@ index 0000000..7d65084
 +        assert_eq!(consensus(&[(512, 0), (515, 0)], 4), Some((513, 0)));
 +    }
 +}
+diff --git a/windfall-tcp.patch b/windfall-tcp.patch
+new file mode 100644
+index 0000000..83bb86a
+--- /dev/null
++++ b/windfall-tcp.patch
+@@ -0,0 +1,48 @@
++--- a/src/socket/tcp.rs
+++++ b/src/socket/tcp.rs
++@@ -422,6 +422,8 @@ pub struct Socket<'a> {
++     tx_buffer: SocketBuffer<'a>,
++     /// Interval after which, if no inbound packets are received, the connection is aborted.
++     timeout: Option<Duration>,
+++    /// Optional retry limit for data on a scheduled local link.
+++    local_data_rto_limit: Option<Duration>,
++     /// Interval at which keep-alive packets will be sent.
++     keep_alive: Option<Duration>,
++     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
++@@ -525,6 +527,7 @@ impl<'a> Socket<'a> {
++             rx_buffer,
++             rx_fin_received: false,
++             timeout: None,
+++            local_data_rto_limit: None,
++             keep_alive: None,
++             hop_limit: None,
++             listen_endpoint: IpListenEndpoint::default(),
++@@ -715,6 +718,12 @@ impl<'a> Socket<'a> {
++         self.timeout = duration
++     }
++
+++    /// Cap established data retries on a private link with bounded radio gaps.
+++    /// None leaves all Internet TCP behavior unchanged.
+++    pub fn set_local_data_rto_limit(&mut self, limit: Option<Duration>) {
+++        self.local_data_rto_limit = limit;
+++    }
+++
++     /// Set the ACK delay duration.
++     ///
++     /// By default, the ACK delay is set to 10ms.
++@@ -2531,8 +2540,13 @@ impl<'a> Socket<'a> {
++         if !self.seq_to_transmit(cx) && repr.segment_len() > 0 {
++             // If we've transmitted all data we could (and there was something at all,
++             // data or flag, to transmit, not just an ACK), wind up the retransmit timer.
++-            self.timer
++-                .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+++            let mut delay = self.rtte.retransmission_timeout();
+++            if self.state == State::Established && !repr.payload.is_empty() {
+++                if let Some(limit) = self.local_data_rto_limit {
+++                    delay = delay.min(limit);
+++                }
+++            }
+++            self.timer.set_for_retransmit(cx.now(), delay);
++         }
++
++         if self.state == State::Closed {

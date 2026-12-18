@@ -20,10 +20,24 @@ The simulation uses no physical radio and changes no drivers.
 ```powershell
 dotnet test Windfall.sln -c Release
 $patch = (Resolve-Path .\docs\archer-radio.patch).Path
-git clone https://github.com/khy1414khy/WinDrop.git ..\Windfall-radio
+# Keep the embedded patch in LF format on Windows. This setting is local to the clone.
+git clone -c core.autocrlf=false https://github.com/khy1414khy/WinDrop.git ..\Windfall-radio
 git -C ..\Windfall-radio checkout --detach 45a25904e599caec3cc8c39058e9fcad154f018f
 git -C ..\Windfall-radio apply --check $patch
+if ($LASTEXITCODE) { throw 'Radio patch check failed' }
 git -C ..\Windfall-radio apply $patch
+if ($LASTEXITCODE) { throw 'Radio patch failed' }
+# The local copy of smoltcp is already patched in Radio-source.zip.
+# For a fresh checkout, verify the crate against its original Cargo.lock hash.
+$crate = '..\Windfall-radio\smoltcp-0.12.0.crate'
+Invoke-WebRequest 'https://static.crates.io/crates/smoltcp/smoltcp-0.12.0.crate' -OutFile $crate
+if ((Get-FileHash $crate -Algorithm SHA256).Hash -ne 'dad095989c1533c1c266d9b1e8d70a1329dd3723c3edac6d03bbd67e7bf6f4bb') {
+    throw 'Unexpected smoltcp source. Stop here.'
+}
+tar.exe -xf $crate -C ..\Windfall-radio
+if ($LASTEXITCODE) { throw 'Extraction failed' }
+git -C ..\Windfall-radio apply --directory=smoltcp-0.12.0 windfall-tcp.patch
+if ($LASTEXITCODE) { throw 'TCP patch failed' }
 cargo build --manifest-path ..\Windfall-radio\Cargo.toml --release --locked --bin windfall-t2u --bin ArcherSetup
 $radio = (Resolve-Path ..\Windfall-radio\target\release\windfall-t2u.exe).Path
 dotnet run --project tests/Windfall.UsbCheck -c Release -- $radio
@@ -247,6 +261,90 @@ transfers on one setup. Other adapters still need separate tests.
 | Independent software endpoints | Preview 7 completed 50 consecutive simulated round trips. Each sent two files totaling 3,345,748 bytes in both directions. Every byte matched. |
 | Windfall automated tests | Preview 9 passed 340 protocol tests and 14 Windows app tests. The Rust radio suites passed 208 tests and skipped one hardware test. |
 | Physical Archer with WinUSB and an iPhone | The Windows inbox gained a photo. The tester verified the contents of the text file sent back to the phone. |
+
+### Preview 12 connection handling and speed
+
+When the phone finishes writing an incoming transfer, the USB helper
+allows up to two seconds for Windows to finish its reply. A remote close
+during an outgoing upload still stops the sender promptly. Windows runs
+incoming TLS, decompression and disk writes off the UI thread. Approval
+still happens in the app.
+
+The receiver can also recover a missing final HTTP zero chunk at EOF.
+This requires a completed member, a zero-length cpio trailer, no data
+after it, a clean DVZip block boundary and one `TotalBytes` header that
+matches the encoded body exactly. A partial chunk header, a truncated
+archive or a mismatched size still fails. This addresses two possible
+failure modes. The earlier field log cannot identify which occurred.
+
+On 2.4 GHz, sustained transfers start at 24 Mb/s for large unicast
+frames. Two consecutive windows of 64 addressed frames with at most
+10% retries allow a step to 54 Mb/s if the radio supports it. The
+controller backs off on transmit errors, high retries, a master change
+or 250 ms without addressed traffic. Discovery, short packets and the
+5 GHz rate policy are unchanged. These are radio rates. Measure actual
+file speed with the [timing log](archer.md#measuring-transfer-speed).
+
+The automated run passed 365 protocol tests, 16 Windows app tests and
+251 Rust tests. One hardware readback test was skipped. Ten successive
+simulated round trips, the 10, 50 and 100 MiB series and the separate
+100 MiB, 500 MiB and 1 GiB series matched SHA-256 in both directions.
+The interruption checks covered a dropped connection
+after 1 MiB and a complete upload with no final response. Both were
+reported as failures and discovery worked again in the same session.
+
+#### Live comparison on 18 December 2026
+
+We sent the same 10,485,906-byte ZIP to one iPhone five times in
+three successive Windows sessions. Each upload received a success
+response. The tester confirmed all five arrivals.
+
+| Radio helper and 2.4 GHz queue settings | First send | Second send |
+|---|---:|---:|
+| Preview 12, adaptive rate, 12 segments and 6 frames | 25.95 s | 28.29 s |
+| Preview 11 helper, 24 Mb/s, 12 segments and 6 frames | 33.81 s | 81.03 s |
+| Trial with adaptive rate, 14 segments and 8 frames | 74.17 s | — |
+
+The larger queue helped the clean 4 MiB simulation (2.596 s versus
+2.925 s) but took 67.649 s versus 66.141 s in the 50 MiB scattered-loss
+simulation. We kept the smaller queue. The 10 MiB return with the larger
+queue took 11.08 s and matched the original SHA-256.
+
+Use these timings as individual observations. The sessions ran in order,
+background software tests overlapped some sends, and the timing log
+doesn't record the negotiated channel or the actual radio rate. The
+earlier Preview 9 Fast session had faster 10 MiB sends than any of
+these. More runs under controlled conditions are needed to establish
+a typical speed change.
+
+The next **100 MiB send failed** after 94.66 s. Windows had written
+7,797,832 of 104,897,896 encoded bytes locally. The USB helper stayed
+up and the longest local write gap was 2.01 s. The iPhone had switched
+to Contacts Only. Neither observation tells us why the stream closed.
+The return leg could not run. A separate trial with a smaller 8-segment
+queue and 4-frame bursts delivered 10 MiB in 64.68 s on channel 6,
+including a 9.76 s local write gap. We discarded that queue setting.
+
+#### Recovery after a radio outage
+
+After those live tests we capped the smoltcp data retransmission timer
+at 512 ms on established outbound bridge sockets. This leaves two
+256 ms radio schedules for an acknowledgment. It changes no Windows
+TCP settings. The local 0BSD dependency patch is in `windfall-tcp.patch`
+after applying the radio patch. The packaged source includes that change.
+
+A virtual test dropped every transmission of a single 1,200-byte segment
+until the specified time, then checked the data after delivery. With
+a 3 s outage, the delay after recovery fell from 572 to 73 ms (5 to
+7 transmissions). With a 10 s outage it fell from 600 to 241 ms (10 to
+21 transmissions). More retries cost airtime. The 4 MiB clean 2.4 GHz
+simulation took 2.974 s versus 2.925 s previously. The 50 MiB scattered
+loss simulation still took 66.141 s. Run the Rust test filter
+`bridge_recovers_when_a_burst` to reproduce the outages.
+
+The final timer change has **no live iPhone result yet**. Repeat the
+100 MiB send and return with a fresh visibility window and compare
+SHA-256 before relying on it for large files.
 
 ### Preview 11 large transfers and recovery
 

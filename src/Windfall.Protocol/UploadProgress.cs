@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
 using Windfall.Protocol.Compression;
+using Windfall.Protocol.Http;
 
 namespace Windfall.Protocol;
 
@@ -34,7 +36,7 @@ namespace Windfall.Protocol;
 /// up (sessions 12 and 13). Answering too soon costs little: the files are complete, and a
 /// closing chunk that comes later meets a closed connection. omdrop waits 3 s.
 /// </summary>
-internal sealed class UploadProgress(WatchedBodyStream body, TimeSpan grace)
+internal sealed class UploadProgress(WatchedBodyStream body, TimeSpan grace, HttpHeaders headers)
 {
     private string _encoding = "encoding not yet known";
     private DvZipReadStream? _dvzip;
@@ -97,13 +99,30 @@ internal sealed class UploadProgress(WatchedBodyStream body, TimeSpan grace)
             return;
         }
 
-        await drain;
+        try
+        {
+            await drain;
+        }
+        catch (AirDropHttpException ex) when (ex.EofBetweenChunks && !ct.IsCancellationRequested
+            && TrailerReached && MembersComplete > 0 && _afterTrailer == 0
+            && _dvzip is { BetweenBlocks: true } && MatchesDeclaredSize())
+        {
+            // No more bytes can arrive. Recover only a complete DVZip archive
+            // with an independent byte count and a missing HTTP terminator.
+            EndedWithoutClosingChunk = true;
+        }
     }
+
+    private bool MatchesDeclaredSize() =>
+        headers.Count(h => h.Key.Equals("TotalBytes", StringComparison.OrdinalIgnoreCase)) == 1
+        && long.TryParse(headers["TotalBytes"], NumberStyles.None, CultureInfo.InvariantCulture, out long length)
+        && length == body.Received;
 
     private bool IsCompleteWithoutClosingChunk() =>
         _endsAtTrailer
         && TrailerReached
         && _afterTrailer == 0
+        && (!headers.Contains("TotalBytes") || MatchesDeclaredSize())
         && (_dvzip is null || _dvzip.AwaitingBlock)
         && body.QuietFor >= grace;
 

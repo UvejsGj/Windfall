@@ -1290,7 +1290,8 @@ public class ConnectionEndTests : IDisposable
     /// An /Ask for the photo, then an /Upload whose chunked body is <paramref name="body"/>,
     /// with or without the closing 0-chunk, and optionally more requests after it.
     /// </summary>
-    private static async Task<byte[]> AskAndUploadAsync(byte[] body, bool closingChunk, Func<HttpConnection, Task>? then = null)
+    private static async Task<byte[]> AskAndUploadAsync(byte[] body, bool closingChunk,
+        Func<HttpConnection, Task>? then = null, string? totalBytes = null)
     {
         var ask = new AirDropAskRequest("Phone", "iPhone", "id", AirDropAskRequest.FinderBundleId,
             [AirDropFileEntry.ForFile("IMG_0003.JPG")]);
@@ -1301,6 +1302,7 @@ public class ConnectionEndTests : IDisposable
 
             var uploadHeaders = new HttpHeaders();
             uploadHeaders.Set("Content-Type", "application/x-cpio");
+            if (totalBytes is not null) uploadHeaders.Set("TotalBytes", totalBytes);
             await client.WriteStreamingRequestAsync("POST", "/Upload", uploadHeaders,
                 (stream, token) => stream.WriteAsync(body, token).AsTask());
         });
@@ -1312,6 +1314,75 @@ public class ConnectionEndTests : IDisposable
         }
 
         return then is null ? requests : [.. requests, .. await RequestsAsync(then)];
+    }
+
+    [Fact]
+    public async Task Eof_after_a_complete_counted_dvzip_upload_preserves_the_photo()
+    {
+        byte[] photo = new byte[200_003];
+        Random.Shared.NextBytes(photo);
+        byte[] body = await DvZipAsync(await PhotoArchiveAsync(photo));
+        byte[] requests = await AskAndUploadAsync(body, false, totalBytes: body.Length.ToString());
+        var stream = new ScriptedStream(requests, resetAfterInput: false);
+        var log = new List<string>();
+        var result = await Receiver(log).HandleConnectionAsync(stream);
+        Assert.NotNull(result);
+        Assert.Equal(photo, await File.ReadAllBytesAsync(Path.Combine(_root, "IMG_0003.JPG")));
+        Assert.Contains(log, line => line.Contains("no closing chunk"));
+        Assert.Equal(["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"], stream.Responses);
+    }
+
+    [Theory]
+    [InlineData("no count")]
+    [InlineData("wrong count")]
+    [InlineData("no trailer")]
+    [InlineData("extra data")]
+    [InlineData("partial block header")]
+    [InlineData("partial chunk header")]
+    [InlineData("raw")]
+    public async Task Eof_with_unconfirmed_archive_is_never_committed(string defect)
+    {
+        var archive = await PhotoArchiveAsync(new byte[5000], trailer: defect != "no trailer",
+            afterTrailer: defect == "extra data" ? [42] : null);
+        byte[] body = defect == "raw" ? archive : await DvZipAsync(archive);
+        if (defect == "partial block header") body = [.. body, 0];
+        string? count = defect == "no count" ? null : (body.Length + (defect == "wrong count" ? 1 : 0)).ToString();
+        byte[] requests = await AskAndUploadAsync(body, false, totalBytes: count);
+        if (defect == "partial chunk header") requests = [.. requests, (byte)'0'];
+        var stream = new ScriptedStream(requests, resetAfterInput: false);
+        await Assert.ThrowsAsync<AirDropHttpException>(() => Receiver([]).HandleConnectionAsync(stream));
+        Assert.False(File.Exists(Path.Combine(_root, "IMG_0003.JPG")));
+    }
+
+    [Fact]
+    public async Task A_declared_size_mismatch_prevents_recovery_even_after_the_grace_period()
+    {
+        byte[] body = await DvZipAsync(await PhotoArchiveAsync(new byte[5000]));
+        byte[] requests = await AskAndUploadAsync(body, false, totalBytes: (body.Length + 1).ToString());
+        var stream = new ScriptedStream(requests, resetAfterInput: false, silence: TimeSpan.FromMilliseconds(300));
+        await Assert.ThrowsAsync<AirDropHttpException>(() =>
+            Receiver([], TimeSpan.FromMilliseconds(50)).HandleConnectionAsync(stream));
+        Assert.False(File.Exists(Path.Combine(_root, "IMG_0003.JPG")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_trailer_claiming_a_payload_cannot_end_a_transfer(bool odc)
+    {
+        var archive = new MemoryStream();
+        var writer = new CpioWriter(archive, odc);
+        await writer.WriteFileAsync("./IMG_0003.JPG", new byte[5000]);
+        int trailer = (int)archive.Length;
+        await writer.CompleteAsync();
+        byte[] bytes = archive.ToArray();
+        // Set the final digit of the trailer's filesize field to one.
+        bytes[trailer + (odc ? 75 : 61)] = (byte)'1';
+        byte[] body = await DvZipAsync(bytes);
+        byte[] requests = await AskAndUploadAsync(body, false, totalBytes: body.Length.ToString());
+        var stream = new ScriptedStream(requests, resetAfterInput: false);
+        await Assert.ThrowsAsync<CpioFormatException>(() => Receiver([]).HandleConnectionAsync(stream));
+        Assert.False(File.Exists(Path.Combine(_root, "IMG_0003.JPG")));
     }
 
     [Fact]

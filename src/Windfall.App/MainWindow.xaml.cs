@@ -418,7 +418,8 @@ public partial class MainWindow : Window
             ComputerName = Environment.MachineName,
             DownloadDirectory = _downloadDirectory,
             Flags = flags,
-            ConsentHandler = AskUserAsync,
+            ConsentHandler = (request, token) =>
+                Dispatcher.InvokeAsync(() => AskUserAsync(request, token)).Task.Unwrap(),
             ReceiveFailed = _measurements is null ? null : LogInterruptedReceive,
         });
 
@@ -428,7 +429,9 @@ public partial class MainWindow : Window
             {
                 // Each connection gets its own task. Transfers can overlap; only the
                 // consent prompt is serialised, since there is one sheet to show it in.
-                _ = ServeAsync(receiver, raw, ct);
+                // Keep TLS, decompression and disk writes independent of UI rendering.
+                // ServeAsync owns raw even when shutdown races this scheduled task.
+                _ = Task.Run(() => ServeAsync(receiver, raw, ct));
             }
         }
         catch (OperationCanceledException) { }

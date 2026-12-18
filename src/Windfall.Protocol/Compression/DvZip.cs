@@ -121,6 +121,9 @@ public sealed class DvZipReadStream(Stream source, Action<string>? log = null) :
     /// </summary>
     internal bool AwaitingBlock => Volatile.Read(ref _awaitingBlock);
 
+    // Only inspect after the decoder's read has finished.
+    internal bool BetweenBlocks => _blocks > 0 && _block is null && !_inHeader;
+
     /// <summary>Where the stream stands, for the line logged when an upload fails.</summary>
     internal string DescribeState() =>
         _block is not null ? $"dvzip cut inside block {_blocks}"

@@ -1,5 +1,19 @@
 # Test the Archer T2U preview
 
+**Preview 12** uses the same driver as Preview 11. Keep the app and its
+new radio helper together. For a quick check, send a small ZIP twice.
+Then return a larger ZIP from the iPhone's Files app and compare it with
+the original. If the phone says **Sent**, wait for **Saved** on Windows
+before deleting anything. On a disconnect, check the receiving device
+before starting another transfer. Windfall never resends automatically.
+One 100 MiB send disconnected during testing. The latest retry change
+still needs a repeat test with an iPhone. Keep a backup of important files.
+
+See [Preview 12 tests](technical-guide.md#preview-12-connection-handling-and-speed)
+for the measurements and limitations.
+
+## Earlier live tests
+
 On 14 December 2026 a tester sent one photo through **Share → AirDrop**
 on an iPhone and confirmed it arrived on Windows. The inbox gained one
 file. We did not inspect the private photo or compare its bytes.
@@ -29,7 +43,7 @@ transfers on one setup. Other adapters still need separate tests.
 ## Measuring transfer speed
 
 Close other copies of Windfall first. Run **Measure speed.cmd** from the
-extracted Preview 11 folder, or start `Windfall.exe --t2u --measure` from a
+extracted preview folder, or start `Windfall.exe --t2u --measure` from a
 writable working directory. The app creates a fresh `Windfall-speed-*.csv`
 there. It records completed transfers and interruptions during approved uploads.
 The columns cover direction, item count, file and archive sizes, elapsed
@@ -209,5 +223,8 @@ and the connection between the Rust and .NET processes. On 15 December
 2026 the helper gained follow-up discovery queries and separate connection
 error codes. When connection slots run out, it reclaims the oldest drained
 TIME-WAIT socket after a chance to send the final acknowledgment. The
-eight-socket limit is unchanged. Apply the patch to a
-clean checkout of that commit. Both programs must use protocol 2.
+eight-socket limit is unchanged. On 18 December the helper gained a
+bounded wait for replies, adaptive rates for large 2.4 GHz sends and
+a local patch to smoltcp 0.12.0 for outbound data retries. Follow the
+[build steps](technical-guide.md#run-the-simulation-first) for both
+patches on a clean checkout. Both programs must use protocol 2.

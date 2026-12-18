@@ -3,7 +3,10 @@ using System.Globalization;
 
 namespace Windfall.Protocol.Http;
 
-public sealed class AirDropHttpException(string message) : Exception(message);
+public sealed class AirDropHttpException(string message) : Exception(message)
+{
+    internal bool EofBetweenChunks { get; init; }
+}
 
 /// <summary>
 /// Case-insensitive header collection preserving insertion order.

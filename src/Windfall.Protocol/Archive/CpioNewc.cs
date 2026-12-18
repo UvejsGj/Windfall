@@ -251,7 +251,11 @@ public sealed class CpioReader(Stream input)
         string name = await ReadNameAsync(nameSize, ct);
         await SkipAsync(CpioNewc.PadTo4(CpioNewc.HeaderLength + nameSize), ct);
 
-        if (name == CpioNewc.TrailerName) return null;
+        if (name == CpioNewc.TrailerName)
+        {
+            if (size != 0) throw new CpioFormatException("Non-empty cpio trailer.");
+            return null;
+        }
 
         _entryRemaining = size;
         _entryPadding = CpioNewc.PadTo4(size);
@@ -278,7 +282,11 @@ public sealed class CpioReader(Stream input)
         string name = await ReadNameAsync(nameSize, ct);
 
         // odc pads neither the name nor the data.
-        if (name == CpioNewc.TrailerName) return null;
+        if (name == CpioNewc.TrailerName)
+        {
+            if (size != 0) throw new CpioFormatException("Non-empty cpio trailer.");
+            return null;
+        }
 
         _entryRemaining = size;
         _entryPadding = 0;

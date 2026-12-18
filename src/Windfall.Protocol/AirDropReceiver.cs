@@ -422,7 +422,7 @@ public sealed class AirDropReceiver(AirDropReceiverOptions options)
         await using Stream rawBody = connection.OpenBody(headers);
         var watched = new WatchedBodyStream(rawBody);
         var limited = new LimitedStream(watched, options.MaxUploadBytes);
-        var progress = new UploadProgress(watched, options.ClosingChunkGrace);
+        var progress = new UploadProgress(watched, options.ClosingChunkGrace, headers);
 
         // Early-ask only: the decision is taken before a byte of the upload is read, not
         // after. Reading first would let every unapproved sender make us unpack an archive

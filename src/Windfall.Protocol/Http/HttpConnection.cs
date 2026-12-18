@@ -369,7 +369,7 @@ internal sealed class ChunkedReadStream(HttpConnection connection) : Stream
         if (_chunkRemaining == 0)
         {
             string line = await connection.ReadRawLineAsync(ct)
-                ?? throw new AirDropHttpException("Connection closed before a chunk header.");
+                ?? throw new AirDropHttpException("Connection closed before a chunk header.") { EofBetweenChunks = true };
 
             // Chunk extensions after a ';' are legal and ignorable.
             int semicolon = line.IndexOf(';');
