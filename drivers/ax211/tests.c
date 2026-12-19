@@ -114,6 +114,8 @@ static size_t AddRecord(unsigned char *dst, unsigned type, unsigned length, unsi
     return 8 + ((length + 3u) & ~3u);
 }
 
+#include "startup-tests.h"
+
 static int FirmwareTests(const unsigned char *pci)
 {
     unsigned char fw[256] = {0,0,0,0,0x49,0x57,0x4c,0x0a};
@@ -282,6 +284,7 @@ int main(void)
     CHECK(SessionTests(pci) == 0);
     CHECK(FirmwareTests(pci) == 0);
     CHECK(RxTests(pci) == 0);
+    CHECK(StartupTests(pci) == 0);
     CHECK(BootTests() == 0);
     CHECK(LinkTests() == 0);
     printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);

@@ -11,7 +11,7 @@
 #include <wchar.h>
 #include <bcrypt.h>
 #include "firmware.h"
-#include "rx.h"
+#include "startup-host.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
 
@@ -47,14 +47,13 @@ static BYTE *ReadPinned(const WCHAR *path, DWORD size, const char *expected)
 
 static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
 {
-    const DWORD imageBytes = 1737112, pnvmBytes = 55208;
-    BYTE *data = ReadPinned(ucode, imageBytes,
-        "7423E128E22EE9A6B6B3167DE7E1E7977A3F03313D7D928557A1CA7CC30AC019");
+    const DWORD imageBytes = WF_UCODE_SIZE, pnvmBytes = 55208;
+    BYTE *data = ReadPinned(ucode, imageBytes, WF_UCODE_SHA256);
     WF_IMAGE image = {0};
-    BOOL ok = data && WfParseImage(data, imageBytes, &image);
+    BOOL ok = data && WfParseImage(data, imageBytes, &image) && HostStagePinned(data, imageBytes);
     if (data) HeapFree(GetProcessHeap(), 0, data);
     if (!ok) {
-        puts("Firmware unavailable or different from the approved offline fixture.");
+        puts("Cannot verify or prepare the firmware fixture in host memory.");
         return 5;
     }
     data = ReadPinned(pnvm, pnvmBytes,
@@ -72,6 +71,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
            image.layout.count[WfLmac], image.layout.count[WfUmac],
            image.layout.count[WfPaging], WfLayoutBytes(&image.layout));
     printf("Firmware startup notification: ALIVE v%u.\n", image.aliveVersion);
+    puts("Offline copy verified: 13944 loader bytes and 58 runtime sections.");
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);
     puts("Hardware unverified. No profile selected. No driver or radio access.");

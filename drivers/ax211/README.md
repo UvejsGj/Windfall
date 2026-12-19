@@ -7,10 +7,10 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-The new [Windows research driver](../../docs/ax211.md#receive-queue-preparation)
-can prepare memory for incoming data. It hasn't run on a physical card.
-It can't start the radio, discover a phone or receive files yet. There
-is nothing to install for this step.
+Windfall can prepare the firmware in memory and handle simulated signals
+from the card. The [startup and interrupt code](../../docs/ax211.md#firmware-startup-and-interrupts)
+hasn't run on a physical AX211. It can't start your radio, discover a
+phone or receive files yet. There's nothing to install for this step.
 
 ## What works in the simulator
 

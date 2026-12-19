@@ -1,4 +1,4 @@
-// User-mode metadata inspection only. No firmware instructions are interpreted.
+// Shared metadata parser. No firmware instructions are interpreted.
 // Field definitions and source provenance are documented in docs/ax211.md.
 #pragma once
 #include "probe.h"

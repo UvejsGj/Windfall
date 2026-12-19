@@ -5,7 +5,8 @@ param(
     [string] $SdkVersion = '10.0.26100.0',
     [string] $Output = "$PSScriptRoot\bin",
     [switch] $SanitizeHostTests,
-    [switch] $BuildReceiveDriver
+    [switch] $BuildReceiveDriver,
+    [switch] $BuildStartupLibrary
 )
 $ErrorActionPreference = 'Stop'
 $wdk = (Resolve-Path $WdkRoot).Path
@@ -27,7 +28,8 @@ $kernel = @('/kernel','/Zl','/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0
 & "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\driver.c" "/Fo$bin\driver.obj"
 if ($LASTEXITCODE) { throw 'KMDF compilation failed.' }
 # Only driver.obj enters the read-only probe. The opt-in RX binary has no INF.
-& "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\common-buffer.c" "/Fo$bin\common-buffer.obj"
+$archiveFlags = @('/experimental:deterministic',"/pathmap:$bin=.")
+& "$tools\cl.exe" @common @kernel @archiveFlags /c "$PSScriptRoot\common-buffer.c" "/Fo$bin\common-buffer.obj"
 if ($LASTEXITCODE) { throw 'Common-buffer adapter compilation failed.' }
 $driverFlags = @('/nologo','/WX','/driver','/machine:x64','/subsystem:native','/entry:FxDriverEntry',
     '/nodefaultlib','/guard:cf','/dynamicbase','/nxcompat','/integritycheck','/Brepro',"/libpath:$km","/libpath:$wdf")
@@ -46,6 +48,21 @@ if ($BuildReceiveDriver) {
     & "$tools\dumpbin.exe" /nologo /imports "$rx\WindfallAx211Rx.sys" | Set-Content "$rx\imports.txt"
     if ($LASTEXITCODE) { throw 'Receive driver inspection failed.' }
     Write-Output 'Built unsigned receive-lab image only. Package checks below cover the identity probe.'
+}
+
+if ($BuildStartupLibrary) {
+    $startup = (New-Item -ItemType Directory -Path "$bin\startup" -Force).FullName
+    & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\startup-kmdf.c" "/Fo$startup\startup-kmdf.obj"
+    if ($LASTEXITCODE) { throw 'Startup callbacks failed to compile.' }
+    # Relative member names keep local workspace paths out of the archive.
+    Push-Location -LiteralPath $bin
+    try {
+        & "$tools\lib.exe" /nologo /WX /Brepro /out:startup\WindfallStartup.lib startup\startup-kmdf.obj common-buffer.obj
+        if ($LASTEXITCODE) { throw 'Startup library build failed.' }
+    } finally {
+        Pop-Location
+    }
+    Write-Output 'Built standalone KMDF startup library. Neither SYS includes these callbacks.'
 }
 
 # Run the WDK's static checks on a private build copy. Never call SetupAPI
