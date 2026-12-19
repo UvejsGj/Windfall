@@ -3,8 +3,15 @@
 The Windows checker recognizes one Intel AX211 variant and can verify
 two candidate firmware files offline.
 **You still need the Archer for the working Windfall AirDrop preview.**
-The new code has no firmware loader, packet transport or Wi-Fi connection
-manager. It cannot put this PC on an iPhone's AirDrop screen.
+The research driver cannot put this PC on an iPhone's AirDrop screen.
+
+## What works in the simulator
+
+Two virtual radios on the same PC can find each other, send files and
+check that every byte comes back intact. We can also interrupt a transfer
+and check that Windfall removes the partial copy. The
+[software tests](../../docs/ax211-simulation.md) use generated files.
+They need no phone, driver installation or changes to Wi-Fi.
 
 ## Check a PC without changing Wi-Fi
 

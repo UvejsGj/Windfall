@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! A software-only RadioPhy backend. Each frame moves from TX to the peer's RX
+//! without copying again. The queues model ownership, not hardware DMA layout.
+mod firmware;
+#[cfg(test)]
+mod tests;
+
+use awdl_core::{AWDL_CHANNEL, frame::min_mac_header_len};
+use firmware::Firmware;
+use radio_phy::{ChannelWidth, PhyError, RadioPhy, RxFrame, TxRate};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const DEPTH: usize = 128;
+const MAX_FRAME: usize = 2346;
+pub const LOCAL: [u8; 6] = [2, 5, 4, 3, 2, 1];
+pub const PEER: [u8; 6] = [2, 6, 7, 8, 9, 1];
+
+struct Port {
+    firmware: Firmware,
+    tx: VecDeque<RxFrame>,
+    rx: VecDeque<RxFrame>,
+    channel: u8,
+    rssi: bool,
+    submitted: u64,
+    received: u64,
+    busy: u64,
+}
+
+impl Port {
+    fn new() -> Self {
+        Self {
+            firmware: Firmware::default(),
+            tx: VecDeque::with_capacity(DEPTH),
+            rx: VecDeque::with_capacity(DEPTH),
+            channel: AWDL_CHANNEL,
+            rssi: true,
+            submitted: 0,
+            received: 0,
+            busy: 0,
+        }
+    }
+}
+
+struct Link {
+    ports: [Port; 2],
+    clock_us: u64,
+}
+
+impl Link {
+    fn check(&self) -> Result<(), PhyError> {
+        if self.ports.iter().all(|port| port.firmware.ready()) {
+            Ok(())
+        } else {
+            Err(PhyError::NotReady)
+        }
+    }
+
+    fn stop(&mut self, side: usize) {
+        self.ports[side].firmware.stop();
+        // Both directions belong to the same session. Nothing queued before
+        // a disconnect may surface in a later transfer.
+        for port in &mut self.ports {
+            port.tx.clear();
+            port.rx.clear();
+        }
+    }
+
+    fn pump(&mut self, sender: usize) {
+        let receiver = 1 - sender;
+        while self.ports[receiver].rx.len() < DEPTH {
+            let Some(frame) = self.ports[sender].tx.pop_front() else {
+                break;
+            };
+            self.ports[receiver].rx.push_back(frame);
+        }
+    }
+}
+
+pub struct SimRadio {
+    link: Arc<Mutex<Link>>,
+    side: usize,
+    address: [u8; 6],
+}
+
+impl SimRadio {
+    pub fn pair() -> Result<(Self, Self), String> {
+        let mut link = Link {
+            ports: [Port::new(), Port::new()],
+            clock_us: 0,
+        };
+        for port in &mut link.ports {
+            port.firmware.boot()?;
+        }
+        let link = Arc::new(Mutex::new(link));
+        Ok((
+            Self {
+                link: link.clone(),
+                side: 0,
+                address: LOCAL,
+            },
+            Self {
+                link,
+                side: 1,
+                address: PEER,
+            },
+        ))
+    }
+
+    fn active(&self) -> Result<MutexGuard<'_, Link>, PhyError> {
+        let link = self.link.lock().map_err(|_| PhyError::NotReady)?;
+        link.check()?;
+        Ok(link)
+    }
+}
+
+impl Drop for SimRadio {
+    fn drop(&mut self) {
+        if let Ok(mut link) = self.link.lock() {
+            link.stop(self.side);
+        }
+    }
+}
+
+impl RadioPhy for SimRadio {
+    fn health_check(&mut self) -> Result<(), PhyError> {
+        self.active().map(drop)
+    }
+
+    fn mac_addr(&self) -> [u8; 6] {
+        self.address
+    }
+
+    fn set_mac_addr(&mut self, address: [u8; 6]) -> Result<(), PhyError> {
+        self.health_check()?;
+        if address == [0; 6] || address[0] & 1 != 0 {
+            return Err(PhyError::Unsupported);
+        }
+        self.address = address;
+        Ok(())
+    }
+
+    fn set_rx_rssi(&mut self, enabled: bool) -> Result<(), PhyError> {
+        self.active()?.ports[self.side].rssi = enabled;
+        Ok(())
+    }
+
+    fn set_channel(&mut self, channel: u8) -> Result<(), PhyError> {
+        self.set_channel_width(channel, ChannelWidth::Bw20)
+    }
+
+    fn set_channel_width(&mut self, channel: u8, width: ChannelWidth) -> Result<(), PhyError> {
+        if !(1..=14).contains(&channel) || width != ChannelWidth::Bw20 {
+            return Err(PhyError::InvalidChannel(channel, width));
+        }
+        self.active()?.ports[self.side].channel = channel;
+        Ok(())
+    }
+
+    fn tx(&mut self, frame: &[u8], _rate: TxRate) -> Result<(), PhyError> {
+        if !(min_mac_header_len(frame)..=MAX_FRAME).contains(&frame.len()) {
+            return Err(PhyError::InvalidFrame(frame.len()));
+        }
+        let mut link = self.active()?;
+        let peer = 1 - self.side;
+        let channel = link.ports[self.side].channel;
+        if link.ports[peer].channel != channel {
+            // No reception on another channel. Submission cannot promise delivery.
+            return Ok(());
+        }
+        if link.ports[self.side].tx.len() == DEPTH {
+            link.ports[self.side].busy += 1;
+            return Err(PhyError::Busy);
+        }
+        let host_us = link.clock_us;
+        link.clock_us = host_us.saturating_add(1);
+        let rssi_dbm = if link.ports[peer].rssi { -40 } else { 0 };
+        let port = &mut link.ports[self.side];
+        port.tx.push_back(RxFrame {
+            payload: frame.to_vec(),
+            tsf_us: host_us as u32,
+            host_us,
+            rssi_dbm,
+            channel,
+            rx_rate: None,
+        });
+        port.submitted += 1;
+        link.pump(self.side);
+        Ok(())
+    }
+
+    fn rx(&mut self) -> Result<Option<RxFrame>, PhyError> {
+        let mut link = self.active()?;
+        let frame = link.ports[self.side].rx.pop_front();
+        if frame.is_some() {
+            link.ports[self.side].received += 1;
+            link.pump(1 - self.side);
+        }
+        Ok(frame)
+    }
+
+    fn diag_summary(&mut self) -> Option<String> {
+        let link = self.active().ok()?;
+        let port = &link.ports[self.side];
+        Some(format!(
+            "AX211 simulation tx={} rx={} busy={} pending={}/{}",
+            port.submitted,
+            port.received,
+            port.busy,
+            port.tx.len(),
+            port.rx.len()
+        ))
+    }
+}

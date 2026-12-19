@@ -1,0 +1,164 @@
+diff --git a/windfall-sim.rs b/windfall-sim.rs
+index b9c8d95..bab1043 100644
+--- a/windfall-sim.rs
++++ b/windfall-sim.rs
+@@ -1,17 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-// Local radio companion for Windfall. No driver installer, LAN sockets or file receiver.
++// Software-only AWDL harness. No device mode or fallback to a physical radio.
+ use airdrop_stack::mdns::MdnsConfig;
+ use airdrop_stack::net::{BridgeEvent, TcpBridgeStream};
+-use awdl_core::SimPhy;
++mod sim;
++use sim::{SimRadio, LOCAL, PEER};
+ use base64::{Engine as _, engine::general_purpose::STANDARD};
+-#[allow(dead_code)]
+-#[path = "windrop_ui/dongle.rs"]
+-mod dongle;
+-#[allow(dead_code)]
+-#[path = "windrop_ui/strings.rs"]
+-mod strings;
+ use radio_phy::RadioPhy;
+-use rtl8812au_winusb::{Chip, PhyConfig, Rtl8812auPhy};
+ use serde_json::{Value, json};
+ use std::io::{self, BufRead, Write};
+ use std::net::Ipv6Addr;
+@@ -29,31 +23,9 @@ fn emit(msg: Value) {
+     let _ = out.flush();
+ }
+
+-fn identify() -> Result<dongle::DongleEntry, String> {
+-    let mut devices = dongle::scan_dongles_setupapi()
+-        .into_iter()
+-        .filter(|d| (d.vid, d.pid) == (0x2357, 0x011f));
+-    let info = devices
+-        .next()
+-        .ok_or("Archer T2U 2357:011F is not connected.")?;
+-    if devices.next().is_some() {
+-        return Err("Connect just one Archer T2U for this test.".into());
+-    }
+-    if Chip::lookup(info.vid, info.pid) != Some(Chip::Rtl8821au)
+-        || !info
+-            .instance_id
+-            .to_ascii_uppercase()
+-            .starts_with("USB\\VID_2357&PID_011F\\")
+-    {
+-        return Err("Unexpected USB radio family.".into());
+-    }
+-    Ok(info)
+-}
+-
+ fn launch(
+     phy: Box<dyn RadioPhy>,
+     mac: [u8; 6],
+-    sim: bool,
+     folder: &std::path::Path,
+ ) -> Result<(Pipeline, Receiver<BridgeEvent>), String> {
+     let mut cfg = PipelineConfig::new(
+@@ -67,9 +39,7 @@ fn launch(
+     // Disable the original consent handler as a second precaution.
+     let (reject, _) = tokio::sync::mpsc::channel(1);
+     cfg.ask_mode = AskMode::Channel(reject);
+-    if sim {
+-        cfg.tx_gating = TxGating::Always;
+-    }
++    cfg.tx_gating = TxGating::Always;
+     let (tx, rx) = mpsc::sync_channel(128);
+     let pipeline = Pipeline::start_bridged(phy, cfg, Some(tx)).map_err(|e| e.to_string())?;
+     Ok((pipeline, rx))
+@@ -213,7 +183,7 @@ fn outbound(p: &Pipeline, ip: Ipv6Addr, port: u16, id: u64) {
+ fn simulator(peer: Pipeline, events: Receiver<BridgeEvent>, local: Ipv6Addr) {
+     if peer
+         .set_bridge_service(Some(MdnsConfig::new(
+-            "Simulated-T2U",
++            "Simulated-AX211",
+             "simulated",
+             peer.link_local(),
+         )))
+@@ -249,11 +219,11 @@ struct Interop {
+ }
+
+ impl Interop {
+-    fn start(phy: SimPhy, dir: &std::path::Path) -> Result<Self, String> {
++    fn start(phy: SimRadio, dir: &std::path::Path) -> Result<Self, String> {
+         let folder = dir.join("virtual-inbox");
+         let save = SaveDir::new(&folder).map_err(|e| e.to_string())?;
+         let folder = folder.canonicalize().map_err(|e| e.to_string())?;
+-        let mut cfg = PipelineConfig::new([2, 6, 7, 8, 9, 1], "Rust-Peer", save);
++        let mut cfg = PipelineConfig::new(PEER, "Rust-Peer", save);
+         cfg.ble_wakeup = false;
+         cfg.ble_advertising = false;
+         cfg.ask_mode = AskMode::AutoAccept;
+@@ -309,60 +279,21 @@ impl Interop {
+ }
+
+ fn run() -> Result<(), String> {
+-    let mode = std::env::args().nth(1).unwrap_or_default();
+-    if mode == "--probe" {
+-        let d = identify()?;
+-        let visible = dongle::usb_info_for(&d).is_some();
+-        emit(
+-            json!({"event":"probe","usb":"2357:011F","family":"RTL8811AU / RTL8821AU",
+-            "driver":d.driver_inf,"winusb":d.driver_mode == dongle::DriverMode::WinUsb,
+-            "usbVisible":visible,"ready":d.driver_mode == dongle::DriverMode::WinUsb && visible}),
+-        );
+-        return Ok(());
+-    }
+-    if mode != "--t2u" && mode != "--simulate" && mode != "--interop" && mode != "--radio-check" {
+-        return Err("Use --probe, --simulate, --interop or --t2u.".into());
++    let mut args = std::env::args().skip(1);
++    let mode = args.next().unwrap_or_default();
++    if !matches!(mode.as_str(), "--simulate" | "--interop") || args.next().is_some() {
++        return Err("Simulation only. Use --simulate or --interop.".into());
+     }
+     let folder = tempfile::tempdir().map_err(|e| e.to_string())?;
+-    let mut interop = None;
+-    let (radio, events) = if mode == "--simulate" || mode == "--interop" {
+-        let (a, b) = SimPhy::pair();
+-        let (radio, events) = launch(Box::new(a), [2, 5, 4, 3, 2, 1], true, folder.path())?;
+-        if mode == "--interop" {
+-            interop = Some(Interop::start(b, folder.path())?);
+-        } else {
+-            let (peer, rx) = launch(Box::new(b), [2, 6, 7, 8, 9, 1], true, folder.path())?;
+-            let local = radio.link_local();
+-            std::thread::spawn(move || simulator(peer, rx, local));
+-        }
+-        (radio, events)
++    let (a, b) = SimRadio::pair()?;
++    let (radio, events) = launch(Box::new(a), LOCAL, folder.path())?;
++    let mut interop = if mode == "--interop" {
++        Some(Interop::start(b, folder.path())?)
+     } else {
+-        let info = identify()?;
+-        if info.driver_mode != dongle::DriverMode::WinUsb {
+-            return Err("Archer T2U detected. It still uses its Wi-Fi driver. WinUSB is required for AirDrop.".into());
+-        }
+-        let info = dongle::usb_info_for(&info).ok_or("The Archer has WinUSB but cannot be accessed from this process. Check the USB connection and Windows device status.")?;
+-        if !info
+-            .driver()
+-            .is_some_and(|s| s.eq_ignore_ascii_case("winusb"))
+-        {
+-            return Err("USB driver changed. Recheck the Archer.".into());
+-        }
+-        // Use a temporary locally administered address on the dedicated USB radio only.
+-        let mut address = [0u8; 6];
+-        getrandom::fill(&mut address).map_err(|_| "Missing randomness")?;
+-        address[0] = (address[0] & 0xfc) | 2;
+-        let cfg = PhyConfig {
+-            mac_addr: Some(address),
+-            ..PhyConfig::default()
+-        };
+-        let phy = Rtl8812auPhy::open_info(info, None, cfg).map_err(|e| e.to_string())?;
+-        if mode == "--radio-check" {
+-            emit(json!({"event":"calibrated","mode":mode}));
+-            return Ok(());
+-        }
+-        let mac = phy.mac_addr();
+-        launch(Box::new(phy), mac, false, folder.path())?
++        let (peer, rx) = launch(Box::new(b), PEER, folder.path())?;
++        let local = radio.link_local();
++        std::thread::spawn(move || simulator(peer, rx, local));
++        None
+     };
+     emit(
+         json!({"event":"ready","protocol":2,"address":radio.link_local().to_string(),"mode":mode}),

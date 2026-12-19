@@ -5,6 +5,8 @@ using Windfall.Protocol.Http;
 using Windfall.Protocol.Tls;
 
 // No real adapters. Two virtual radios and two TCP streams carry Windfall TLS traffic.
+bool ax211 = args is ["--ax211", ..];
+if (ax211) args = args[1..];
 int rounds = 1;
 int[]? sizesMiB = args.Length == 2 ? args[1] switch
 {
@@ -16,7 +18,7 @@ if (sizesMiB is not null) rounds = sizesMiB.Length;
 else if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
     || !int.TryParse(args[2], out rounds) || rounds is < 1 or > 50))
 {
-    Console.Error.WriteLine("Usage: Windfall.UsbCheck <windfall-t2u.exe> [--rounds 1..50 | --large | --stress]");
+    Console.Error.WriteLine("Usage: Windfall.UsbCheck [--ax211] <helper.exe> [--rounds 1..50 | --large | --stress]");
     return 2;
 }
 if (sizesMiB is not null)
@@ -31,13 +33,14 @@ if (sizesMiB is not null)
 }
 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(
     sizesMiB is null ? 55 + (rounds - 1) * 5 : Math.Max(300, sizesMiB.Sum())));
-await LoopbackAsync(args[0], sizesMiB is not null, deadline.Token);
+await LoopbackAsync(args[0], ax211 ? "Simulated-AX211" : "Simulated-T2U", sizesMiB is not null, deadline.Token);
 await Interop.RunAsync(args[0], rounds, sizesMiB, deadline.Token);
 return 0;
 
-static async Task LoopbackAsync(string helper, bool large, CancellationToken ct)
+static async Task LoopbackAsync(string helper, string expectedPeer, bool large, CancellationToken ct)
 {
     await using var radio = new T2uTransport(helper, simulate: true);
+    if (radio.CanReachAppleDevices) throw new IOException("Expected an isolated simulation.");
     var folder = Directory.CreateTempSubdirectory("windfall-usb-check-");
     try
     {
@@ -50,7 +53,7 @@ static async Task LoopbackAsync(string helper, bool large, CancellationToken ct)
         if (!await browser.MoveNextAsync()) throw new IOException("No simulated peer.");
         var peer = browser.Current;
         Console.WriteLine($"Discovered {peer.InstanceName} at {peer.EndPoint}");
-        if (peer.InstanceName != "Simulated-T2U") throw new IOException("Unexpected simulated peer.");
+        if (peer.InstanceName != expectedPeer) throw new IOException($"Expected {expectedPeer}, got {peer.InstanceName}.");
         var path = Path.Combine(folder.FullName, "test.bin");
         var data = RandomNumberGenerator.GetBytes(65537);
         await File.WriteAllBytesAsync(path, data, ct);

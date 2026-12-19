@@ -1,0 +1,62 @@
+#requires -Version 7.2
+# Build only an isolated simulator in a fresh sibling of the prepared radio sources.
+# Never run a setup tool, real radio helper, or driver. No downloads.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$RadioSource,
+    [Parameter(Mandatory)][string]$Stage
+)
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows) { throw 'The simulator uses Windows local named pipes.' }
+$source = (Resolve-Path -LiteralPath $RadioSource).Path
+$stagePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Stage)
+if ($stagePath.StartsWith($source + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Choose a fresh build folder outside the radio sources.'
+}
+function Get-NormalizedHash([string]$Path) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($Path).Replace("`r`n","`n"))
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+}
+
+$original = Join-Path $source 'crates/app/src/bin/windfall-t2u.rs'
+if ((Get-NormalizedHash $original) -ne '4ED8714AD143D277B0E7B126010552D52618BE6410EAE87B4F09021B772486A7') {
+    throw 'Expected the Preview 12 helper from docs/archer-radio.patch.'
+}
+$root = (New-Item -ItemType Directory -Path $stagePath).FullName
+foreach ($item in 'assets','crates','smoltcp-0.12.0','Cargo.toml','Cargo.lock','LICENSE','THIRD_PARTY_LICENSES.md','windfall-tcp.patch') {
+    Copy-Item -LiteralPath (Join-Path $source $item) -Destination $root -Recurse
+}
+# Check both prerequisites without modifying the prepared source.
+$preview = (Resolve-Path "$PSScriptRoot/../../docs/archer-radio.patch").Path
+git -C $root -c core.autocrlf=false apply --no-index --check --reverse $preview
+if ($LASTEXITCODE) { throw 'Apply docs/archer-radio.patch to the pinned WinDrop source first.' }
+git -C $root -c core.autocrlf=false apply --no-index --check --reverse --directory=smoltcp-0.12.0 windfall-tcp.patch
+if ($LASTEXITCODE) { throw 'The prepared source needs the matching smoltcp patch.' }
+$bin = Join-Path $root 'crates/app/src/bin'
+$helper = Join-Path $bin 'windfall-sim.rs'
+if ((Test-Path -LiteralPath $helper) -or (Test-Path -LiteralPath "$bin/sim")) {
+    throw 'Use a clean radio source without simulator overlays.'
+}
+[IO.File]::WriteAllText($helper, [IO.File]::ReadAllText($original).Replace("`r`n","`n"))
+$patch = Join-Path $root 'bridge.patch'
+[IO.File]::WriteAllText($patch, [IO.File]::ReadAllText("$PSScriptRoot/sim/bridge.patch").Replace("`r`n","`n"))
+git -C $bin -c core.autocrlf=false apply --no-index $patch
+if ($LASTEXITCODE -or (Get-NormalizedHash $helper) -ne 'C48BF1FD742FAEFB62579B2EC78890A2369B24ECB574881C11F2B015591D1172') {
+    throw 'Unexpected simulation entry point. Stopping before compilation.'
+}
+$modules = (New-Item -ItemType Directory -Path "$bin/sim").FullName
+foreach ($module in 'firmware.rs','mod.rs','tests.rs') {
+    Copy-Item -LiteralPath "$PSScriptRoot/sim/$module" -Destination $modules
+}
+$target = if ($env:CARGO_TARGET_DIR) {
+    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $PWD.Path)
+} else {
+    Join-Path $root 'target'
+}
+$flags = @('--manifest-path', "$root/Cargo.toml", '--locked', '--offline', '--release',
+    '--bin', 'windfall-sim', '--target-dir', $target)
+cargo test @flags
+if ($LASTEXITCODE) { throw 'Simulation tests failed.' }
+cargo build @flags
+if ($LASTEXITCODE) { throw 'Simulator build failed.' }
+Write-Output "Simulation only. Built $target/release/windfall-sim.exe"

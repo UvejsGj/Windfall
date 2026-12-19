@@ -6,8 +6,10 @@
 # Windfall for Windows · AirDrop preview
 
 **Built-in Wi-Fi research branch.** The [Intel AX211 prototype](drivers/ax211/README.md)
-can identify one hardware variant. It cannot transfer files yet. Keep the Intel
-driver installed. The instructions below are for the [working USB preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u).
+can identify one hardware variant. File transfers work between two
+[simulated radios](docs/ax211-simulation.md). Real iPhone transfers still need
+the [working USB preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u)
+described below. Keep the Intel driver installed.
 
 Send files to an iPhone and receive them through **Share → AirDrop**. You don't need an iPhone app or a Linux computer.
 

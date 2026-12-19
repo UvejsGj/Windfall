@@ -69,7 +69,7 @@ internal static class Interop
                 if (!await browser.MoveNextAsync() || browser.Current.InstanceName != "020607080901")
                     throw new IOException("Rust peer was not discovered.");
                 var peer = browser.Current;
-                Console.WriteLine($"Discovered {peer}.");
+                Console.WriteLine($"Discovered {peer.InstanceName} at {peer.EndPoint} on the simulated link.");
                 // Reuse the advertisement, browser, certificate and both radios.
                 // A new name and fresh random bytes distinguish delayed returns.
                 for (int n = 1; n <= rounds; n++)

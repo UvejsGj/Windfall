@@ -1,0 +1,101 @@
+# AX211 software simulation
+
+[Built-in Wi-Fi status](../drivers/ax211/README.md) · [Driver research](ax211.md)
+
+This test sends generated files between two programs on one Windows PC.
+It uses the real Windfall protocol and AWDL code with two radios in memory.
+It cannot determine whether an AX211 can transmit AWDL frames or keep an
+internet connection active during AirDrop.
+
+## Reproduce the test
+
+Use Windows x64, PowerShell 7.2 or later, Git, .NET 8, the Windows SDK
+and Rust with the MSVC toolchain. Start in the Windfall repository root
+on `codex/ax211-native`. No WDK, Intel files, admin access or radio is needed.
+
+1. Prepare a sibling `..\Windfall-radio` using the [radio source steps](technical-guide.md#run-the-simulation-first).
+   Start at `$patch =` and stop after the `TCP patch failed` check.
+   This pins WinDrop at `45a25904e599caec3cc8c39058e9fcad154f018f` and
+   applies both Preview 12 patches. Skip the Archer build and setup.
+2. If dependencies are missing, populate the caches once with
+   `cargo fetch --locked --manifest-path ..\Windfall-radio\Cargo.toml --target x86_64-pc-windows-msvc`
+   and `dotnet restore tests/Windfall.UsbCheck`. Source preparation and
+   uncached dependencies need network access.
+3. With dependencies cached, run the following offline. Choose a fresh
+   sibling directory for `-Stage` each time. If `CARGO_TARGET_DIR` is set,
+   the build prints the actual executable path to use in `$sim`.
+
+```powershell
+./drivers/ax211/build-sim.ps1 -RadioSource ../Windfall-radio -Stage ../Windfall-sim
+$sim = (Resolve-Path ../Windfall-sim/target/release/windfall-sim.exe).Path
+dotnet build tests/Windfall.UsbCheck -c Release --no-restore
+if ($LASTEXITCODE) { throw 'Test harness build failed' }
+$test = 'tests/Windfall.UsbCheck/bin/Release/net8.0/Windfall.UsbCheck.dll'
+dotnet $test --ax211 $sim --rounds 10
+if ($LASTEXITCODE) { throw 'Repeated transfers failed' }
+dotnet $test --ax211 $sim --large
+if ($LASTEXITCODE) { throw 'Large transfers failed' }
+```
+
+For a longer run with at least 6 GiB of free temporary space, use
+`dotnet $test --ax211 $sim --stress`. The test creates random data in
+temporary directories. The simulated peer accepts only inside the isolated
+test harness. The Windows app's normal consent behavior is unchanged.
+
+## What runs
+
+- The [build script](../drivers/ax211/build-sim.ps1) checks for both
+  prerequisite patches, copies the prepared sources and applies a
+  [simulation overlay](../drivers/ax211/sim/bridge.patch) to a separate
+  entry point. It verifies the original and generated helper source hashes.
+  The shared Rust workspace still builds library dependencies for other
+  radios. The simulator only accepts `--simulate` and `--interop`. Both
+  paths create the virtual pair. They disable Bluetooth and use local
+  named pipes to carry data between the .NET and Rust processes.
+- The [startup model](../drivers/ax211/sim/firmware.rs) uses controller
+  type `037`, radio type `10D`, API 89 and a fictitious three-word SKU.
+  Each boot waits for simulated firmware, profile and queue acknowledgements
+  within ten virtual ticks. Stale completions cannot start a new generation.
+  Failed boots require a reset. The events and timings are test inputs.
+  No Intel code executes and no real calibration profile is selected.
+- The [radio backend](../drivers/ax211/sim/mod.rs) implements the existing
+  `RadioPhy` interface. Each end has 128 transmit slots and 128 receive
+  slots for frames of up to 2,346 bytes. A full transmit queue returns
+  `Busy` before accepting the frame. Processing a receive frees capacity.
+  Stopping either end clears both directions. The model uses owned buffers
+  and a shared lock. It performs no DMA or kernel calls to a radio driver.
+- The AWDL engine runs on a simulated 20 MHz channel with unrestricted
+  transmit timing. The link models matching channels, frame lengths and
+  timestamps. It omits real radio timing, propagation, interference, hardware
+  acknowledgements and interrupt behavior. Elapsed times are local test
+  measurements only.
+
+## Verification
+
+The Rust suite exercises startup failures, queue saturation and retry,
+bidirectional traffic, wraparound, stale packets after restart, the shared
+radio conformance checks and bridge shutdown. The .NET harness requires
+`Simulated-AX211` during discovery when `--ax211` is set.
+
+The transfer tests cover discovery, TLS, Discover, Ask, Upload, archive
+handling and a separate return connection from an independent Rust peer.
+Each round checks the file count, names, total bytes and both SHA-256
+digests. The larger suites also force a disconnect after 1 MiB and a
+missing final response. Both must report failure and allow rediscovery.
+
+### Recorded Windows x64 run
+
+| Check | Result |
+| --- | --- |
+| Rust radio, startup and bridge tests | 11 passed on both builds |
+| Existing .NET suites | 365 protocol and 16 desktop tests passed |
+| Ten rounds without restarting the radios | 10/10 on the first build and 10/10 after a clean rebuild |
+| Large files | 10, 50 and 100 MiB returned intact |
+| Stress run | 100 MiB, 500 MiB and 1 GiB returned intact |
+| Disconnect and consent checks | Partial copy removed, decline respected, both forced disconnects detected and peer rediscovered |
+| Invalid simulator arguments | Unknown mode and extra argument rejected |
+
+All 26 two-file round trips matched both original hashes. The largest
+pair contained 1,073,741,824 and 200,001 bytes. These results cover the
+software path only. Physical AX211 operation and iPhone compatibility
+through this provider remain unverified.
