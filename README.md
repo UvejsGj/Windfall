@@ -9,6 +9,8 @@ Receive photos and files from an iPhone through **Share → AirDrop**. You don't
 
 **This version is experimental.** Small photos have arrived successfully, but transfers can be slow or fail. Sending from Linux to an iPhone hasn't been verified yet.
 
+**Using Windows?** Try the [Archer T2U preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u) or [share over home Wi-Fi with Safari](https://github.com/UvejsGj/Windfall/tree/phone-page). [Built-in AirDrop on Windows](https://github.com/UvejsGj/Windfall/tree/codex/ax211-native) is still experimental and has only been tested in simulation.
+
 ## Before you start
 
 You'll need a [compatible Wi-Fi card](docs/bridge-hardware-setup.md) and a terminal. Setup takes control of the card and can disconnect the computer from Wi-Fi. Finish any downloads first. If you need to stay online, use a separate connection.
