@@ -1,15 +1,30 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <wdmguid.h>
-#include "probe.h"
+#include "session.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
-typedef struct {
-    PUCHAR registers;
-    UCHAR config[WF_PCI_BYTES];
-    WF_REPORT snapshot;
-} WF_CONTEXT;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WF_CONTEXT, WfContext)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WF_SESSION, WfContext)
+
+static PUCHAR MapWindow(ULONGLONG start)
+{
+    PHYSICAL_ADDRESS address;
+    address.QuadPart = (LONGLONG)start;
+    return MmMapIoSpaceEx(address, WF_WINDOW, PAGE_READONLY | PAGE_NOCACHE);
+}
+
+static unsigned int ReadIdentity(PUCHAR base, unsigned int offset)
+{
+    if (offset != WF_HW_REV && offset != WF_HW_RF_ID) return 0;
+    return READ_REGISTER_ULONG((PULONG)(base + offset));
+}
+
+static void UnmapWindow(PUCHAR base)
+{
+    MmUnmapIoSpace(base, WF_WINDOW);
+}
+
+static const WF_BUS Operations = {MapWindow, ReadIdentity, UnmapWindow};
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD WfAdd;
@@ -44,7 +59,7 @@ NTSTATUS WfAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &power);
     WdfDeviceInitSetDeviceType(init, WF_DEVICE_TYPE);
     WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, TRUE);
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WF_CONTEXT);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WF_SESSION);
     status = WdfDeviceCreate(&init, &attributes, &device);
     if (!NT_SUCCESS(status)) return status;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
@@ -58,7 +73,8 @@ NTSTATUS WfAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 _Use_decl_annotations_
 NTSTATUS WfPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
 {
-    WF_CONTEXT *ctx = WfContext(device);
+    WF_SESSION *ctx = WfContext(device);
+    UCHAR config[WF_PCI_BYTES] = {0};
     BUS_INTERFACE_STANDARD bus = {0};
     ULONG bytes, count = 0, length = 0;
     PHYSICAL_ADDRESS start = {0};
@@ -68,9 +84,9 @@ NTSTATUS WfPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
     status = WdfFdoQueryForInterface(device, &GUID_BUS_INTERFACE_STANDARD,
         (PINTERFACE)&bus, sizeof(bus), 1, NULL);
     if (!NT_SUCCESS(status)) return status;
-    bytes = bus.GetBusData(bus.Context, PCI_WHICHSPACE_CONFIG, ctx->config, 0, sizeof(ctx->config));
+    bytes = bus.GetBusData(bus.Context, PCI_WHICHSPACE_CONFIG, config, 0, sizeof(config));
     bus.InterfaceDereference(bus.Context);
-    if (!WfMatchPci(ctx->config, bytes)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (!WfMatchPci(config, bytes)) return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     for (ULONG i = 0; i < WdfCmResourceListGetCount(translated); ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR resource = WdfCmResourceListGetDescriptor(translated, i);
@@ -81,47 +97,44 @@ NTSTATUS WfPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
         start = resource->u.Memory.Start;
         length = resource->u.Memory.Length;
     }
-    if (!WfWindowAllowed(count, (ULONGLONG)start.QuadPart, length))
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    ctx->registers = MmMapIoSpaceEx(start, WF_WINDOW, PAGE_READONLY | PAGE_NOCACHE);
-    return ctx->registers ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    switch (WfPrepareSession(ctx, &Operations, config, bytes, count, (ULONGLONG)start.QuadPart, length)) {
+    case WfOk: return STATUS_SUCCESS;
+    case WfNoMapping: return STATUS_INSUFFICIENT_RESOURCES;
+    default: return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 }
 
 _Use_decl_annotations_
 NTSTATUS WfEnter(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
-    WF_CONTEXT *ctx = WfContext(device);
     UNREFERENCED_PARAMETER(previous);
-    RtlZeroMemory(&ctx->snapshot, sizeof(ctx->snapshot));
-    if (!ctx->registers) return STATUS_INVALID_DEVICE_STATE;
-    ULONG rev = READ_REGISTER_ULONG((PULONG)(ctx->registers + WF_HW_REV));
-    return WfReport(ctx->config, sizeof(ctx->config), rev, &ctx->snapshot)
-        ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+    switch (WfStartSession(WfContext(device), &Operations)) {
+    case WfOk: return STATUS_SUCCESS;
+    case WfBadState: return STATUS_INVALID_DEVICE_STATE;
+    default: return STATUS_DEVICE_HARDWARE_ERROR;
+    }
 }
 
 _Use_decl_annotations_
 NTSTATUS WfLeave(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
-    WF_CONTEXT *ctx = WfContext(device);
     UNREFERENCED_PARAMETER(target);
-    RtlZeroMemory(&ctx->snapshot, sizeof(ctx->snapshot));
+    WfSleepSession(WfContext(device));
     return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
 NTSTATUS WfRelease(WDFDEVICE device, WDFCMRESLIST translated)
 {
-    WF_CONTEXT *ctx = WfContext(device);
     UNREFERENCED_PARAMETER(translated);
-    if (ctx->registers) MmUnmapIoSpace(ctx->registers, WF_WINDOW);
-    RtlZeroMemory(ctx, sizeof(*ctx));
+    WfReleaseSession(WfContext(device), &Operations);
     return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
 VOID WfQuery(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
-    WF_CONTEXT *ctx = WfContext(WdfIoQueueGetDevice(queue));
+    WF_SESSION *ctx = WfContext(WdfIoQueueGetDevice(queue));
     WF_REPORT *reply;
     NTSTATUS status;
     if (!WfQueryAllowed(code, input, output)) {

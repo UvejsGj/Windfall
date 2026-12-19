@@ -3,11 +3,12 @@
 #define WF_PCI_ID L"PCI\\VEN_8086&DEV_7A70&SUBSYS_00948086&REV_11"
 #define WF_DEVICE_TYPE 0x8321u
 #define WF_INTERFACE_GUID {0x93787187,0x6b08,0x45d3,{0x8f,0x1a,0x53,0xc1,0x07,0x11,0xd9,0x10}}
-#define WF_QUERY CTL_CODE(WF_DEVICE_TYPE, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
-#define WF_VERSION 1u
+#define WF_QUERY CTL_CODE(WF_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define WF_VERSION 2u
 #define WF_PCI_BYTES 48u
 #define WF_HW_REV 0x28u
-#define WF_WINDOW (WF_HW_REV + 4u)
+#define WF_HW_RF_ID 0x9cu
+#define WF_WINDOW (WF_HW_RF_ID + 4u)
 
 #ifndef _KERNEL_MODE
 static inline int WfInstanceMatches(const wchar_t *id)
@@ -19,9 +20,12 @@ static inline int WfInstanceMatches(const wchar_t *id)
 
 // Fixed-width, pointer-free reply. No caller-selected registers or addresses.
 typedef struct {
-    unsigned int size, version, vendorDevice, subsystem, revision, hardwareRevision, radioReady;
+    unsigned int size, version, vendorDevice, subsystem, revision, hardwareRevision, rfId, radioReady;
 } WF_REPORT;
-typedef char WF_REPORT_SIZE_CHECK[sizeof(WF_REPORT) == 28 ? 1 : -1];
+typedef char WF_REPORT_SIZE_CHECK[sizeof(WF_REPORT) == 32 ? 1 : -1];
+
+static inline unsigned int WfMacType(unsigned int rev) { return (rev >> 4) & 0xfffu; }
+static inline unsigned int WfRfType(unsigned int id) { return (id >> 12) & 0xfffu; }
 
 static inline unsigned int WfDword(const unsigned char *p)
 {
@@ -42,15 +46,20 @@ static inline int WfValidRevision(unsigned int rev)
     return rev != 0 && rev != 0xffffffffu;
 }
 
-static inline int WfReport(const unsigned char *pci, size_t bytes, unsigned int rev, WF_REPORT *r)
+static inline int WfReport(const unsigned char *pci, size_t bytes, unsigned int rev,
+                           unsigned int rfId, WF_REPORT *r)
 {
-    if (!r || !WfMatchPci(pci, bytes) || !WfValidRevision(rev)) return 0;
+    WF_REPORT empty = {0};
+    if (!r) return 0;
+    *r = empty;
+    if (!WfMatchPci(pci, bytes) || !WfValidRevision(rev) || !WfValidRevision(rfId)) return 0;
     r->size = sizeof(*r);
     r->version = WF_VERSION;
     r->vendorDevice = WfDword(pci);
     r->subsystem = WfDword(pci + 0x2c);
     r->revision = pci[8];
     r->hardwareRevision = rev;
+    r->rfId = rfId;
     r->radioReady = 0; // No firmware or packet queues in this milestone.
     return 1;
 }
@@ -59,7 +68,8 @@ static inline int WfValidReply(const WF_REPORT *r, size_t bytes)
 {
     return r && bytes == sizeof(*r) && r->size == bytes && r->version == WF_VERSION &&
            r->vendorDevice == 0x7a708086u && r->subsystem == 0x00948086u &&
-           r->revision == 0x11 && WfValidRevision(r->hardwareRevision) && !r->radioReady;
+           r->revision == 0x11 && WfValidRevision(r->hardwareRevision) &&
+           WfValidRevision(r->rfId) && !r->radioReady;
 }
 
 static inline int WfQueryAllowed(unsigned int code, size_t input, size_t output)

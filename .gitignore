@@ -4,3 +4,5 @@ obj/
 .vs/
 captures/*.jsonl
 publish/
+*.ucode
+*.pnvm

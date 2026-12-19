@@ -1,0 +1,170 @@
+// User-mode metadata inspection only. No firmware instructions are interpreted.
+// Field definitions and source provenance are documented in docs/ax211.md.
+#pragma once
+#include "probe.h"
+
+#define WF_MAC_TYPE 0x037u
+#define WF_RF_TYPE  0x10du
+#define WF_FW_API 89u
+#define WF_PNVM_SKUS 4u
+
+typedef struct {
+    const unsigned char *p;
+    size_t left;
+} WF_CURSOR;
+
+typedef struct {
+    unsigned int type;
+    unsigned int length;
+    const unsigned char *data;
+} WF_TLV;
+
+typedef struct {
+    unsigned int api, build, mac, rf, processors, sections;
+} WF_IMAGE;
+
+static inline int WfNextRecord(WF_CURSOR *cursor, WF_TLV *record)
+{
+    if (!cursor->p || cursor->left < 8) return 0;
+    unsigned int n = WfDword(cursor->p + 4);
+    size_t padding = (4u - (n & 3u)) & 3u;
+    size_t space = cursor->left - 8;
+    if (n > space || padding > space - n) return 0;
+    record->type = WfDword(cursor->p);
+    record->length = n;
+    record->data = cursor->p + 8;
+    cursor->left = space - n - padding;
+    cursor->p = record->data + n + padding;
+    return 1;
+}
+
+static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMAGE *image)
+{
+    WF_IMAGE info = {0};
+    if (!image) return 0;
+    *image = info;
+    if (!bytes || length < 88 || length > 4u * 1024 * 1024 ||
+        WfDword(bytes) != 0 || WfDword(bytes + 4) != 0x0a4c5749u) return 0;
+    WF_CURSOR cursor = {bytes + 88, length - 88};
+    WF_TLV r;
+    while (cursor.left) {
+        if (!WfNextRecord(&cursor, &r)) return 0;
+        switch (r.type) {
+        case 36: // FW_VERSION
+            if (info.api || r.length != 12 || WfDword(r.data) != WF_FW_API) return 0;
+            info.api = WfDword(r.data);
+            info.build = WfDword(r.data + 4);
+            break;
+        case 27: // NUM_OF_CPU
+            if (info.processors || r.length != 4 || WfDword(r.data) != 2) return 0;
+            info.processors = 2;
+            break;
+        case 58: // HW_TYPE
+            if (info.mac || r.length != 12) return 0;
+            info.mac = WfDword(r.data) & 0xffffu;
+            info.rf = WfDword(r.data) >> 16;
+            if (info.mac != WF_MAC_TYPE || info.rf != WF_RF_TYPE) return 0;
+            break;
+        case 19: // SEC_RT, including any layout markers
+            if (r.length < 4) return 0;
+            ++info.sections;
+            break;
+        }
+    }
+    if (!info.mac || !info.api || !info.processors || !info.sections) return 0;
+    *image = info;
+    return 1;
+}
+
+typedef struct {
+    unsigned int sku[3];
+    unsigned int version;
+    unsigned int sections;
+    int hardwareMatch;
+} WF_PROFILE;
+
+typedef struct {
+    WF_PROFILE profiles[WF_PNVM_SKUS];
+    unsigned int count;
+} WF_PNVM;
+
+static inline int WfProfileComplete(const WF_PROFILE *p)
+{
+    return p && p->version && p->sections && p->hardwareMatch;
+}
+
+static inline int WfParsePnvm(const unsigned char *bytes, size_t length,
+                              const WF_IMAGE *image, WF_PNVM *result)
+{
+    WF_PNVM info = {0};
+    if (!result) return 0;
+    *result = info;
+    if (!bytes || length > 256u * 1024 || !image ||
+        image->mac != WF_MAC_TYPE || image->rf != WF_RF_TYPE) return 0;
+    WF_CURSOR cursor = {bytes, length};
+    WF_PROFILE *profile = NULL;
+    WF_TLV r;
+    while (cursor.left) {
+        if (!WfNextRecord(&cursor, &r)) return 0;
+        if (r.type == 64) { // PNVM_SKU: all three words must be compared.
+            if (r.length != 12 || info.count == WF_PNVM_SKUS ||
+                (profile && !WfProfileComplete(profile))) return 0;
+            profile = &info.profiles[info.count];
+            for (unsigned i = 0; i < 3; ++i) profile->sku[i] = WfDword(r.data + i * 4);
+            if (!(profile->sku[0] | profile->sku[1] | profile->sku[2])) return 0;
+            for (unsigned i = 0; i < info.count; ++i) {
+                const unsigned *sku = info.profiles[i].sku;
+                if (sku[0] == profile->sku[0] && sku[1] == profile->sku[1] &&
+                    sku[2] == profile->sku[2]) return 0;
+            }
+            ++info.count;
+            continue;
+        }
+        if (!profile) return 0;
+        switch (r.type) {
+        case 58:
+            if (r.length != 12 || profile->sections) return 0;
+            if ((WfDword(r.data) & 0xffffu) == image->mac && (WfDword(r.data) >> 16) == image->rf)
+                profile->hardwareMatch = 1;
+            break;
+        case 62: // PNVM_VERSION
+            if (r.length != 4 || profile->version || !WfDword(r.data)) return 0;
+            profile->version = WfDword(r.data);
+            break;
+        case 19:
+            if (r.length <= 4 || !profile->version || !profile->hardwareMatch) return 0;
+            ++profile->sections;
+            break;
+        default:
+            return 0; // Only the documented record set in this pinned pair.
+        }
+    }
+    if (info.count != WF_PNVM_SKUS || !WfProfileComplete(profile)) return 0;
+    *result = info;
+    return 1;
+}
+
+static inline int WfTypeMatch(const WF_REPORT *report, const WF_IMAGE *image)
+{
+    return WfValidReply(report, sizeof(*report)) && image &&
+        image->mac == WF_MAC_TYPE && image->rf == WF_RF_TYPE &&
+        WfMacType(report->hardwareRevision) == image->mac && WfRfType(report->rfId) == image->rf;
+}
+
+// Offline candidate lookup only. The PCI subsystem and RF type are not a
+// substitute for the three-word SKU. No default profile or partial match.
+static inline const WF_PROFILE *WfFindProfile(const WF_REPORT *report, const WF_IMAGE *image,
+                                            const WF_PNVM *pnvm, const unsigned sku[3])
+{
+    if (!WfTypeMatch(report, image) || image->api != WF_FW_API || !image->sections ||
+        !pnvm || pnvm->count != WF_PNVM_SKUS || !sku || !(sku[0] | sku[1] | sku[2])) return NULL;
+    const WF_PROFILE *match = NULL;
+    for (unsigned i = 0; i < pnvm->count; ++i) {
+        const WF_PROFILE *p = &pnvm->profiles[i];
+        if (!WfProfileComplete(p)) return NULL;
+        if (sku[0] != p->sku[0] || sku[1] != p->sku[1] || sku[2] != p->sku[2]) continue;
+        if (match) return NULL;
+        match = p;
+    }
+    return match;
+}

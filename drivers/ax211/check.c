@@ -5,9 +5,69 @@
 #include <cfgmgr32.h>
 #include <stdio.h>
 #include <wchar.h>
-#include "probe.h"
+#include <bcrypt.h>
+#include "firmware.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
+
+// Pin a single, documented fixture pair. Hash and inspect the same bytes.
+// No firmware data or filenames cross the driver boundary.
+static BYTE *ReadPinned(const WCHAR *path, DWORD size, const char *expected)
+{
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    BYTE *data = NULL;
+    DWORD read = 0;
+    if (GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+        !info.nFileSizeHigh && info.nFileSizeLow == size) {
+        data = HeapAlloc(GetProcessHeap(), 0, size);
+    }
+    BOOL ok = data && ReadFile(file, data, size, &read, NULL) && read == size;
+    CloseHandle(file);
+    if (!data) return NULL;
+    BYTE digest[32];
+    if (ok && BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, data, size,
+                                      digest, sizeof(digest)))) {
+        char hex[65];
+        for (unsigned i = 0; i < sizeof(digest); ++i)
+            sprintf_s(hex + 2 * i, sizeof(hex) - 2 * i, "%02X", (unsigned int)digest[i]);
+        if (!strcmp(hex, expected)) return data;
+    }
+    HeapFree(GetProcessHeap(), 0, data);
+    return NULL;
+}
+
+static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
+{
+    const DWORD imageBytes = 1737112, pnvmBytes = 55208;
+    BYTE *data = ReadPinned(ucode, imageBytes,
+        "7423E128E22EE9A6B6B3167DE7E1E7977A3F03313D7D928557A1CA7CC30AC019");
+    WF_IMAGE image = {0};
+    BOOL ok = data && WfParseImage(data, imageBytes, &image);
+    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (!ok) {
+        puts("Firmware unavailable or different from the approved offline fixture.");
+        return 5;
+    }
+    data = ReadPinned(pnvm, pnvmBytes,
+        "7340883F82BF6151C7494B32C73AEFC690817B1FD3F67C39FD54070AC8F30345");
+    WF_PNVM profiles = {0};
+    ok = data && WfParsePnvm(data, pnvmBytes, &image, &profiles);
+    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (!ok) {
+        puts("PNVM unavailable or different from the approved offline fixture.");
+        return 5;
+    }
+    printf("Verified offline pair. API %u, build %08X, %u CPUs, %u runtime records.\n",
+           image.api, image.build, image.processors, image.sections);
+    printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
+           image.mac, image.rf, profiles.count);
+    puts("Hardware unverified. No profile selected. No driver or radio access.");
+    return 0;
+}
 
 // Bind the optional interface query to the one matched PnP instance.
 static int QueryDriver(DEVINST instance)
@@ -35,7 +95,16 @@ static int QueryDriver(DEVINST instance)
         puts("The diagnostic driver did not return a valid revision report.");
         return 3;
     }
-    printf("Windfall probe replied. Hardware revision 0x%08X.\n", reply.hardwareRevision);
+    printf("Probe v2. MAC type %03X, RF type %03X.\n",
+           WfMacType(reply.hardwareRevision), WfRfType(reply.rfId));
+    WF_IMAGE target = {0};
+    target.mac = WF_MAC_TYPE;
+    target.rf = WF_RF_TYPE;
+    if (!WfTypeMatch(&reply, &target)) {
+        puts("Controller or radio differs from the research target.");
+        return 6;
+    }
+    puts("Chip types match. A confirmed SKU is still required.");
     return 0;
 }
 
@@ -91,8 +160,11 @@ static int CheckPresent(BOOL query)
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 4 && !wcscmp(argv[1], L"--inspect-pair"))
+        return InspectPair(argv[2], argv[3]);
     if (argc > 2 || (argc == 2 && wcscmp(argv[1], L"--query-driver"))) {
         puts("Usage: WindfallAx211Check [--query-driver]");
+        puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
         return 1;
     }
     int result = CheckPresent(argc == 2);

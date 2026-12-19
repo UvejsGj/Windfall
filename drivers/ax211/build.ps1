@@ -49,7 +49,7 @@ foreach ($mode in '/w','/h') {
 $user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
 foreach ($target in 'check','tests') {
     $name = if ($target -eq 'check') { 'WindfallAx211Check' } else { 'WindfallAx211Tests' }
-    & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro "/libpath:$vc\lib\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64" cfgmgr32.lib
+    & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro "/libpath:$vc\lib\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64" cfgmgr32.lib bcrypt.lib
     if ($LASTEXITCODE) { throw "$target compilation failed." }
 }
 & "$bin\WindfallAx211Tests.exe"

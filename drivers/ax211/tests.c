@@ -3,15 +3,188 @@
 #include <winioctl.h>
 #include <wchar.h>
 #include <stdio.h>
-#include "probe.h"
+#include "session.h"
+#include "firmware.h"
 
 #define CHECK(condition) do { \
     ++checks; if (!(condition)) { fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); return 1; } \
 } while (0)
 
+static unsigned checks;
+static struct {
+    unsigned maps, reads, unmaps, invalid;
+    int deny;
+    unsigned rev, rf;
+    unsigned char window[WF_WINDOW];
+} sim;
+
+static unsigned char *SimMap(unsigned long long start)
+{
+    ++sim.maps;
+    if (start != 0x1000) ++sim.invalid;
+    return sim.deny ? NULL : sim.window;
+}
+
+static unsigned int SimRead(unsigned char *base, unsigned offset)
+{
+    ++sim.reads;
+    if (base != sim.window) ++sim.invalid;
+    if (offset == 0x28u) return sim.rev;
+    if (offset == 0x9cu) return sim.rf;
+    ++sim.invalid;
+    return 0;
+}
+
+static void SimUnmap(unsigned char *base)
+{
+    if (base != sim.window) ++sim.invalid;
+    ++sim.unmaps;
+}
+
+static int SessionTests(unsigned char *pci)
+{
+    const WF_BUS bus = {SimMap, SimRead, SimUnmap};
+    WF_SESSION session = {0};
+    const WF_REPORT empty = {0};
+    WF_IMAGE image = {0};
+    image.mac = WF_MAC_TYPE;
+    image.rf = WF_RF_TYPE;
+    CHECK(WfStartSession(&session, &bus) == WfBadState);
+    CHECK(WfPrepareSession(&session, &bus, pci, 47, 1, 0x1000, 4096) == WfBadResource);
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 2, 0x1000, 4096) == WfBadResource);
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 1, 0x1000, 159) == WfBadResource);
+    pci[46] ^= 1;
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 1, 0x1000, 4096) == WfBadResource);
+    pci[46] ^= 1;
+    CHECK(!sim.maps && !sim.reads);
+    sim.deny = 1;
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 1, 0x1000, 4096) == WfNoMapping);
+    WfReleaseSession(&session, &bus);
+    CHECK(!sim.unmaps && !sim.reads);
+    sim.deny = 0;
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 1, 0x1000, 160) == WfOk);
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 1, 0x1000, 160) == WfBadState);
+    CHECK(sim.maps == 2);
+    sim.rev = 0xffffffffu;
+    CHECK(WfStartSession(&session, &bus) == WfBadRead && sim.reads == 1);
+    sim.rev = 0x370;
+    sim.rf = 0xffffffffu;
+    CHECK(WfStartSession(&session, &bus) == WfBadRead);
+    CHECK(!memcmp(&session.snapshot, &empty, sizeof(empty)));
+    sim.rf = 0x10d000;
+    for (unsigned cycle = 0; cycle < 1000; ++cycle) {
+        sim.rev = 0x370 + (cycle & 15);
+        if (WfStartSession(&session, &bus) != WfOk ||
+            !WfTypeMatch(&session.snapshot, &image) ||
+            session.snapshot.hardwareRevision != sim.rev) return 1;
+        WfSleepSession(&session);
+        if (memcmp(&session.snapshot, &empty, sizeof(empty))) return 1;
+    }
+    CHECK(sim.reads == 2003 && sim.maps == 2);
+    sim.rf = 0x10e000;
+    CHECK(WfStartSession(&session, &bus) == WfOk && !WfTypeMatch(&session.snapshot, &image));
+    sim.rf = 0x10d000;
+    sim.rev = 0x430;
+    CHECK(WfStartSession(&session, &bus) == WfOk && !WfTypeMatch(&session.snapshot, &image));
+    sim.rev = 0x370;
+    CHECK(WfStartSession(&session, &bus) == WfOk && WfTypeMatch(&session.snapshot, &image));
+    sim.rf = 0;
+    CHECK(WfStartSession(&session, &bus) == WfBadRead);
+    CHECK(!WfValidReply(&session.snapshot, sizeof(session.snapshot)));
+    WfReleaseSession(&session, &bus);
+    WfReleaseSession(&session, &bus);
+    CHECK(!session.registers && sim.unmaps == 1 && !sim.invalid);
+    CHECK(WfStartSession(&session, &bus) == WfBadState);
+    CHECK(WfPrepareSession(&session, &bus, pci, 48, 1, 0x1000, 4096) == WfOk);
+    WfReleaseSession(&session, &bus);
+    CHECK(sim.unmaps == 2 && sim.maps == 3);
+    return 0;
+}
+
+// Synthetic fixtures contain only public container fields and zero data.
+static size_t AddRecord(unsigned char *dst, unsigned type, unsigned length, unsigned first)
+{
+    memcpy(dst, &type, 4);
+    memcpy(dst + 4, &length, 4);
+    memcpy(dst + 8, &first, 4);
+    return 8 + ((length + 3u) & ~3u);
+}
+
+static int FirmwareTests(const unsigned char *pci)
+{
+    unsigned char fw[256] = {0,0,0,0,0x49,0x57,0x4c,0x0a};
+    unsigned char pn[512] = {0};
+    const unsigned types = 0x010d0037;
+    WF_IMAGE image = {0};
+    WF_PNVM profiles = {0};
+    WF_REPORT report = {0};
+    size_t n = 88, m = 0;
+    n += AddRecord(fw + n, 36, 12, 89);
+    n += AddRecord(fw + n, 27, 4, 2);
+    n += AddRecord(fw + n, 58, 12, types);
+    n += AddRecord(fw + n, 19, 5, 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        m += AddRecord(pn + m, 64, 12, 42);
+        pn[m - 8] = (unsigned char)i; // Only word 2 differs.
+        m += AddRecord(pn + m, 58, 12, types);
+        m += AddRecord(pn + m, 62, 4, 123);
+        m += AddRecord(pn + m, 19, 8, 1);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (WfParseImage(fw, i, &image)) return 1;
+    }
+    CHECK(WfParseImage(fw, n, &image));
+    CHECK(image.api == 89 && image.processors == 2 && image.sections == 1);
+    CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 36, 12, 89), &image));
+    CHECK(!image.api && !image.mac && !image.sections);
+    fw[4] ^= 1;
+    CHECK(!WfParseImage(fw, n, &image));
+    fw[4] ^= 1;
+    fw[96] = 90;
+    CHECK(!WfParseImage(fw, n, &image));
+    fw[96] = 89;
+    memset(fw + 92, 0xff, 4);
+    CHECK(!WfParseImage(fw, n, &image));
+    memset(fw + 92, 0, 4);
+    fw[92] = 12;
+    CHECK(WfParseImage(fw, n, &image));
+    for (size_t i = 0; i < m; ++i) {
+        if (WfParsePnvm(pn, i, &image, &profiles)) return 1;
+    }
+    CHECK(WfParsePnvm(pn, m, &image, &profiles));
+    CHECK(!WfParsePnvm(pn, m + AddRecord(pn + m, 64, 12, 99), &image, &profiles));
+    CHECK(!profiles.count && !profiles.profiles[0].version);
+    pn[12] = 1;
+    CHECK(!WfParsePnvm(pn, m, &image, &profiles)); // duplicate SKU
+    pn[12] = 0;
+    pn[28] ^= 1;
+    CHECK(!WfParsePnvm(pn, m, &image, &profiles)); // wrong MAC
+    pn[28] ^= 1;
+    pn[30] ^= 1;
+    CHECK(!WfParsePnvm(pn, m, &image, &profiles)); // wrong RF
+    pn[30] ^= 1;
+    memset(pn + 4, 0xff, 4);
+    CHECK(!WfParsePnvm(pn, m, &image, &profiles));
+    memset(pn + 4, 0, 4);
+    pn[4] = 12;
+    CHECK(WfParsePnvm(pn, m, &image, &profiles));
+    CHECK(WfReport(pci, WF_PCI_BYTES, 0x370, 0x10d000, &report));
+    unsigned sku[] = {42, 2, 0};
+    CHECK(WfFindProfile(&report, &image, &profiles, sku) == &profiles.profiles[2]);
+    CHECK(!WfFindProfile(&report, &image, &profiles, NULL));
+    sku[2] = 1;
+    CHECK(!WfFindProfile(&report, &image, &profiles, sku));
+    sku[2] = 0;
+    report.rfId = 0x10e000;
+    CHECK(!WfFindProfile(&report, &image, &profiles, sku));
+    report.rfId = 0x10d000;
+    profiles.profiles[3] = profiles.profiles[2];
+    CHECK(!WfFindProfile(&report, &image, &profiles, sku));
+    return 0;
+}
+
 int main(void)
 {
-    unsigned checks = 0;
     unsigned char pci[WF_PCI_BYTES] = {0x86,0x80,0x70,0x7a,0,0,0,0,0x11,0,0x80,0x02};
     pci[0x2c] = 0x86;
     pci[0x2d] = 0x80;
@@ -42,21 +215,27 @@ int main(void)
     CHECK(!WfWindowAllowed(1, 0x7ffffffffffffffcULL, 4096));
     WF_REPORT report = {0};
     CHECK(!WfValidReply(&report, sizeof(report)));
-    CHECK(!WfReport(pci, sizeof(pci), 0xffffffffu, &report));
-    CHECK(!WfReport(pci, sizeof(pci), 0, &report));
-    CHECK(WfReport(pci, sizeof(pci), 0x123456, &report));
+    CHECK(!WfReport(pci, sizeof(pci), 0xffffffffu, 0x10d000, &report));
+    CHECK(!WfReport(pci, sizeof(pci), 0, 0x10d000, &report));
+    CHECK(WfReport(pci, sizeof(pci), 0x370, 0x10d000, &report));
     CHECK(WfValidReply(&report, sizeof(report)));
     CHECK(!WfValidReply(&report, sizeof(report) - 1));
     CHECK(!WfValidReply(&report, sizeof(report) + 1));
+    CHECK(!WfReport(pci, sizeof(pci), 0x370, 0xffffffffu, &report));
+    CHECK(!WfValidReply(&report, sizeof(report)));
+    CHECK(WfReport(pci, sizeof(pci), 0x370, 0x10d000, &report));
     CHECK(WfQueryAllowed(WF_QUERY, 0, sizeof(report)));
     CHECK(!WfQueryAllowed(WF_QUERY ^ 4u, 0, sizeof(report)));
     CHECK(!WfQueryAllowed(WF_QUERY, 1, sizeof(report)));
     CHECK(!WfQueryAllowed(WF_QUERY, 0, sizeof(report) - 1));
+    CHECK(!WfQueryAllowed(CTL_CODE(WF_DEVICE_TYPE, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS), 0, sizeof(report)));
     report.radioReady = 1;
     CHECK(!WfValidReply(&report, sizeof(report)));
     report.radioReady = 0;
     report.version++;
     CHECK(!WfValidReply(&report, sizeof(report)));
-    printf("PASS: %u host checks. No driver loaded.\n", checks);
+    CHECK(SessionTests(pci) == 0);
+    CHECK(FirmwareTests(pci) == 0);
+    printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);
     return 0;
 }

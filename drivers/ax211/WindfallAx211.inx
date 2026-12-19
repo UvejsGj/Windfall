@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = WindfallLab
 ClassGuid = {007C85CB-46B5-47E1-B614-FEADC47563CD}
 Provider = %Provider%
-DriverVer = 01/01/2026,0.0.1.0
+DriverVer = 01/01/2026,0.0.2.0
 CatalogFile = WindfallAx211.cat
 PnpLockdown = 1
 
