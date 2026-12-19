@@ -1,21 +1,22 @@
 # Windfall on built-in Wi-Fi
 
-The Windows checker recognizes one Intel AX211 variant and can verify
-two candidate firmware files offline.
-**You still need the Archer for the working Windfall AirDrop preview.**
-The research driver cannot put this PC on an iPhone's AirDrop screen.
+**The Intel AX211 cannot yet send or receive AirDrop files with Windfall on Windows.**
+Keep your Intel driver installed. For real transfers, use the
+[Archer T2U preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u)
+or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page).
 
 ## What works in the simulator
 
-Two virtual radios on the same PC can find each other, send files and
-check that every byte comes back intact. We can also interrupt a transfer
-and check that Windfall removes the partial copy. The
-[software tests](../../docs/ax211-simulation.md) use generated files.
-They need no phone, driver installation or changes to Wi-Fi.
+Two virtual radios on one PC completed [26 round trips](../../docs/ax211-simulation.md)
+with generated files as large as 1 GiB. Every file came back intact.
+When we interrupted a transfer, Windfall removed the partial copy.
+These results don't predict real Wi-Fi speed.
 
 The [startup tests](../../docs/ax211.md#startup-memory-and-events) also
-simulate running out of memory, receiving a late reply and stopping
-during startup. The Windows probe still only reads device information.
+covered 58 ways memory allocation could fail and 7,776 sequences of
+events, including late replies and cancellation. All passed in software.
+We still need to verify that the physical card can start, exchange data
+with an iPhone and keep your normal Wi-Fi connection working.
 
 ## Check a PC without changing Wi-Fi
 

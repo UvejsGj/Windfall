@@ -3,24 +3,23 @@
   <img src="assets/banner-light.png" width="100%" alt="Windfall AirDrop preview: AirDrop on Windows through a TP-Link Archer T2U">
 </picture>
 
-# Windfall for Windows · AirDrop preview
+# Windfall for Windows · Built-in Wi-Fi research
 
-**Built-in Wi-Fi research branch.** The [Intel AX211 prototype](drivers/ax211/README.md)
-can identify one hardware variant. File transfers work between two
-[simulated radios](docs/ax211-simulation.md). Real iPhone transfers still need
-the [working USB preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u)
-described below. Keep the Intel driver installed.
+**AirDrop through built-in Windows Wi-Fi is still in development.** Keep your Intel driver installed. The [AX211 checker](drivers/ax211/README.md) can identify one version of the card, but it can't make your PC appear on an iPhone.
 
-Send files to an iPhone and receive them through **Share → AirDrop**. You don't need an iPhone app or a Linux computer.
+Two simulated radios on one PC completed [26 round trips](docs/ax211-simulation.md), including a 1 GiB file. Every returned file matched. We also [tested startup failures](docs/ax211.md#startup-memory-and-events) in software. Real transfers through the AX211 still need hardware testing.
 
-## What you need
+## Want to send a file today?
+
+- **No spare adapter** — [Use Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page). Scan a QR code on a trusted network.
+- **Use Share → AirDrop** — [Open the Archer T2U preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u). The steps below apply to that USB version.
+
+## What you need for the USB preview
 
 - A 64-bit Windows PC with Bluetooth and the .NET 8 Desktop Runtime.
 - A **dedicated TP-Link Archer T2U** USB Wi-Fi adapter. We've tested only the version with USB ID `2357:011F`.
 
 **Setup changes the Archer's driver.** It can't provide normal Wi-Fi until you [restore the original driver](docs/archer.md#restore-normal-wi-fi). To stay online, use your PC's built-in Wi-Fi or Ethernet.
-
-No spare adapter? [Use Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page).
 
 ## Get started
 
