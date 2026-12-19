@@ -20,12 +20,22 @@ with an iPhone and keep your normal Wi-Fi connection working.
 
 ## Check a PC without changing Wi-Fi
 
-Run `WindfallAx211Check.exe` as a normal Windows user. It reads the present
-PCI device list and Windows device status locally. It does not enumerate
-Wi-Fi networks, send data or ask Windows to replace a driver.
+Run `WindfallAx211Check.exe` as a normal Windows user. It checks Windows
+device information and reports whether the matching card is connected.
+It doesn't scan nearby networks, display your network name, or change
+your connection.
 
 A match means the PC has the research target. It says nothing about radio
-operation. A different AX211 can have a different device ID.
+operation. A different AX211 can have a different device ID. Even if the
+card is disconnected, leave the Intel driver installed.
+
+## Keep a recovery copy
+
+If you already have a backup, compare its version with the one shown by
+`WindfallAx211Check.exe --driver-info`. Windows updates can change it.
+The [backup tool](../../docs/ax211.md#local-driver-backup) makes a new
+ZIP without replacing an existing one. Keep it local. It doesn't contain
+your Wi-Fi passwords or install anything.
 
 ## What the offline check tells you
 

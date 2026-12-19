@@ -68,7 +68,8 @@ try {
 
 $user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
 $userLibs = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
-    "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64", 'cfgmgr32.lib', 'bcrypt.lib')
+    "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64", 'cfgmgr32.lib', 'bcrypt.lib',
+    'advapi32.lib', 'iphlpapi.lib', 'ole32.lib')
 foreach ($target in 'check','tests') {
     $name = if ($target -eq 'check') { 'WindfallAx211Check' } else { 'WindfallAx211Tests' }
     & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userLibs

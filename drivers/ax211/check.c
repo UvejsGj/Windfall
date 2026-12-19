@@ -3,6 +3,10 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <cfgmgr32.h>
+#include <objbase.h>
+#include "link-status.h"
+#include <initguid.h>
+#include <devpkey.h>
 #include <stdio.h>
 #include <wchar.h>
 #include <bcrypt.h>
@@ -111,7 +115,56 @@ static int QueryDriver(DEVINST instance)
     return 0;
 }
 
-static int CheckPresent(BOOL query)
+// Limit the machine-readable report to package metadata. No PCI instance
+// path, network names, MAC address or user identifiers leave this process.
+static BOOL ReadPackageField(DEVINST instance, const DEVPROPKEY *key, WCHAR *out, ULONG capacity)
+{
+    DEVPROPTYPE type;
+    ULONG size = capacity * sizeof(WCHAR);
+    if (CM_Get_DevNode_PropertyW(instance, key, &type, (PBYTE)out, &size, 0) != CR_SUCCESS ||
+        type != DEVPROP_TYPE_STRING || size < 2 * sizeof(WCHAR) ||
+        size > capacity * sizeof(WCHAR) || size % sizeof(WCHAR)) return FALSE;
+    ULONG n = size / sizeof(WCHAR) - 1;
+    if (out[n]) return FALSE;
+    for (ULONG i = 0; i < n; ++i) {
+        WCHAR c = out[i];
+        if (!(c >= L'0' && c <= L'9') && !(c >= L'A' && c <= L'Z') &&
+            !(c >= L'a' && c <= L'z') && c != L'_' && c != L'-' && c != L'.') return FALSE;
+    }
+    return TRUE;
+}
+
+static int PackageInfo(DEVINST instance)
+{
+    WCHAR version[64], inf[64], section[256], service[64];
+    if (!ReadPackageField(instance, &DEVPKEY_Device_DriverVersion, version, ARRAYSIZE(version)) ||
+        !ReadPackageField(instance, &DEVPKEY_Device_DriverInfPath, inf, ARRAYSIZE(inf)) ||
+        !ReadPackageField(instance, &DEVPKEY_Device_DriverInfSection, section, ARRAYSIZE(section)) ||
+        !ReadPackageField(instance, &DEVPKEY_Device_Service, service, ARRAYSIZE(service))) return 1;
+    printf("{\"version\":\"%ls\",\"inf\":\"%ls\",\"section\":\"%ls\",\"service\":\"%ls\"}\n",
+           version, inf, section, service);
+    return 0;
+}
+
+static WF_LINK ReadLink(DEVINST instance)
+{
+    HKEY key;
+    if (CM_Open_DevNode_Key(instance, KEY_QUERY_VALUE, 0, RegDisposition_OpenExisting,
+                           &key, CM_REGISTRY_SOFTWARE) != CR_SUCCESS) return WfLinkUnknown;
+    WCHAR value[39] = {0};
+    DWORD size = sizeof(value);
+    LSTATUS result = RegGetValueW(key, NULL, L"NetCfgInstanceId", RRF_RT_REG_SZ, NULL, value, &size);
+    RegCloseKey(key);
+    GUID guid;
+    if (result != ERROR_SUCCESS || size != sizeof(value) || value[0] != L'{' || value[37] != L'}' ||
+        value[38] || FAILED(IIDFromString(value, &guid))) return WfLinkUnknown;
+    MIB_IF_ROW2 row = {0};
+    if (ConvertInterfaceGuidToLuid(&guid, &row.InterfaceLuid) != NO_ERROR ||
+        GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, &row) != NO_ERROR) return WfLinkUnknown;
+    return WfLinkState(&row, &guid);
+}
+
+static int CheckPresent(BOOL query, BOOL package)
 {
     ULONG chars = 0;
     CONFIGRET cr = CR_BUFFER_SMALL;
@@ -148,15 +201,27 @@ static int CheckPresent(BOOL query)
                        "No exact AX211 match for this research build.");
         return 2;
     }
-    puts("Matched Intel AX211 (8086:7A70, subsystem 00948086, revision 11).");
+    if (!package) puts("Matched Intel AX211 (8086:7A70, subsystem 00948086, revision 11).");
     ULONG state = 0, problem = 0;
     if (CM_Get_DevNode_Status(&state, &problem, target, 0) != CR_SUCCESS) return 1;
     if ((state & DN_HAS_PROBLEM) || !(state & DN_STARTED)) {
         printf("Windows has not started this device successfully. Problem code %lu.\n", problem);
         return 4;
     }
+    if (package) return PackageInfo(target);
     puts("Windows reports the device is started.");
     if (query) return QueryDriver(target);
+    switch (ReadLink(target)) {
+    case WfLinkActive:
+        puts("Wi-Fi is connected through this AX211. Replacing the driver would disconnect it.");
+        break;
+    case WfLinkDisconnected:
+        puts("Windows reports this AX211 is disconnected.");
+        break;
+    default:
+        puts("Cannot confirm the Wi-Fi connection state.");
+    }
+    puts("Keep the Intel driver installed.");
     puts("Checked Windows device information only. No hardware access requested.");
     return 0;
 }
@@ -165,13 +230,15 @@ int wmain(int argc, wchar_t **argv)
 {
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-pair"))
         return InspectPair(argv[2], argv[3]);
-    if (argc > 2 || (argc == 2 && wcscmp(argv[1], L"--query-driver"))) {
-        puts("Usage: WindfallAx211Check [--query-driver]");
+    BOOL package = argc == 2 && !wcscmp(argv[1], L"--driver-info");
+    BOOL query = argc == 2 && !wcscmp(argv[1], L"--query-driver");
+    if (argc != 1 && !package && !query) {
+        puts("Usage: WindfallAx211Check [--driver-info | --query-driver]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
         return 1;
     }
-    int result = CheckPresent(argc == 2);
+    int result = CheckPresent(query, package);
     if (result == 1) puts("Windows device inventory is unavailable. No result.");
-    puts("Built-in AirDrop is not available in this driver milestone.");
+    if (!package) puts("Built-in AirDrop is not available in this driver milestone.");
     return result;
 }

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include "session.h"
 #include "firmware.h"
+#include "link-status.h"
 
 #define CHECK(condition) do { \
     ++checks; if (!(condition)) { fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); return 1; } \
@@ -191,6 +192,29 @@ static int FirmwareTests(const unsigned char *pci)
     return 0;
 }
 
+static int LinkTests(void)
+{
+    const GUID expected = {1};
+    MIB_IF_ROW2 row = {0};
+    row.Type = IF_TYPE_IEEE80211;
+    row.OperStatus = IfOperStatusUp;
+    row.MediaConnectState = MediaConnectStateConnected;
+    row.InterfaceAndOperStatusFlags.HardwareInterface = TRUE;
+    CHECK(WfLinkState(&row, &expected) == WfLinkUnknown);
+    row.InterfaceGuid = expected;
+    CHECK(WfLinkState(&row, &expected) == WfLinkActive);
+    row.MediaConnectState = MediaConnectStateDisconnected;
+    CHECK(WfLinkState(&row, &expected) == WfLinkUnknown);
+    row.OperStatus = IfOperStatusDown;
+    CHECK(WfLinkState(&row, &expected) == WfLinkDisconnected);
+    row.InterfaceAndOperStatusFlags.HardwareInterface = FALSE;
+    CHECK(WfLinkState(&row, &expected) == WfLinkUnknown);
+    row.InterfaceAndOperStatusFlags.HardwareInterface = TRUE;
+    row.Type = IF_TYPE_ETHERNET_CSMACD;
+    CHECK(WfLinkState(&row, &expected) == WfLinkUnknown);
+    return 0;
+}
+
 int main(void)
 {
     unsigned char pci[WF_PCI_BYTES] = {0x86,0x80,0x70,0x7a,0,0,0,0,0x11,0,0x80,0x02};
@@ -245,6 +269,7 @@ int main(void)
     CHECK(SessionTests(pci) == 0);
     CHECK(FirmwareTests(pci) == 0);
     CHECK(BootTests() == 0);
+    CHECK(LinkTests() == 0);
     printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);
     return 0;
 }

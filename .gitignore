@@ -6,3 +6,4 @@ captures/*.jsonl
 publish/
 *.ucode
 *.pnvm
+Windfall-AX211-recovery-*.zip
