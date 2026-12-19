@@ -7,6 +7,8 @@
 
 Send files between a Windows PC and an iPhone over your home Wi-Fi. The iPhone uses Safari. The Windows app is called **WinDrop** in this version. This version uses a QR code, so the PC won't appear in the AirDrop list.
 
+**No USB Wi-Fi adapter or driver change is needed.** Use this version if you want to share files over your existing network. [AirDrop through built-in Windows Wi-Fi](https://github.com/UvejsGj/Windfall/tree/codex/ax211-native) is still in development.
+
 ## Connect your phone
 
 1. Connect both devices to the same trusted network. The PC can also connect to the router by cable.
