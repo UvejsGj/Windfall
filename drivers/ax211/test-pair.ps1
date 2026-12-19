@@ -26,6 +26,9 @@ function Test-OfflinePair {
     if (!$Expected -and $result -notcontains 'Firmware startup notification: ALIVE v6.') {
         throw 'Unexpected firmware startup notification for the pinned image.'
     }
+    if (!$Expected -and $result -notcontains 'Firmware advertises the reset handshake. No reset issued.') {
+        throw 'Missing reset capability in the pinned image.'
+    }
     if (!$Expected -and $result -notcontains 'Offline copy verified: 13944 loader bytes and 58 runtime sections.') {
         throw 'Startup copy was not verified.'
     }

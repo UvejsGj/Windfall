@@ -1,0 +1,411 @@
+// Static library. No loadable image, PCI configuration writes, fallback
+// domain, caller-selected physical addresses, or user mapping.
+#include <ntddk.h>
+#include <wdf.h>
+#include <wdmguid.h>
+#include "physical-kmdf.h"
+#include "startup-kmdf.h"
+#include "physical.h"
+#include "pci-kmdf.h"
+
+#define WF_PHYS_TAG 'pAfW'
+#define WF_BAR_BYTES (WfRxProducer + sizeof(ULONG))
+C_ASSERT(PAGE_SIZE == WF_RX_PAGE);
+C_ASSERT(IOMMU_ACCESS_READ == WF_DEVICE_READ && IOMMU_ACCESS_WRITE == WF_DEVICE_WRITE);
+
+typedef struct {
+    PMDL mdl;
+    unsigned char *cpu;
+    unsigned bytes, span;
+    IOMMU_DMA_LOGICAL_ADDRESS address;
+} WF_PRIVATE_PAGE;
+
+struct WF_PHYSICAL {
+    WDFDEVICE device;
+    PUCHAR base;
+    volatile LONG removed;
+    WF_BOARD board;
+    WF_SHUTDOWN stop;
+    DMA_IOMMU_INTERFACE_EX api;
+    PIOMMU_DMA_DEVICE token;
+    PIOMMU_DMA_DOMAIN domain;
+    WF_REMAP remap;
+    WF_PRIVATE_PAGE pages[WF_DMA_SLOTS];
+    unsigned count;
+    BOOLEAN attached, attempted, unexpectedAddress, retain;
+};
+
+void WfPhysicalRemoved(WF_PHYSICAL *p)
+{
+    InterlockedExchange(&p->removed, 1);
+}
+
+static int Present(WF_PHYSICAL *p)
+{
+    return !InterlockedCompareExchange(&p->removed, 0, 0);
+}
+
+// The owner keeps this mapping resident until callbacks and removal
+// notifications have drained. No wait or pageable operation from the ISR.
+static int ReadBar(void *context, unsigned reg, unsigned *v)
+{
+    WF_PHYSICAL *p = context;
+    if ((reg & 3) || reg >= WF_BAR_BYTES || !Present(p)) return 0;
+    *v = READ_REGISTER_ULONG((PULONG)(p->base + reg));
+    if (*v == ~0u || (*v & ~15u) == 0xa5a5a5a0u || (*v & ~15u) == 0x5a5a5a50u)
+        WfPhysicalRemoved(p);
+    return Present(p);
+}
+
+static int WriteBar(WF_PHYSICAL *p, unsigned reg, unsigned v)
+{
+    if ((reg & 3) || reg >= WF_BAR_BYTES || !Present(p)) return 0;
+    WRITE_REGISTER_ULONG((PULONG)(p->base + reg), v);
+    return Present(p);
+}
+
+static int PowerReadBar(void *context, unsigned reg, unsigned *v)
+{
+    return WfControlReadable(reg) && ReadBar(context, reg, v);
+}
+
+static int PowerWriteBar(void *context, unsigned reg, unsigned before, unsigned value)
+{
+    WF_PHYSICAL *p = context;
+    if (!p->attached || !WfControlChange(reg, before, value)) return 0;
+    p->retain = TRUE;
+    return WriteBar(p, reg, value);
+}
+
+static int StartReadBar(void *context, unsigned reg, unsigned *v)
+{
+    return (reg == WF_HW_REV || reg == WF_HW_RF_ID || reg == WfBootCtrl ||
+            reg == WfCause) && ReadBar(context, reg, v);
+}
+
+static int StartWriteBar(void *context, unsigned reg, unsigned v)
+{
+    WF_PHYSICAL *p = context;
+    if (p->remap.mapped != WF_DMA_SLOTS || p->remap.dirty) return 0;
+    switch (reg) {
+    case WfContextAddr: if (v != WfDmaAddress(WfRxBlockCount + WfContextV2)) return 0; break;
+    case WfLoaderAddr: if (v != WfDmaAddress(WfRxBlockCount + WfLoader)) return 0; break;
+    case WfContextAddr + 4: case WfLoaderAddr + 4: if (v) return 0; break;
+    case WfLoaderSize: if (v != WF_IML_BYTES) return 0; break;
+    case WfRxProducer: if (v != WF_RX_SEED) return 0; break;
+    case WfMask: if (v && v != WF_START_MASK) return 0; break;
+    case WfCause: if (!v || (v & ~WF_START_MASK)) return 0; break;
+    case WfFlow: if (v != 0x40030000u) return 0; break;
+    case WfBootCtrl: {
+        unsigned current;
+        if (!ReadBar(p, reg, &current) || (current & (WF_FOREIGN | WF_BOOT_BITS)) ||
+            !(current & WF_HOST_OWN) || v != (current | 2u)) return 0;
+        break;
+    }
+    default: return 0;
+    }
+    return WriteBar(p, reg, v);
+}
+
+static void OrderMemory(void *context)
+{
+    UNREFERENCED_PARAMETER(context);
+    KeMemoryBarrier();
+}
+
+static int ShutdownRead(void *context, unsigned reg, unsigned *v)
+{
+    if (reg != WfInterfaceCsr && reg != WfPowerCsr && reg != WfInterruptMask &&
+        reg != WfCause && reg != WfPrphReadData) return 0;
+    return ReadBar(context, reg, v);
+}
+
+static int ShutdownWrite(void *context, unsigned reg, unsigned v)
+{
+    WF_PHYSICAL *p = context;
+    switch (reg) {
+    case WfPowerCsr: {
+        unsigned current;
+        if (!ReadBar(p, reg, &current) || (v ^ current) != WfMacRequest) return 0;
+        break;
+    }
+    case WfCause: if (v != WfResetDone) return 0; break;
+    case WfPrphReadAddress: if (v != WF_RX_CONFIG && v != WF_RX_STATUS) return 0; break;
+    case WfPrphWriteAddress:
+        if (v != (p->stop.acknowledged ? WF_RX_CONFIG : WF_RESET_BELL)) return 0;
+        break;
+    case WfPrphWriteData:
+        if (v != (p->stop.acknowledged ? 0u : 3u)) return 0;
+        break;
+    default: return 0;
+    }
+    return WriteBar(p, reg, v);
+}
+
+static int StopRx(void *context)
+{
+    return WfFirmwareStop(&((WF_PHYSICAL *)context)->stop);
+}
+
+static int RxStatus(void *context, unsigned *cfg, unsigned *status)
+{
+    return WfFirmwareStatus(&((WF_PHYSICAL *)context)->stop, cfg, status);
+}
+
+static int ReadPci(void *context, unsigned char *pci)
+{
+    WF_PHYSICAL *p = context;
+    return Present(p) && ReadControllerPci(p->device, pci) && Present(p);
+}
+
+// Private locked pages, never WDF common buffers mapped a second time.
+// Logical addresses are reserved by position inside a new, empty domain.
+static int TakePage(void *context, unsigned bytes, WF_BLOCK *out)
+{
+    WF_PHYSICAL *p = context;
+    unsigned span = WfDmaSpan(bytes);
+    if (!span || !Present(p) || p->remap.consumed || p->count >= WF_DMA_SLOTS) return 0;
+    PHYSICAL_ADDRESS low = {0}, high = {0}, skip = {0};
+    high.QuadPart = MAXLONGLONG;
+    PMDL mdl = MmAllocatePagesForMdlEx(low, high, skip, span, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+    if (!mdl) return 0;
+    void *cpu = NULL;
+    if (!mdl->Next && !MmGetMdlByteOffset(mdl) && MmGetMdlByteCount(mdl) == span)
+        cpu = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                           NormalPagePriority | MdlMappingNoExecute);
+    if (!cpu) {
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return 0;
+    }
+    RtlZeroMemory(cpu, span);
+    WF_PRIVATE_PAGE *slot = &p->pages[p->count];
+    slot->mdl = mdl;
+    slot->cpu = cpu;
+    slot->bytes = bytes;
+    slot->span = span;
+    out->logical = WfDmaAddress(p->count++);
+    out->handle = slot;
+    out->size = bytes;
+    return 1;
+}
+
+static unsigned char *ViewPage(void *handle)
+{
+    return ((WF_PRIVATE_PAGE *)handle)->cpu;
+}
+
+static void ReturnPage(void *context, void *handle)
+{
+    WF_PHYSICAL *p = context;
+    if (p->remap.dirty || p->remap.mapped || !p->count ||
+        handle != &p->pages[p->count - 1]) return;
+    WF_PRIVATE_PAGE *slot = handle;
+    RtlSecureZeroMemory(slot->cpu, slot->span);
+    MmUnmapLockedPages(slot->cpu, slot->mdl);
+    MmFreePagesFromMdl(slot->mdl);
+    ExFreePool(slot->mdl);
+    RtlZeroMemory(slot, sizeof(*slot));
+    --p->count;
+}
+
+static int MapPage(void *context, unsigned i, const WF_BLOCK *block, unsigned permissions)
+{
+    WF_PHYSICAL *p = context;
+    if (!Present(p) || !p->attached || i >= p->count || p->unexpectedAddress) return 0;
+    WF_PRIVATE_PAGE *slot = &p->pages[i];
+    if (block->handle != slot || block->size != slot->bytes || !slot->mdl ||
+        slot->address || slot->span != WfDmaSpan(block->size)) return 0;
+    IOMMU_MAP_PHYSICAL_ADDRESS map = {0};
+    map.MapType = MapPhysicalAddressTypeMdl;
+    map.Mdl.Mdl = slot->mdl;
+    IOMMU_DMA_LOGICAL_ADDRESS requested = WfDmaAddress(i);
+    NTSTATUS status = p->api.V2.MapLogicalRangeEx(p->domain, permissions, &map,
+        &requested, NULL, NULL, &slot->address);
+    if (!NT_SUCCESS(status)) return 0;
+    // Record even a mismatched successful mapping for exact rollback.
+    if (slot->address != WfDmaAddress(i)) p->unexpectedAddress = TRUE;
+    return 1;
+}
+
+static int UnmapPage(void *context, unsigned i)
+{
+    WF_PHYSICAL *p = context;
+    if (!p->attached || i >= p->count) return 0;
+    WF_PRIVATE_PAGE *slot = &p->pages[i];
+    NTSTATUS status = p->api.V2.UnmapLogicalRange(p->domain, slot->address,
+                                                  slot->span / PAGE_SIZE);
+    if (NT_SUCCESS(status)) slot->address = 0;
+    return NT_SUCCESS(status);
+}
+
+static int Flush(void *context)
+{
+    WF_PHYSICAL *p = context;
+    return p->attached && NT_SUCCESS(p->api.V2.FlushDomain(p->domain));
+}
+
+static int Empty(void *context)
+{
+    WF_PHYSICAL *p = context;
+    return p->attached && !p->remap.mapped && !p->remap.dirty && !p->unexpectedAddress;
+}
+
+static int Grant(void *context, const WF_START_MEMORY *m)
+{
+    WF_PHYSICAL *p = context;
+    return Empty(p) && p->count == WF_DMA_SLOTS && WfGrantPages(&p->remap, m) &&
+           !p->unexpectedAddress && Present(p);
+}
+
+static int Revoke(void *context)
+{
+    WF_PHYSICAL *p = context;
+    return WfRevokePages(&p->remap) && Empty(p);
+}
+
+static NTSTATUS AttachEmpty(WF_PHYSICAL *p)
+{
+    NTSTATUS status = IoGetIommuInterfaceEx(DMA_IOMMU_INTERFACE_EX_VERSION_2, 0, &p->api);
+    if (!NT_SUCCESS(status)) return status;
+    DMA_IOMMU_INTERFACE_V2 *ops = &p->api.V2;
+    if (p->api.Version != DMA_IOMMU_INTERFACE_EX_VERSION_2 ||
+        p->api.Size < DMA_IOMMU_INTERFACE_EX_V2_SIZE || !ops->CreateDevice ||
+        !ops->QueryAvailableDomainTypes || !ops->CreateDomainEx || !ops->AttachDeviceEx ||
+        !ops->MapLogicalRangeEx || !ops->UnmapLogicalRange || !ops->FlushDomain ||
+        !ops->DetachDeviceEx || !ops->DeleteDomain || !ops->DeleteDevice)
+        return STATUS_NOT_SUPPORTED;
+    PIOMMU_DMA_DEVICE token = NULL;
+    status = ops->CreateDevice(WdfDeviceWdmGetPhysicalDevice(p->device), NULL, &token);
+    if (!NT_SUCCESS(status)) return status;
+    if (!token) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    p->token = token;
+    ULONG types = 0;
+    ops->QueryAvailableDomainTypes(p->token, &types);
+    if (!(types & (1u << DomainTypeTranslate))) return STATUS_NOT_SUPPORTED;
+    IOMMU_DMA_DOMAIN_CREATION_FLAGS flags = {0};
+    PIOMMU_DMA_DOMAIN domain = NULL;
+    status = ops->CreateDomainEx(DomainTypeTranslate, flags, NULL, NULL, &domain);
+    if (!NT_SUCCESS(status)) return status;
+    if (!domain) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    p->domain = domain;
+    status = ops->AttachDeviceEx(p->domain, p->token);
+    if (NT_SUCCESS(status)) p->attached = TRUE;
+    return status;
+}
+
+static int AttachVerified(void *context)
+{
+    WF_PHYSICAL *p = context;
+    unsigned char pci[WF_PCI_BYTES];
+    unsigned rev, rf, owner, gp, mask, reset;
+    if (p->attached || p->token || p->domain || !ReadPci(p, pci) || (pci[4] & 7) != 6 ||
+        !WfControlResource(pci, sizeof(pci), 1, p->board.raw, p->board.translated, p->board.length) ||
+        !ReadBar(p, WF_HW_REV, &rev) || WfMacType(rev) != WF_MAC_TYPE ||
+        !ReadBar(p, WF_HW_RF_ID, &rf) || WfRfType(rf) != WF_RF_TYPE ||
+        !ReadBar(p, WfInterfaceCsr, &owner) || (owner & (WF_FOREIGN | WF_BOOT_BITS)) ||
+        !ReadBar(p, WfPowerCsr, &gp) || (gp & 0x1d) ||
+        !ReadBar(p, WfResetCsr, &reset) || (reset & 0x83u) ||
+        !ReadBar(p, WfInterruptMask, &mask) || mask) return 0;
+    return Present(p) && NT_SUCCESS(AttachEmpty(p)) && Present(p);
+}
+
+static void Released(void *context)
+{
+    WF_PHYSICAL *p = context;
+    if (Present(p) && Empty(p) && !p->count) p->retain = FALSE;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfPhysicalOpen(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated,
+                        WF_PHYSICAL **out)
+{
+    if (!out || *out || !device || !raw || !translated ||
+        WdfCmResourceListGetCount(raw) != WdfCmResourceListGetCount(translated))
+        return STATUS_INVALID_PARAMETER;
+    unsigned char pci[WF_PCI_BYTES];
+    if (!ReadControllerPci(device, pci)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    ULONG count = 0, length = 0;
+    PHYSICAL_ADDRESS address = {0};
+    WF_U64 bar = 0;
+    for (ULONG i = 0; i < WdfCmResourceListGetCount(raw); ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR a = WdfCmResourceListGetDescriptor(raw, i);
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR b = WdfCmResourceListGetDescriptor(translated, i);
+        if (!a || !b || a->Type != b->Type || a->Type == CmResourceTypeMemoryLarge ||
+            a->Type == CmResourceTypePort) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (a->Type != CmResourceTypeMemory) continue;
+        if (!ExclusiveMmio(a) || !ExclusiveMmio(b) || a->u.Memory.Length != b->u.Memory.Length)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        ++count;
+        bar = (WF_U64)a->u.Memory.Start.QuadPart;
+        address = b->u.Memory.Start;
+        length = b->u.Memory.Length;
+    }
+    if (length < WF_BAR_BYTES ||
+        !WfControlResource(pci, sizeof(pci), count, bar, (WF_U64)address.QuadPart, length))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    WF_PHYSICAL *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), WF_PHYS_TAG);
+    if (!p) return STATUS_INSUFFICIENT_RESOURCES;
+    p->base = MmMapIoSpaceEx(address, WF_BAR_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!p->base) {
+        ExFreePoolWithTag(p, WF_PHYS_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    p->device = device;
+    WF_BOARD board = {
+        {p, PowerReadBar, PowerWriteBar, ControlDelay},
+        {p, StartReadBar, StartWriteBar, OrderMemory},
+        bar, (WF_U64)address.QuadPart, length, ReadPci, Grant, Revoke, StopRx, RxStatus,
+        Empty, AttachVerified, Released
+    };
+    p->board = board;
+    WF_SHUTDOWN stop = {p, ShutdownRead, ShutdownWrite, ControlDelay};
+    p->stop = stop;
+    WF_REMAP remap = {p, MapPage, UnmapPage, Flush};
+    p->remap = remap;
+    *out = p;
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfPhysicalPrepare(WF_PHYSICAL *p, WDFINTERRUPT interrupt,
+                           const unsigned char *image, size_t bytes)
+{
+    if (!p || p->attempted || !interrupt || WdfInterruptGetDevice(interrupt) != p->device ||
+        !image || bytes != WF_UCODE_SIZE) return STATUS_INVALID_PARAMETER;
+    p->attempted = TRUE;
+    WF_ALLOCATOR a = {p, TakePage, ReturnPage, MAXULONG, PAGE_SIZE};
+    return WfStartupPrepare(interrupt, &p->board, &a, ViewPage, image, bytes);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfPhysicalClose(WF_PHYSICAL **owner)
+{
+    if (!owner || !*owner) return STATUS_INVALID_PARAMETER;
+    WF_PHYSICAL *p = *owner;
+    // After surprise removal a failed D0 transition can skip normal stop.
+    // Once users have drained, attempt only platform-side containment.
+    if (!Present(p) && p->remap.consumed && !p->remap.revoked) Revoke(p);
+    if (p->retain || p->count || p->remap.mapped || p->remap.dirty || p->unexpectedAddress)
+        return STATUS_DEVICE_BUSY;
+    NTSTATUS status;
+    if (p->attached) {
+        status = p->api.V2.DetachDeviceEx(p->token);
+        if (!NT_SUCCESS(status)) return status;
+        p->attached = FALSE;
+    }
+    if (p->domain) {
+        status = p->api.V2.DeleteDomain(p->domain);
+        if (!NT_SUCCESS(status)) return status;
+        p->domain = NULL;
+    }
+    if (p->token) {
+        status = p->api.V2.DeleteDevice(p->token);
+        if (!NT_SUCCESS(status)) return status;
+        p->token = NULL;
+    }
+    MmUnmapIoSpace(p->base, WF_BAR_BYTES);
+    ExFreePoolWithTag(p, WF_PHYS_TAG);
+    *owner = NULL;
+    return STATUS_SUCCESS;
+}

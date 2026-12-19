@@ -20,7 +20,8 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
     const DWORD imageBytes = WF_UCODE_SIZE, pnvmBytes = 55208;
     BYTE *data = ReadPinned(ucode, imageBytes, WF_UCODE_SHA256);
     WF_IMAGE image = {0};
-    BOOL ok = data && WfParseImage(data, imageBytes, &image) && HostStagePinned(data, imageBytes);
+    BOOL ok = data && WfParseImage(data, imageBytes, &image) &&
+              image.resetHandshake && HostStagePinned(data, imageBytes);
     if (data) HeapFree(GetProcessHeap(), 0, data);
     if (!ok) {
         puts("Cannot verify or prepare the firmware fixture in host memory.");
@@ -41,6 +42,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
            image.layout.count[WfLmac], image.layout.count[WfUmac],
            image.layout.count[WfPaging], WfLayoutBytes(&image.layout));
     printf("Firmware startup notification: ALIVE v%u.\n", image.aliveVersion);
+    puts("Firmware advertises the reset handshake. No reset issued.");
     puts("Offline copy verified: 13944 loader bytes and 58 runtime sections.");
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);

@@ -1,6 +1,6 @@
 // One startup and shutdown. Shared by the KMDF library and the host rig.
-// Only the host rig implements these platform operations. No live PCI
-// command writes, peripheral-window accesses or DMA grant provider.
+// Windows owns PCI command state. The translated backend must prove its
+// private domain is empty at each boundary outside the grant interval.
 #pragma once
 #include "controller.h"
 #include "startup-irq.h"
@@ -10,7 +10,7 @@ typedef struct {
     WF_START_IO start;
     WF_U64 raw, translated;
     unsigned length;
-    // All five operations run at passive level on power.context.
+    // All board operations run at passive level on power.context.
     int (*readPci)(void *, unsigned char pci[WF_PCI_BYTES]);
     int (*grant)(void *, const WF_START_MEMORY *);
     // Independent platform containment. Must be safe after device loss,
@@ -19,6 +19,9 @@ typedef struct {
     // Stop producers, finish any required firmware handshake, disable RX.
     int (*stopRx)(void *);
     int (*rxStatus)(void *, unsigned *dmaConfig, unsigned *status);
+    int (*emptyDomain)(void *);
+    int (*attachDomain)(void *);
+    void (*released)(void *);
 } WF_BOARD;
 
 typedef enum {
@@ -39,8 +42,13 @@ typedef struct {
 static inline int WfCyclePci(const WF_BOARD *b, unsigned char *pci, unsigned command)
 {
     memset(pci, 0, WF_PCI_BYTES);
-    return b->readPci(b->power.context, pci) && (pci[4] & 7u) == command &&
-        WfControlResource(pci, WF_PCI_BYTES, 1, b->raw, b->translated, b->length);
+    if (!b->readPci(b->power.context, pci) ||
+        !WfControlResource(pci, WF_PCI_BYTES, 1, b->raw, b->translated, b->length)) return 0;
+    if (b->emptyDomain) {
+        if ((pci[4] & 7u) != 6u) return 0;
+        return command == 6 || b->emptyDomain(b->power.context);
+    }
+    return (pci[4] & 7u) == command;
 }
 
 static inline int WfCycleRevoke(WF_CYCLE *c)
@@ -67,15 +75,24 @@ static inline int WfCyclePrepare(WF_CYCLE *c, const WF_BOARD *b, const WF_ALLOCA
     unsigned char pci[WF_PCI_BYTES];
     if (!c || c->phase != WfUnused || !b || !b->readPci || !b->grant || !b->revoke ||
         !b->stopRx || !b->rxStatus || !b->start.read || !b->start.write ||
-        !b->start.fence || !b->power.context || b->power.context != b->start.context ||
-        !WfCyclePci(b, pci, 2)) return 0;
+        !b->start.fence || !b->power.context || b->power.context != b->start.context) return 0;
+    // The kernel caller has already verified the private firmware copy.
+    // Translated mode requires the entire ownership contract.
+    if (b->emptyDomain || b->attachDomain || b->released) {
+        if (!b->emptyDomain || !b->attachDomain || !b->released ||
+            !b->attachDomain(b->power.context)) return 0;
+    }
+    if (!WfCyclePci(b, pci, 2)) return 0;
     c->board = *b;
-    if (!WfPowerEnter(&c->power, &c->board.power, pci, sizeof(pci))) return WfCycleHold(c);
+    if (!WfPowerEnterCore(&c->power, &c->board.power, pci, sizeof(pci), b->emptyDomain != NULL))
+        return WfCycleHold(c);
     if (!WfPrepareMemory(&c->memory, &c->power.identity, a, view, image, bytes)) {
         // Entry failure may skip D0Exit. No addresses were published.
-        if (WfCyclePci(b, pci, 2) && WfPowerExit(&c->power, &c->board.power))
+        if (WfCyclePci(b, pci, 2) && WfPowerExit(&c->power, &c->board.power) &&
+            WfCyclePci(b, pci, 2)) {
             c->phase = WfReleased;
-        else WfCycleHold(c);
+            if (b->released) b->released(b->power.context);
+        } else WfCycleHold(c);
         return 0;
     }
     if (!WfCyclePci(b, pci, 2) || !WfControlIdentity(&c->power, &c->board.power) ||
@@ -219,5 +236,6 @@ static inline int WfCycleShutdown(WF_CYCLE *c)
     memset(&c->irq, 0, sizeof(c->irq));
     memset(&c->power.identity, 0, sizeof(c->power.identity));
     c->phase = WfReleased;
+    if (b->released) b->released(b->power.context);
     return 1;
 }

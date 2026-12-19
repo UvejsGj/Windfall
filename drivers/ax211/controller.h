@@ -1,5 +1,5 @@
 // AX211 So/GF controller-only power cycle. The caller serializes D0 and
-// release, supplies the assigned BAR and keeps PCI bus mastering off.
+// release, supplies the assigned BAR and ensures DMA is isolated.
 // No DMA, firmware, peripheral window, interrupt unmask or radio commands.
 #pragma once
 #include "rx.h"
@@ -218,12 +218,15 @@ static inline int WfPowerExit(WF_POWER *p, const WF_POWER_BUS *bus)
     return WfPowerFail(p, p->phase == WfPowerLost ? WfPowerLost : WfPowerBlocked);
 }
 
-static inline int WfPowerEnter(WF_POWER *p, const WF_POWER_BUS *bus,
-                               const unsigned char *pci, size_t bytes)
+// The integrated path may enter with Windows-managed bus mastering only
+// after verifying that an empty translation domain is attached.
+static inline int WfPowerEnterCore(WF_POWER *p, const WF_POWER_BUS *bus,
+                                   const unsigned char *pci, size_t bytes, int isolated)
 {
     unsigned rev, rf, value;
     if (!p || p->phase != WfPowerOff || !bus || !bus->read || !bus->write ||
-        !bus->delayUs || !WfControlPciReady(pci, bytes)) return 0;
+        !bus->delayUs || !WfMatchPci(pci, bytes) ||
+        (pci[4] & 7u) != (isolated ? 6u : 2u)) return 0;
     if (!WfControlRead(p, bus, WF_HW_REV, &rev) ||
         !WfControlRead(p, bus, WF_HW_RF_ID, &rf) ||
         !WfReport(pci, bytes, rev, rf, &p->identity) || !WfRxTarget(&p->identity) ||
@@ -251,4 +254,10 @@ fail:
     // KMDF does not call D0Exit after a failed D0Entry.
     if (p->phase == WfPowerOwned) WfPowerExit(p, bus);
     return WfPowerFail(p, p->phase == WfPowerLost ? WfPowerLost : WfPowerBlocked);
+}
+
+static inline int WfPowerEnter(WF_POWER *p, const WF_POWER_BUS *bus,
+                               const unsigned char *pci, size_t bytes)
+{
+    return WfPowerEnterCore(p, bus, pci, bytes, 0);
 }

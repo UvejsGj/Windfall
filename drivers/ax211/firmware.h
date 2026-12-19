@@ -19,7 +19,7 @@ typedef struct {
 } WF_TLV;
 
 typedef struct {
-    unsigned int api, build, mac, rf, processors, sections, aliveVersion;
+    unsigned int api, build, mac, rf, processors, sections, aliveVersion, resetHandshake;
     WF_LAYOUT layout;
 } WF_IMAGE;
 
@@ -47,10 +47,19 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
         WfDword(bytes) != 0 || WfDword(bytes + 4) != 0x0a4c5749u) return 0;
     WF_CURSOR cursor = {bytes + 88, length - 88};
     WF_GROUP group = WfLmac;
+    unsigned resetWord = 0;
     WF_TLV r;
     while (cursor.left) {
         if (!WfNextRecord(&cursor, &r)) return 0;
         switch (r.type) {
+        case 30: // ENABLED_CAPABILITIES, bit 57 in the pinned image
+            if (r.length != 8) return 0;
+            if (WfDword(r.data) == 1) {
+                if (resetWord) return 0;
+                resetWord = 1;
+                info.resetHandshake = (WfDword(r.data + 4) >> 25) & 1u;
+            }
+            break;
         case 48: // CMD_VERSIONS: command, group, command version, notification version
             if (info.aliveVersion || !r.length || r.length % 4) return 0;
             for (unsigned i = 0; i < r.length; i += 4) {

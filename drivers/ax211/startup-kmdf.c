@@ -41,13 +41,13 @@ NTSTATUS WfStartupCreate(WDFDEVICE device, WF_VECTOR_MODE mode, PCM_PARTIAL_RESO
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
-                          WF_KM_POOL *pool,
+                          const WF_ALLOCATOR *allocator, WF_CPU_VIEW view,
                           const unsigned char *image, size_t bytes)
 {
     WF_KM_START *ctx = WfStartContext(interrupt);
     if (ctx->retired || ctx->cycle.phase != WfUnused)
         return STATUS_INVALID_DEVICE_STATE;
-    if (!board || !pool || !pool->enabler || !image || bytes != WF_UCODE_SIZE)
+    if (!board || !allocator || !view || !image || bytes != WF_UCODE_SIZE)
         return STATUS_INVALID_PARAMETER;
 
     // Hash and parse the same private copy. The caller must never hand
@@ -69,8 +69,9 @@ NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
         }
     }
     if (NT_SUCCESS(status)) {
-        WF_ALLOCATOR a = WfCommonAllocator(pool, ~0ULL);
-        if (!WfCyclePrepare(&ctx->cycle, board, &a, WfCommonView, copy, bytes))
+        WF_IMAGE info;
+        if (!WfParseImage(copy, bytes, &info) || !info.resetHandshake ||
+            !WfCyclePrepare(&ctx->cycle, board, allocator, view, copy, bytes))
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     RtlSecureZeroMemory(copy, bytes);

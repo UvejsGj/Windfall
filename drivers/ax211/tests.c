@@ -119,7 +119,7 @@ static size_t AddRecord(unsigned char *dst, unsigned type, unsigned length, unsi
 
 static int FirmwareTests(const unsigned char *pci)
 {
-    unsigned char fw[256] = {0,0,0,0,0x49,0x57,0x4c,0x0a};
+    unsigned char fw[288] = {0,0,0,0,0x49,0x57,0x4c,0x0a};
     unsigned char pn[512] = {0};
     const unsigned types = 0x010d0037;
     WF_IMAGE image = {0};
@@ -150,6 +150,14 @@ static int FirmwareTests(const unsigned char *pci)
     CHECK(image.api == 89 && image.processors == 2 && image.sections == 5);
     CHECK(WfLayoutBytes(&image.layout) == 9);
     CHECK(image.aliveVersion == 6);
+    CHECK(!image.resetHandshake && n + 32 <= sizeof(fw));
+    size_t cap = n + AddRecord(fw + n, 30, 8, 1);
+    WfStore32(fw + n + 12, 0x02000000u);
+    CHECK(WfParseImage(fw, cap, &image) && image.resetHandshake);
+    WfStore32(fw + n + 12, 0xfdffffffu);
+    CHECK(WfParseImage(fw, cap, &image) && !image.resetHandshake);
+    CHECK(!WfParseImage(fw, cap + AddRecord(fw + cap, 30, 8, 1), &image));
+    CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 30, 4, 1), &image));
     fw[versionOffset] = 5;
     CHECK(!WfParseImage(fw, n, &image));
     fw[versionOffset] = 6;
@@ -210,6 +218,7 @@ static int FirmwareTests(const unsigned char *pci)
 
 #include "controller-tests.h"
 #include "cycle-tests.h"
+#include "physical-tests.h"
 
 static int LinkTests(void)
 {
@@ -294,6 +303,7 @@ int wmain(int argc, WCHAR **argv)
     static unsigned char fixture[32000];
     size_t bytes = StartupFixture(fixture);
     CHECK(CycleTests(pci, fixture, bytes) == 0);
+    CHECK(PhysicalTests(pci, fixture, bytes) == 0);
     if (argc == 3) {
         BYTE *data = ReadPinned(argv[2], WF_UCODE_SIZE, WF_UCODE_SHA256);
         if (!data) {
@@ -301,6 +311,7 @@ int wmain(int argc, WCHAR **argv)
             return 5;
         }
         int result = CycleTests(pci, data, WF_UCODE_SIZE);
+        if (!result) result = PhysicalCycles(pci, data, WF_UCODE_SIZE);
         HeapFree(GetProcessHeap(), 0, data);
         CHECK(!result);
         puts("PASS: repeated with pinned API 89 bytes. No firmware executed.");

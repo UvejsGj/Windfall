@@ -8,6 +8,7 @@ param(
     [switch] $BuildReceiveDriver,
     [switch] $BuildStartupLibrary,
     [switch] $BuildControllerLibrary,
+    [switch] $BuildPhysicalLibrary,
     [string] $FirmwareFixture
 )
 $ErrorActionPreference = 'Stop'
@@ -52,19 +53,33 @@ if ($BuildReceiveDriver) {
     Write-Output 'Built unsigned receive-lab image only. Package checks below cover the identity probe.'
 }
 
-if ($BuildStartupLibrary) {
+if ($BuildStartupLibrary -or $BuildPhysicalLibrary) {
     $startup = (New-Item -ItemType Directory -Path "$bin\startup" -Force).FullName
     & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\startup-kmdf.c" "/Fo$startup\startup-kmdf.obj"
     if ($LASTEXITCODE) { throw 'Startup callbacks failed to compile.' }
     # Relative member names keep local workspace paths out of the archive.
     Push-Location -LiteralPath $bin
     try {
-        & "$tools\lib.exe" /nologo /WX /Brepro /out:startup\WindfallStartup.lib startup\startup-kmdf.obj common-buffer.obj
+        & "$tools\lib.exe" /nologo /WX /Brepro /out:startup\WindfallStartup.lib startup\startup-kmdf.obj
         if ($LASTEXITCODE) { throw 'Startup library build failed.' }
     } finally {
         Pop-Location
     }
     Write-Output 'Built standalone KMDF startup library. Neither SYS includes these callbacks.'
+}
+
+if ($BuildPhysicalLibrary) {
+    $physical = (New-Item -ItemType Directory -Path "$bin\physical" -Force).FullName
+    & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\physical-kmdf.c" "/Fo$physical\physical-kmdf.obj"
+    if ($LASTEXITCODE) { throw 'Physical backend failed to compile.' }
+    Push-Location -LiteralPath $bin
+    try {
+        & "$tools\lib.exe" /nologo /WX /Brepro /out:physical\WindfallPhysical.lib physical\physical-kmdf.obj startup\startup-kmdf.obj
+        if ($LASTEXITCODE) { throw 'Physical library build failed.' }
+    } finally {
+        Pop-Location
+    }
+    Write-Output 'Built static physical backend only. Neither SYS includes this code.'
 }
 
 if ($BuildControllerLibrary) {
