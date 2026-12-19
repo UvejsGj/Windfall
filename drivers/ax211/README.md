@@ -7,13 +7,13 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-The new [power and reset code](../../docs/ax211.md#controller-power-and-reset)
-passed 128 simulated power cycles. We also tested what happens if the
-card stops responding during startup or shutdown.
+Windfall now tests power-up, firmware preparation, the card's startup
+signal and shutdown together. The [combined tests](../../docs/ax211.md#integrated-startup-and-shutdown)
+include late signals and a card that stops responding. Windfall keeps
+the memory reserved when it can't confirm the card has stopped using it.
 
-These tests ran in software. The power code is separate from the
-[firmware startup code](../../docs/ax211.md#firmware-startup-and-interrupts).
-Neither has run on a physical AX211. There's nothing to install for this step.
+These tests simulate the card. No Windfall driver has run on a physical
+AX211. There's nothing to install for this step.
 
 ## What works in the simulator
 

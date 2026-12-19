@@ -1,6 +1,6 @@
 // Internal KMDF component. No DriverEntry, hardware mapping or IOCTL.
 #pragma once
-#include "startup-irq.h"
+#include "cycle.h"
 #include "common-buffer.h"
 
 // One-shot object for one INTx or single MSI pair in PrepareHardware.
@@ -11,17 +11,18 @@ NTSTATUS WfStartupCreate(WDFDEVICE device, WF_VECTOR_MODE mode, PCM_PARTIAL_RESO
                          PCM_PARTIAL_RESOURCE_DESCRIPTOR translated, WDFINTERRUPT *interrupt);
 
 // D0Entry, before interrupts are enabled. All arguments are kernel-owned.
-// Keep the pool and nonpaged I/O backend alive until safe release.
+// Keep the pool and nonpaged board backend alive until safe release.
+// Only the host rig has a complete board implementation at present.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_REPORT *report,
-                          WF_KM_POOL *pool, const WF_START_IO *io,
+NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
+                          WF_KM_POOL *pool,
                           const unsigned char *image, size_t bytes);
 
 // D0EntryPostInterruptsEnabled. Success identifies the SKU only.
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity);
 
-// After disconnect, quiescence and draining all callbacks, including the
-// waiter. Never recycle a published queue based on timeout or removal.
+// Serialized D0ExitPreInterruptsDisabled. Failure retains the memory and
+// requires external containment. Do not destroy the pool on this path.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt, BOOLEAN dmaStopped, BOOLEAN callbacksDrained);
+NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt);

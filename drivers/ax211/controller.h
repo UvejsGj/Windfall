@@ -168,7 +168,7 @@ static inline int WfClaimController(WF_POWER *p, const WF_POWER_BUS *bus)
 
 // Require the stop acknowledgement before reset. A fixed delay by itself
 // cannot prove that bus mastering stopped or a reset completed.
-static inline int WfHaltController(WF_POWER *p, const WF_POWER_BUS *bus)
+static inline int WfStopMaster(WF_POWER *p, const WF_POWER_BUS *bus)
 {
     if (p->phase != WfPowerActive && p->phase != WfPowerOwned) return 0;
     p->phase = WfPowerStopping;
@@ -177,7 +177,16 @@ static inline int WfHaltController(WF_POWER *p, const WF_POWER_BUS *bus)
         !WfControlWrite(p, bus, WfInterruptMask, 0, 0) ||
         !WfControlPoll(p, bus, WfInterruptMask, ~0u, 0, 0, 0) ||
         !WfControlSet(p, bus, WfResetCsr, WF_STOP_MASTER) ||
-        !WfControlPoll(p, bus, WfResetCsr, WF_MASTER_IDLE, WF_MASTER_IDLE, 10, 10) ||
+        !WfControlPoll(p, bus, WfResetCsr, WF_MASTER_IDLE, WF_MASTER_IDLE, 10, 10))
+        return 0;
+    return 1;
+}
+
+// A DMA owner must revoke its grant between stop and reset. Recheck
+// ownership and require MASTER_IDLE in the reset register update itself.
+static inline int WfResetStopped(WF_POWER *p, const WF_POWER_BUS *bus)
+{
+    if (p->phase != WfPowerStopping ||
         !WfControlPoll(p, bus, WfInterfaceCsr, WF_HOST_OWN, WF_HOST_OWN, 0, 0) ||
         !WfControlSet(p, bus, WfResetCsr, WF_RESET_REQUEST)) return 0;
     bus->delayUs(5000);
@@ -191,6 +200,11 @@ static inline int WfHaltController(WF_POWER *p, const WF_POWER_BUS *bus)
         !WfControlPoll(p, bus, WfInterruptMask, ~0u, 0, 0, 0)) return 0;
     p->phase = WfPowerOff;
     return 1;
+}
+
+static inline int WfHaltController(WF_POWER *p, const WF_POWER_BUS *bus)
+{
+    return WfStopMaster(p, bus) && WfResetStopped(p, bus);
 }
 
 static inline int WfPowerExit(WF_POWER *p, const WF_POWER_BUS *bus)

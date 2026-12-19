@@ -2,6 +2,7 @@
 // by the interrupt lock. This module provides no physical register backend.
 #pragma once
 #include "startup.h"
+#include "controller.h"
 
 // A single MSI-X descriptor can look like a single MSI. Require the
 // owning driver to establish the PCI mode separately. Never infer MSI.
@@ -89,7 +90,9 @@ static inline int WfLaunch(WF_IRQ *q, WF_STAGE *s, WF_RX *rx, const WF_START_IO 
     q->rx = rx;
     if (!WfRead(q, WF_HW_REV, &rev) || !WfRead(q, WF_HW_RF_ID, &rf) ||
         !WfRead(q, WfBootCtrl, &ctrl) || !WfRead(q, WfCause, &cause)) return 0;
-    if (rev != s->rev || rf != s->rf || (ctrl & 0x82u) || (cause & WF_START_MASK)) {
+    if (rev != s->rev || rf != s->rf ||
+        (ctrl & (WF_HOST_OWN | WF_FOREIGN | WF_BOOT_BITS)) != WF_HOST_OWN ||
+        (cause & WF_START_MASK)) {
         q->state = WfFault;
         return 0;
     }

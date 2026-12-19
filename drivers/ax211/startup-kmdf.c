@@ -6,11 +6,9 @@
 #include "startup-kmdf.h"
 
 typedef struct {
-    WF_START_MEMORY memory;
-    WF_START_IO io;
-    WF_IRQ irq;
+    WF_CYCLE cycle;
     ULONGLONG started;
-    BOOLEAN retired;
+    BOOLEAN retired, stopping;
 } WF_KM_START;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WF_KM_START, WfStartContext)
 
@@ -42,15 +40,14 @@ NTSTATUS WfStartupCreate(WDFDEVICE device, WF_VECTOR_MODE mode, PCM_PARTIAL_RESO
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_REPORT *report,
-                          WF_KM_POOL *pool, const WF_START_IO *io,
+NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
+                          WF_KM_POOL *pool,
                           const unsigned char *image, size_t bytes)
 {
     WF_KM_START *ctx = WfStartContext(interrupt);
-    if (ctx->retired || ctx->memory.stage.ready || ctx->irq.state != WfCold)
+    if (ctx->retired || ctx->cycle.phase != WfUnused)
         return STATUS_INVALID_DEVICE_STATE;
-    if (!WfRxTarget(report) || !pool || !pool->enabler || !io || !io->read ||
-        !io->write || !io->fence || !image || bytes != WF_UCODE_SIZE)
+    if (!board || !pool || !pool->enabler || !image || bytes != WF_UCODE_SIZE)
         return STATUS_INVALID_PARAMETER;
 
     // Hash and parse the same private copy. The caller must never hand
@@ -73,9 +70,8 @@ NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_REPORT *report,
     }
     if (NT_SUCCESS(status)) {
         WF_ALLOCATOR a = WfCommonAllocator(pool, ~0ULL);
-        if (!WfPrepareMemory(&ctx->memory, report, &a, WfCommonView, copy, bytes))
+        if (!WfCyclePrepare(&ctx->cycle, board, &a, WfCommonView, copy, bytes))
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        else ctx->io = *io;
     }
     RtlSecureZeroMemory(copy, bytes);
     ExFreePoolWithTag(copy, 'iAfW');
@@ -89,7 +85,7 @@ static NTSTATUS WfEnable(WDFINTERRUPT interrupt, WDFDEVICE device)
     UNREFERENCED_PARAMETER(device);
     WF_KM_START *ctx = WfStartContext(interrupt);
     ctx->started = KeQueryInterruptTime();
-    if (ctx->retired || !WfLaunch(&ctx->irq, &ctx->memory.stage, &ctx->memory.rx, &ctx->io))
+    if (ctx->retired || !WfCycleEnable(&ctx->cycle))
         return STATUS_DEVICE_NOT_READY;
     return STATUS_SUCCESS;
 }
@@ -99,7 +95,7 @@ static NTSTATUS WfDisable(WDFINTERRUPT interrupt, WDFDEVICE device)
 {
     UNREFERENCED_PARAMETER(device);
     WF_KM_START *ctx = WfStartContext(interrupt);
-    WfFinish(&ctx->irq, WfCancelled);
+    if (!ctx->retired) WfCycleClose(&ctx->cycle);
     ctx->retired = TRUE;
     return STATUS_SUCCESS;
 }
@@ -108,9 +104,8 @@ _Use_decl_annotations_
 static BOOLEAN WfIsr(WDFINTERRUPT interrupt, ULONG message)
 {
     WF_KM_START *ctx = WfStartContext(interrupt);
-    if (!WfCapture(&ctx->irq, message)) return FALSE;
-    // A DPC may already be queued. Pending bits remain latched.
-    WdfInterruptQueueDpcForIsr(interrupt);
+    if (ctx->retired || !WfCycleInterrupt(&ctx->cycle, message)) return FALSE;
+    WfCycleQueued(&ctx->cycle, WdfInterruptQueueDpcForIsr(interrupt));
     return TRUE;
 }
 
@@ -120,7 +115,7 @@ static VOID WfDpc(WDFINTERRUPT interrupt, WDFOBJECT associated)
     UNREFERENCED_PARAMETER(associated);
     WdfInterruptAcquireLock(interrupt);
     WF_KM_START *ctx = WfStartContext(interrupt);
-    WfServiceBeforeDeadline(&ctx->irq, KeQueryInterruptTime() - ctx->started);
+    WfCycleDpc(&ctx->cycle, KeQueryInterruptTime() - ctx->started);
     WdfInterruptReleaseLock(interrupt);
 }
 
@@ -132,13 +127,13 @@ NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity)
     WF_KM_START *ctx = WfStartContext(interrupt);
     LARGE_INTEGER delay;
     delay.QuadPart = -100000; // 10 ms, no spin or waiting at interrupt level
+    WdfInterruptAcquireLock(interrupt);
+    int joined = !ctx->retired && WfCycleJoin(&ctx->cycle);
+    WdfInterruptReleaseLock(interrupt);
+    if (!joined) return STATUS_INVALID_DEVICE_STATE;
     for (;;) {
         WdfInterruptAcquireLock(interrupt);
-        WF_IRQ *q = &ctx->irq;
-        WfServiceBeforeDeadline(q, KeQueryInterruptTime() - ctx->started);
-        WF_START_STATE state = q->state;
-        if (state == WfIdentified && !ctx->retired) *identity = q->identity;
-        if (ctx->retired) state = WfCancelled;
+        WF_START_STATE state = WfCyclePoll(&ctx->cycle, KeQueryInterruptTime() - ctx->started, identity);
         WdfInterruptReleaseLock(interrupt);
         if (state == WfIdentified) return STATUS_SUCCESS;
         if (state == WfExpired) return STATUS_IO_TIMEOUT;
@@ -150,13 +145,28 @@ NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity)
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt, BOOLEAN dmaStopped, BOOLEAN callbacksDrained)
+NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt)
 {
     WF_KM_START *ctx = WfStartContext(interrupt);
-    if (WfRunning(&ctx->irq) ||
-        !WfReleaseMemory(&ctx->memory, dmaStopped, callbacksDrained)) return STATUS_DEVICE_BUSY;
-    ctx->retired = TRUE;
-    RtlZeroMemory(&ctx->io, sizeof(ctx->io));
-    RtlZeroMemory(&ctx->irq, sizeof(ctx->irq));
-    return STATUS_SUCCESS;
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000; // 1 ms
+    for (unsigned i = 0; i <= 100; ++i) {
+        WdfInterruptAcquireLock(interrupt);
+        if (ctx->stopping) {
+            WdfInterruptReleaseLock(interrupt);
+            return STATUS_DEVICE_BUSY;
+        }
+        if (!ctx->retired) WfCycleClose(&ctx->cycle);
+        ctx->retired = TRUE;
+        int ready = WfCycleTakeStop(&ctx->cycle);
+        int expired = i == 100 && WfCycleAbandon(&ctx->cycle);
+        if (ready || expired) ctx->stopping = TRUE;
+        WdfInterruptReleaseLock(interrupt);
+        // No wait, PCI operation, memory release or power transition under
+        // the interrupt lock. A late ISR sees retired and never uses cycle.
+        if (ready) return WfCycleShutdown(&ctx->cycle) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+        if (expired) return WfCycleRevoke(&ctx->cycle) ? STATUS_IO_TIMEOUT : STATUS_DEVICE_HARDWARE_ERROR;
+        if (i < 100) KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return STATUS_DEVICE_BUSY;
 }

@@ -6,6 +6,7 @@
 #include "session.h"
 #include "firmware.h"
 #include "link-status.h"
+#include "pinned.h"
 
 #define CHECK(condition) do { \
     ++checks; if (!(condition)) { fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); return 1; } \
@@ -208,6 +209,7 @@ static int FirmwareTests(const unsigned char *pci)
 }
 
 #include "controller-tests.h"
+#include "cycle-tests.h"
 
 static int LinkTests(void)
 {
@@ -232,8 +234,9 @@ static int LinkTests(void)
     return 0;
 }
 
-int main(void)
+int wmain(int argc, WCHAR **argv)
 {
+    if (argc != 1 && (argc != 3 || wcscmp(argv[1], L"--cycle-file"))) return 2;
     unsigned char pci[WF_PCI_BYTES] = {0x86,0x80,0x70,0x7a,0,0,0,0,0x11,0,0x80,0x02};
     pci[0x2c] = 0x86;
     pci[0x2d] = 0x80;
@@ -288,6 +291,20 @@ int main(void)
     CHECK(RxTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
     CHECK(ControllerTests(pci) == 0);
+    static unsigned char fixture[32000];
+    size_t bytes = StartupFixture(fixture);
+    CHECK(CycleTests(pci, fixture, bytes) == 0);
+    if (argc == 3) {
+        BYTE *data = ReadPinned(argv[2], WF_UCODE_SIZE, WF_UCODE_SHA256);
+        if (!data) {
+            fputs("Cannot verify the pinned API 89 cycle fixture.\n", stderr);
+            return 5;
+        }
+        int result = CycleTests(pci, data, WF_UCODE_SIZE);
+        HeapFree(GetProcessHeap(), 0, data);
+        CHECK(!result);
+        puts("PASS: repeated with pinned API 89 bytes. No firmware executed.");
+    }
     CHECK(BootTests() == 0);
     CHECK(LinkTests() == 0);
     printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);

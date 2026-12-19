@@ -7,7 +7,8 @@ param(
     [switch] $SanitizeHostTests,
     [switch] $BuildReceiveDriver,
     [switch] $BuildStartupLibrary,
-    [switch] $BuildControllerLibrary
+    [switch] $BuildControllerLibrary,
+    [string] $FirmwareFixture
 )
 $ErrorActionPreference = 'Stop'
 $wdk = (Resolve-Path $WdkRoot).Path
@@ -122,7 +123,11 @@ foreach ($target in 'check','tests') {
     & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userLibs
     if ($LASTEXITCODE) { throw "$target compilation failed." }
 }
-& "$bin\WindfallAx211Tests.exe"
+$hostArgs = @()
+if ($FirmwareFixture) {
+    $hostArgs = @('--cycle-file', (Get-Item -LiteralPath $FirmwareFixture).FullName)
+}
+& "$bin\WindfallAx211Tests.exe" @hostArgs
 if ($LASTEXITCODE) { throw 'Probe tests failed.' }
 
 if ($SanitizeHostTests) {
@@ -132,7 +137,7 @@ if ($SanitizeHostTests) {
     $previous = $env:PATH
     try {
         $env:PATH = "$tools;$previous"
-        & "$bin\tests-asan.exe"
+        & "$bin\tests-asan.exe" @hostArgs
         if ($LASTEXITCODE) { throw 'AddressSanitizer tests failed.' }
         Write-Output 'PASS: AddressSanitizer host tests'
     } finally {

@@ -109,6 +109,7 @@ static int StartupTests(const unsigned char *pci)
 
     for (unsigned scenario = 0; scenario < 20; ++scenario) {
         IRQ_FIXTURE f = {0};
+        f.ctrl = 0x400000;
         f.rev = 0x370;
         f.rf = 0x10d000;
         WF_START_IO io = {&f, TestReadCsr, TestWriteCsr, TestFence};
@@ -134,7 +135,7 @@ static int StartupTests(const unsigned char *pci)
         if (scenario < 14) {
             CHECK(!WfLaunch(&q, &s, &rx, &io));
             CHECK(q.state == (scenario < 12 ? WfRemoved : WfFault));
-            CHECK(!f.ctrl && !f.invalid);
+            CHECK(f.ctrl == 0x400000 && !f.invalid);
             if (scenario >= 12) CHECK(!f.n);
         } else {
             CHECK(WfLaunch(&q, &s, &rx, &io));
@@ -142,7 +143,7 @@ static int StartupTests(const unsigned char *pci)
             unsigned offsets[] = {12, 0x118, 0x11c, 0x120, 0x124, 0x128, 12, 0};
             CHECK(f.n == 8 && !memcmp(f.writes, offsets, sizeof(offsets)));
             CHECK(f.values[2] == 1 && f.values[4] == 1 && f.values[5] == 13944);
-            CHECK(f.mask == WF_START_MASK && f.ctrl == 2 && f.fences == 2);
+            CHECK(f.mask == WF_START_MASK && f.ctrl == 0x400002 && f.fences == 2);
             CHECK(!WfUnstage(&s, 0, 1) && !WfUnstage(&s, 1, 0) && s.count == 62);
             f.cause = 1u << 26;
             CHECK(!WfCapture(&q, 0) && f.mask == WF_START_MASK);
@@ -198,6 +199,7 @@ static int StartupTests(const unsigned char *pci)
     pool.failAt = ~0u;
     for (unsigned scenario = 0; scenario < 6; ++scenario) {
         IRQ_FIXTURE f = {0};
+        f.ctrl = 0x400000;
         f.rev = 0x370;
         f.rf = 0x10d000;
         WF_START_IO io = {&f, TestReadCsr, TestWriteCsr, TestFence};
