@@ -1,0 +1,56 @@
+# Build only. No driver staging, device changes, signing or elevation.
+param(
+    [Parameter(Mandatory)][string] $WdkRoot,
+    [string] $SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
+    [string] $SdkVersion = '10.0.26100.0',
+    [string] $Output = "$PSScriptRoot\bin"
+)
+$ErrorActionPreference = 'Stop'
+$wdk = (Resolve-Path $WdkRoot).Path
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (!$vs) { throw 'Install Visual Studio C++ x64 build tools.' }
+$version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+$vc = "$vs\VC\Tools\MSVC\$version"
+$tools = "$vc\bin\Hostx64\x64"
+$bin = (New-Item -ItemType Directory -Path $Output -Force).FullName
+$km = "$wdk\Lib\$SdkVersion\km\x64"
+$wdf = "$wdk\Lib\wdf\kmdf\x64\1.33"
+$common = @('/nologo','/std:c17','/W4','/WX','/O2','/GS','/guard:cf','/external:W0',
+    "/external:I$vc\include","/external:I$SdkRoot\Include\$SdkVersion\shared",
+    "/external:I$SdkRoot\Include\$SdkVersion\ucrt","/external:I$wdk\Include\$SdkVersion\shared")
+$kernel = @('/kernel','/Zl','/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
+    '/DNTDDI_VERSION=0x0A00000B','/DKMDF_VERSION_MAJOR=1','/DKMDF_VERSION_MINOR=33',
+    "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
+& "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\driver.c" "/Fo$bin\driver.obj"
+if ($LASTEXITCODE) { throw 'KMDF compilation failed.' }
+& "$tools\link.exe" /nologo /WX /driver /machine:x64 /subsystem:native /entry:FxDriverEntry /nodefaultlib /guard:cf /dynamicbase /nxcompat /integritycheck /Brepro "/libpath:$km" "/libpath:$wdf" "/out:$bin\WindfallAx211.sys" "$bin\driver.obj" WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib hal.lib wmilib.lib wdmguid.lib BufferOverflowFastFailK.lib
+if ($LASTEXITCODE) { throw 'KMDF link failed.' }
+& "$tools\dumpbin.exe" /nologo /imports "$bin\WindfallAx211.sys" | Set-Content "$bin\imports.txt"
+if ($LASTEXITCODE) { throw 'Image inspection failed.' }
+
+# Run the WDK's static checks on a private build copy. Never call SetupAPI
+# to install this package. No catalog is produced by this script.
+$template = [IO.File]::ReadAllText("$PSScriptRoot\WindfallAx211.inx")
+$header = [IO.File]::ReadAllText("$PSScriptRoot\probe.h")
+$model = [regex]::Match($header, '(?m)^#define WF_PCI_ID L"([^"]+)"').Groups[1].Value.Replace('\\','\')
+$matchesInInf = [regex]::Matches($template, '(?im)^%Device%\s*=\s*Probe,\s*(\S+)')
+if (!$model -or $matchesInInf.Count -ne 1 -or $matchesInInf[0].Groups[1].Value -cne $model) {
+    throw 'The probe and INF must match exactly one identical hardware ID.'
+}
+$inf = "$bin\WindfallAx211.inf"
+[IO.File]::WriteAllText($inf, ($template -replace '\r?\n', [Environment]::NewLine), [Text.Encoding]::Unicode)
+foreach ($mode in '/w','/h') {
+    & "$wdk\tools\$SdkVersion\x64\infverif.exe" $mode $inf
+    if ($LASTEXITCODE) { throw "InfVerif $mode failed." }
+    Write-Output "PASS: InfVerif $mode"
+}
+
+$user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
+foreach ($target in 'check','tests') {
+    $name = if ($target -eq 'check') { 'WindfallAx211Check' } else { 'WindfallAx211Tests' }
+    & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro "/libpath:$vc\lib\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64" cfgmgr32.lib
+    if ($LASTEXITCODE) { throw "$target compilation failed." }
+}
+& "$bin\WindfallAx211Tests.exe"
+if ($LASTEXITCODE) { throw 'Probe tests failed.' }

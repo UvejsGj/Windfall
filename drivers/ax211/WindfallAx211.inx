@@ -1,0 +1,58 @@
+; Offline validation template for an identity probe, not a network adapter.
+; Binding a function driver would displace Intel Wi-Fi. Do not deploy.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = WindfallLab
+ClassGuid = {007C85CB-46B5-47E1-B614-FEADC47563CD}
+Provider = %Provider%
+DriverVer = 01/01/2026,0.0.1.0
+CatalogFile = WindfallAx211.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Windfall,NTamd64.10.0...22000
+
+[Windfall.NTamd64.10.0...22000]
+%Device% = Probe, PCI\VEN_8086&DEV_7A70&SUBSYS_00948086&REV_11
+
+[SourceDisksNames]
+1 = %Media%
+
+[SourceDisksFiles]
+WindfallAx211.sys = 1
+
+[DestinationDirs]
+Probe.Files = 13
+
+[Probe.NT]
+CopyFiles = Probe.Files
+
+[Probe.Files]
+WindfallAx211.sys
+
+[Probe.NT.HW]
+AddReg = Probe.Security
+
+[Probe.Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GR;;;BA)"
+
+[Probe.NT.Services]
+AddService = WindfallAx211,0x00000002,Probe.Service
+
+[Probe.Service]
+DisplayName = %Device%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\WindfallAx211.sys
+
+[Probe.NT.Wdf]
+KmdfService = WindfallAx211,Probe.Framework
+
+[Probe.Framework]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider = "Windfall"
+Device = "Windfall AX211 revision probe (research only)"
+Media = "Windfall AX211 lab"
