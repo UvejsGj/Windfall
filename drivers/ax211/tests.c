@@ -207,6 +207,8 @@ static int FirmwareTests(const unsigned char *pci)
     return 0;
 }
 
+#include "controller-tests.h"
+
 static int LinkTests(void)
 {
     const GUID expected = {1};
@@ -285,6 +287,7 @@ int main(void)
     CHECK(FirmwareTests(pci) == 0);
     CHECK(RxTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
+    CHECK(ControllerTests(pci) == 0);
     CHECK(BootTests() == 0);
     CHECK(LinkTests() == 0);
     printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);

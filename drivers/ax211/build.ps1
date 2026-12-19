@@ -6,7 +6,8 @@ param(
     [string] $Output = "$PSScriptRoot\bin",
     [switch] $SanitizeHostTests,
     [switch] $BuildReceiveDriver,
-    [switch] $BuildStartupLibrary
+    [switch] $BuildStartupLibrary,
+    [switch] $BuildControllerLibrary
 )
 $ErrorActionPreference = 'Stop'
 $wdk = (Resolve-Path $WdkRoot).Path
@@ -63,6 +64,20 @@ if ($BuildStartupLibrary) {
         Pop-Location
     }
     Write-Output 'Built standalone KMDF startup library. Neither SYS includes these callbacks.'
+}
+
+if ($BuildControllerLibrary) {
+    $control = (New-Item -ItemType Directory -Path "$bin\controller" -Force).FullName
+    & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\controller-kmdf.c" "/Fo$control\controller-kmdf.obj"
+    if ($LASTEXITCODE) { throw 'Controller callbacks failed to compile.' }
+    Push-Location -LiteralPath $control
+    try {
+        & "$tools\lib.exe" /nologo /WX /Brepro /out:WindfallController.lib controller-kmdf.obj
+        if ($LASTEXITCODE) { throw 'Controller library build failed.' }
+    } finally {
+        Pop-Location
+    }
+    Write-Output 'Built standalone power controller library. No SYS or startup integration.'
 }
 
 # Run the WDK's static checks on a private build copy. Never call SetupAPI

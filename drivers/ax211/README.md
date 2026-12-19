@@ -7,10 +7,13 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-Windfall can prepare the firmware in memory and handle simulated signals
-from the card. The [startup and interrupt code](../../docs/ax211.md#firmware-startup-and-interrupts)
-hasn't run on a physical AX211. It can't start your radio, discover a
-phone or receive files yet. There's nothing to install for this step.
+The new [power and reset code](../../docs/ax211.md#controller-power-and-reset)
+passed 128 simulated power cycles. We also tested what happens if the
+card stops responding during startup or shutdown.
+
+These tests ran in software. The power code is separate from the
+[firmware startup code](../../docs/ax211.md#firmware-startup-and-interrupts).
+Neither has run on a physical AX211. There's nothing to install for this step.
 
 ## What works in the simulator
 
