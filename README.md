@@ -7,6 +7,8 @@
 
 Send files to an iPhone and receive them through **Share → AirDrop**. You don't need an iPhone app or a Linux computer.
 
+**Can I skip the USB adapter?** This AirDrop preview still needs the Archer. The [Intel AX211 project](https://github.com/UvejsGj/Windfall/tree/codex/ax211-native) has completed transfers between simulated radios. It can't yet use your built-in Wi-Fi to reach an iPhone. Keep your normal Wi-Fi driver installed.
+
 ## What you need
 
 - A 64-bit Windows PC with Bluetooth and the .NET 8 Desktop Runtime.
