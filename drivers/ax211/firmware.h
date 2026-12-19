@@ -2,6 +2,7 @@
 // Field definitions and source provenance are documented in docs/ax211.md.
 #pragma once
 #include "probe.h"
+#include "layout.h"
 
 #define WF_MAC_TYPE 0x037u
 #define WF_RF_TYPE  0x10du
@@ -21,6 +22,7 @@ typedef struct {
 
 typedef struct {
     unsigned int api, build, mac, rf, processors, sections;
+    WF_LAYOUT layout;
 } WF_IMAGE;
 
 static inline int WfNextRecord(WF_CURSOR *cursor, WF_TLV *record)
@@ -46,6 +48,7 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
     if (!bytes || length < 88 || length > 4u * 1024 * 1024 ||
         WfDword(bytes) != 0 || WfDword(bytes + 4) != 0x0a4c5749u) return 0;
     WF_CURSOR cursor = {bytes + 88, length - 88};
+    WF_GROUP group = WfLmac;
     WF_TLV r;
     while (cursor.left) {
         if (!WfNextRecord(&cursor, &r)) return 0;
@@ -66,12 +69,12 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
             if (info.mac != WF_MAC_TYPE || info.rf != WF_RF_TYPE) return 0;
             break;
         case 19: // SEC_RT, including any layout markers
-            if (r.length < 4) return 0;
+            if (r.length < 4 || !WfAddSection(&info.layout, &group, WfDword(r.data), r.length - 4)) return 0;
             ++info.sections;
             break;
         }
     }
-    if (!info.mac || !info.api || !info.processors || !info.sections) return 0;
+    if (!info.mac || !info.api || !info.processors || !WfLayoutBytes(&info.layout)) return 0;
     *image = info;
     return 1;
 }
@@ -156,7 +159,7 @@ static inline int WfTypeMatch(const WF_REPORT *report, const WF_IMAGE *image)
 static inline const WF_PROFILE *WfFindProfile(const WF_REPORT *report, const WF_IMAGE *image,
                                             const WF_PNVM *pnvm, const unsigned sku[3])
 {
-    if (!WfTypeMatch(report, image) || image->api != WF_FW_API || !image->sections ||
+    if (!WfTypeMatch(report, image) || image->api != WF_FW_API || !WfLayoutBytes(&image->layout) ||
         !pnvm || pnvm->count != WF_PNVM_SKUS || !sku || !(sku[0] | sku[1] | sku[2])) return NULL;
     const WF_PROFILE *match = NULL;
     for (unsigned i = 0; i < pnvm->count; ++i) {

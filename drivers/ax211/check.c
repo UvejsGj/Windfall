@@ -63,6 +63,9 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
     }
     printf("Verified offline pair. API %u, build %08X, %u CPUs, %u runtime records.\n",
            image.api, image.build, image.processors, image.sections);
+    printf("Offline layout: %u LMAC, %u UMAC, %u paging sections, %u payload bytes.\n",
+           image.layout.count[WfLmac], image.layout.count[WfUmac],
+           image.layout.count[WfPaging], WfLayoutBytes(&image.layout));
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);
     puts("Hardware unverified. No profile selected. No driver or radio access.");

@@ -11,6 +11,7 @@
 } while (0)
 
 static unsigned checks;
+#include "boot-tests.h"
 static struct {
     unsigned maps, reads, unmaps, invalid;
     int deny;
@@ -123,6 +124,10 @@ static int FirmwareTests(const unsigned char *pci)
     n += AddRecord(fw + n, 27, 4, 2);
     n += AddRecord(fw + n, 58, 12, types);
     n += AddRecord(fw + n, 19, 5, 1);
+    n += AddRecord(fw + n, 19, 8, WF_CPU_SPLIT);
+    n += AddRecord(fw + n, 19, 9, 2);
+    n += AddRecord(fw + n, 19, 8, WF_PAGING_SPLIT);
+    n += AddRecord(fw + n, 19, 7, 3);
     for (unsigned i = 0; i < 4; ++i) {
         m += AddRecord(pn + m, 64, 12, 42);
         pn[m - 8] = (unsigned char)i; // Only word 2 differs.
@@ -134,7 +139,10 @@ static int FirmwareTests(const unsigned char *pci)
         if (WfParseImage(fw, i, &image)) return 1;
     }
     CHECK(WfParseImage(fw, n, &image));
-    CHECK(image.api == 89 && image.processors == 2 && image.sections == 1);
+    CHECK(image.api == 89 && image.processors == 2 && image.sections == 5);
+    CHECK(WfLayoutBytes(&image.layout) == 9);
+    CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 19, 8, WF_CPU_SPLIT), &image));
+    CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 19, 4, 1), &image));
     CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 36, 12, 89), &image));
     CHECK(!image.api && !image.mac && !image.sections);
     fw[4] ^= 1;
@@ -236,6 +244,7 @@ int main(void)
     CHECK(!WfValidReply(&report, sizeof(report)));
     CHECK(SessionTests(pci) == 0);
     CHECK(FirmwareTests(pci) == 0);
+    CHECK(BootTests() == 0);
     printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);
     return 0;
 }

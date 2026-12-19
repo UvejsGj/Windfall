@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $WdkRoot,
     [string] $SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
     [string] $SdkVersion = '10.0.26100.0',
-    [string] $Output = "$PSScriptRoot\bin"
+    [string] $Output = "$PSScriptRoot\bin",
+    [switch] $SanitizeHostTests
 )
 $ErrorActionPreference = 'Stop'
 $wdk = (Resolve-Path $WdkRoot).Path
@@ -24,6 +25,9 @@ $kernel = @('/kernel','/Zl','/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
 & "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\driver.c" "/Fo$bin\driver.obj"
 if ($LASTEXITCODE) { throw 'KMDF compilation failed.' }
+# This adapter is type-checked separately. Only driver.obj enters the read-only probe.
+& "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\common-buffer.c" "/Fo$bin\common-buffer.obj"
+if ($LASTEXITCODE) { throw 'Common-buffer adapter compilation failed.' }
 & "$tools\link.exe" /nologo /WX /driver /machine:x64 /subsystem:native /entry:FxDriverEntry /nodefaultlib /guard:cf /dynamicbase /nxcompat /integritycheck /Brepro "/libpath:$km" "/libpath:$wdf" "/out:$bin\WindfallAx211.sys" "$bin\driver.obj" WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib hal.lib wmilib.lib wdmguid.lib BufferOverflowFastFailK.lib
 if ($LASTEXITCODE) { throw 'KMDF link failed.' }
 & "$tools\dumpbin.exe" /nologo /imports "$bin\WindfallAx211.sys" | Set-Content "$bin\imports.txt"
@@ -46,11 +50,44 @@ foreach ($mode in '/w','/h') {
     Write-Output "PASS: InfVerif $mode"
 }
 
+# Limit signability checks to a private copy of these two files. No catalog,
+# signing key, installation, or changes to the Windows driver store.
+$package = (New-Item -ItemType Directory -Path (Join-Path $bin ('validation-' + [guid]::NewGuid()))).FullName
+try {
+    Copy-Item -LiteralPath $inf, "$bin\WindfallAx211.sys" -Destination $package
+    & "$wdk\bin\$SdkVersion\x86\Inf2Cat.exe" "/driver:$package" /os:10_CO_X64,10_NI_X64,10_GE_X64 /nocat
+    if ($LASTEXITCODE) { throw 'Inf2Cat signability checks failed.' }
+    Write-Output 'PASS: Inf2Cat /nocat'
+} finally {
+    foreach ($name in 'WindfallAx211.inf','WindfallAx211.sys') {
+        $copy = Join-Path $package $name
+        if (Test-Path -LiteralPath $copy -PathType Leaf) { Remove-Item -LiteralPath $copy }
+    }
+    [IO.Directory]::Delete($package, $false)
+}
+
 $user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
+$userLibs = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
+    "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64", 'cfgmgr32.lib', 'bcrypt.lib')
 foreach ($target in 'check','tests') {
     $name = if ($target -eq 'check') { 'WindfallAx211Check' } else { 'WindfallAx211Tests' }
-    & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro "/libpath:$vc\lib\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64" "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64" cfgmgr32.lib bcrypt.lib
+    & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userLibs
     if ($LASTEXITCODE) { throw "$target compilation failed." }
 }
 & "$bin\WindfallAx211Tests.exe"
 if ($LASTEXITCODE) { throw 'Probe tests failed.' }
+
+if ($SanitizeHostTests) {
+    # Separate host executable. Keep sanitizer dependencies out of the checker and SYS.
+    & "$tools\cl.exe" @common @user /fsanitize=address /Z7 "$PSScriptRoot\tests.c" "/Fo$bin\tests-asan.obj" "/Fe$bin\tests-asan.exe" /link /WX /debug /incremental:no @userLibs
+    if ($LASTEXITCODE) { throw 'AddressSanitizer compilation failed.' }
+    $previous = $env:PATH
+    try {
+        $env:PATH = "$tools;$previous"
+        & "$bin\tests-asan.exe"
+        if ($LASTEXITCODE) { throw 'AddressSanitizer tests failed.' }
+        Write-Output 'PASS: AddressSanitizer host tests'
+    } finally {
+        $env:PATH = $previous
+    }
+}

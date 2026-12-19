@@ -13,6 +13,10 @@ and check that Windfall removes the partial copy. The
 [software tests](../../docs/ax211-simulation.md) use generated files.
 They need no phone, driver installation or changes to Wi-Fi.
 
+The [startup tests](../../docs/ax211.md#startup-memory-and-events) also
+simulate running out of memory, receiving a late reply and stopping
+during startup. The Windows probe still only reads device information.
+
 ## Check a PC without changing Wi-Fi
 
 Run `WindfallAx211Check.exe` as a normal Windows user. It reads the present
