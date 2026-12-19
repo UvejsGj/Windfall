@@ -11,7 +11,7 @@ typedef struct {
     unsigned address, bell, ack, polls, accesses, failAt, dead;
     unsigned stale, noAck, fatal, stuckAck, deny, noClock, nonempty, busy, config;
     int refuse, attached, released;
-    unsigned oldDuringClock, lateFault;
+    unsigned oldDuringClock, lateFault, persistentFlush;
 } PHYS_TEST;
 
 static int SimDmaTake(void *context, unsigned bytes, WF_BLOCK *out)
@@ -54,7 +54,8 @@ static int SimUnmapSlot(void *context, unsigned index)
 static int SimFlush(void *context)
 {
     PHYS_TEST *t = context;
-    return ++t->flushes != t->failFlush;
+    ++t->flushes;
+    return t->flushes != t->failFlush && (!t->persistentFlush || t->flushes < t->persistentFlush);
 }
 
 static int SimStopAccess(PHYS_TEST *t)
@@ -176,7 +177,9 @@ static int SimPhysicalRevoke(void *context)
 
 static int SimPhysicalStop(void *context)
 {
-    return WfFirmwareStop(&((PHYS_TEST *)context)->stop);
+    WF_SHUTDOWN *s = &((PHYS_TEST *)context)->stop;
+    if (WfFirmwareStop(s)) return WfStopSucceeded;
+    return s->timedOut && !s->lost ? WfStopTimedOut : WfStopFailed;
 }
 
 static int SimPhysicalStatus(void *context, unsigned *cfg, unsigned *status)
@@ -243,12 +246,17 @@ static int PhysicalCycles(const unsigned char *original, const unsigned char *fw
             CHECK(c.irq.state == WfIdentified);
             WfCycleClose(&c);
             CHECK(WfCycleTakeStop(&c));
-            CHECK(WfCycleShutdown(&c) == (scenario == 0));
+            CHECK(WfCycleShutdown(&c) == (scenario == 0 || scenario == 5));
         }
-        CHECK(t.attached && t.released == !scenario);
+        int recovered = scenario == 3 || scenario == 4 || scenario == 5;
+        CHECK(t.attached && t.released == (!scenario || recovered));
         CHECK(t.rig.pci[4] == 6 && !t.bad && !t.rig.invalid && !t.rig.pool.errors);
         CHECK(!powerFixture.invalid && t.rig.revocations == 1 && !t.mapped);
-        if (!scenario) {
+        if (recovered) {
+            CHECK(c.phase == WfReleased && !t.rig.pool.count && powerFixture.resets == 2);
+            CHECK(t.unmaps == (scenario == 3 ? 71u : 74u));
+            CHECK(t.flushes == scenario - 2);
+        } else if (!scenario) {
             CHECK(t.ack == 1 && t.bell == 1 && !t.config && t.unmaps == 74);
             CHECK(c.phase == WfReleased && t.rig.pool.count == 0 && powerFixture.resets == 2);
         } else {

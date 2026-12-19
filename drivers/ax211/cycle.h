@@ -5,6 +5,8 @@
 #include "controller.h"
 #include "startup-irq.h"
 
+enum { WfStopFailed, WfStopSucceeded, WfStopTimedOut };
+
 typedef struct {
     WF_POWER_BUS power;
     WF_START_IO start;
@@ -22,10 +24,14 @@ typedef struct {
     int (*emptyDomain)(void *);
     int (*attachDomain)(void *);
     void (*released)(void *);
+    // Optional, after disconnect only. A firmware timeout is the sole
+    // eligible cause. Never reset a lost device or an uncertain domain.
+    int (*functionReset)(void *);
 } WF_BOARD;
 
 typedef enum {
-    WfUnused, WfPrepared, WfServing, WfClosing, WfDraining, WfReleased, WfHeld
+    WfUnused, WfPrepared, WfServing, WfClosing, WfDraining, WfReleased, WfHeld,
+    WfResetPending
 } WF_CYCLE_PHASE;
 
 typedef struct {
@@ -69,6 +75,35 @@ static inline int WfCycleHold(WF_CYCLE *c)
     return 0;
 }
 
+static inline int WfCycleReleaseStopped(WF_CYCLE *c)
+{
+    if (c->grantPossible || c->power.phase != WfPowerOff || c->queued || c->waiting ||
+        !WfReleaseMemory(&c->memory, 1, 1)) return WfCycleHold(c);
+    memset(&c->irq, 0, sizeof(c->irq));
+    memset(&c->power.identity, 0, sizeof(c->power.identity));
+    c->phase = WfReleased;
+    if (c->board.released) c->board.released(c->board.power.context);
+    return 1;
+}
+
+// Only the private domain can unwind a failed grant before publication.
+// Keep the original startup failure even if all resources were reclaimed.
+static inline int WfAbortGrant(WF_CYCLE *c)
+{
+    const WF_BOARD *b = &c->board;
+    unsigned char pci[WF_PCI_BYTES];
+    if (!b->emptyDomain || c->memory.stage.published) return WfCycleHold(c);
+    if (!WfCycleRevoke(c)) {
+        c->phase = WfHeld;
+        return 0;
+    }
+    if (!WfCyclePci(b, pci, 2) || !WfControlIdentity(&c->power, &b->power) ||
+        !WfPowerExit(&c->power, &b->power) || !WfCyclePci(b, pci, 2))
+        return WfCycleHold(c);
+    WfCycleReleaseStopped(c);
+    return 0;
+}
+
 static inline int WfCyclePrepare(WF_CYCLE *c, const WF_BOARD *b, const WF_ALLOCATOR *a,
                                  WF_CPU_VIEW view, const unsigned char *image, size_t bytes)
 {
@@ -104,8 +139,8 @@ static inline int WfCyclePrepare(WF_CYCLE *c, const WF_BOARD *b, const WF_ALLOCA
         return WfCycleHold(c);
     }
     c->grantPossible = 1;
-    if (!b->grant(b->power.context, &c->memory) || !WfCyclePci(b, pci, 6))
-        return WfCycleHold(c);
+    if (!b->grant(b->power.context, &c->memory)) return WfAbortGrant(c);
+    if (!WfCyclePci(b, pci, 6)) return WfCycleHold(c);
     c->phase = WfPrepared;
     return 1;
 }
@@ -221,8 +256,16 @@ static inline int WfCycleShutdown(WF_CYCLE *c)
         (owner & (WF_HOST_OWN | WF_FOREIGN)) != WF_HOST_OWN ||
         !WfControlPoll(&c->power, &b->power, WfInterruptMask, ~0u, 0, 0, 0))
         return WfCycleHold(c);
-    if (c->memory.stage.published &&
-        (!b->stopRx(b->power.context) || !WfCycleRxIdle(b))) return WfCycleHold(c);
+    if (c->memory.stage.published) {
+        int stop = b->stopRx(b->power.context);
+        if (stop == WfStopTimedOut && b->emptyDomain && b->functionReset) {
+            c->phase = WfHeld;
+            if (WfCycleRevoke(c) && b->emptyDomain(b->power.context))
+                c->phase = WfResetPending;
+            return 0;
+        }
+        if (stop != WfStopSucceeded || !WfCycleRxIdle(b)) return WfCycleHold(c);
+    }
     if (!WfStopMaster(&c->power, &b->power)) return WfCycleHold(c);
     // Do not retry a failed containment operation or reset after failure.
     if (!WfCycleRevoke(c)) {
@@ -232,10 +275,5 @@ static inline int WfCycleShutdown(WF_CYCLE *c)
     if (!WfCyclePci(b, pci, 2) || !WfControlIdentity(&c->power, &b->power) ||
         !WfResetStopped(&c->power, &b->power) || !WfCyclePci(b, pci, 2))
         return WfCycleHold(c);
-    if (!WfReleaseMemory(&c->memory, 1, 1)) return WfCycleHold(c);
-    memset(&c->irq, 0, sizeof(c->irq));
-    memset(&c->power.identity, 0, sizeof(c->power.identity));
-    c->phase = WfReleased;
-    if (b->released) b->released(b->power.context);
-    return 1;
+    return WfCycleReleaseStopped(c);
 }

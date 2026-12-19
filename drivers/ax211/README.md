@@ -11,12 +11,15 @@ We tested [Windows startup, sleep and removal](../../docs/ax211.md#windows-devic
 in software. The simulated card completed 64 power cycles. We also
 tested what happens if startup fails or the card stops responding.
 
-After a clean shutdown, Windfall can start a fresh session. If it can't
-confirm the card has stopped using memory, it keeps that memory reserved
-and blocks another attempt in the same driver session.
+Windfall now recovers memory after an interrupted startup. If the
+firmware stops responding, it can ask Windows to reset just the card.
+If it can't confirm the card has stopped using memory, it keeps that
+memory reserved and blocks another attempt in the same driver session.
 
 These tests simulate the card. The new code is separate from both
 driver builds. No Windfall driver has run on a physical AX211.
+The [first signing candidate](../../docs/ax211.md#identity-probe-signing-candidate)
+only reads the chip identity. It is unsigned and cannot transfer files.
 There's nothing to install for this step.
 
 ## What works in the simulator

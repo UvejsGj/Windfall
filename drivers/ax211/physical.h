@@ -53,7 +53,8 @@ static inline int WfGrantPages(WF_REMAP *d, const WF_START_MEMORY *m)
 }
 
 // Even after a failure, remove every other mapping and flush translations.
-// A failed unmap or invalidation leaves the domain permanently untrusted.
+// A failed unmap is terminal. Only a flush after complete unmapping
+// may be repeated once. Never unmap an address twice.
 static inline int WfRevokePages(WF_REMAP *d)
 {
     if (!d || !d->unmap || !d->flush || d->mapped > WF_DMA_SLOTS) return 0;
@@ -62,7 +63,7 @@ static inline int WfRevokePages(WF_REMAP *d)
     unsigned failed = 0;
     for (unsigned i = d->mapped; i; --i)
         if (!d->unmap(d->ctx, i - 1)) failed = 1;
-    if (!d->flush(d->ctx)) failed = 1;
+    if (!d->flush(d->ctx) && (failed || !d->flush(d->ctx))) failed = 1;
     d->dirty = failed;
     if (!failed) d->mapped = 0;
     return !failed;
@@ -84,7 +85,7 @@ typedef struct {
     int (*read)(void *, unsigned, unsigned *);
     int (*write)(void *, unsigned, unsigned);
     void (*waitUs)(unsigned);
-    unsigned lost, requested, acknowledged, disabled;
+    unsigned lost, requested, acknowledged, disabled, timedOut;
 } WF_SHUTDOWN;
 
 static inline int WfStopRead(WF_SHUTDOWN *s, unsigned reg, unsigned *v)
@@ -174,7 +175,11 @@ static inline int WfFirmwareStop(WF_SHUTDOWN *s)
         }
         if (i < 200) s->waitUs(1000);
     }
-    if (!s->acknowledged || !WfTakeMac(s) ||
+    if (!s->acknowledged) {
+        s->timedOut = 1;
+        return 0;
+    }
+    if (!WfTakeMac(s) ||
         !WfStopWrite(s, WfPrphWriteAddress, WF_RX_CONFIG) ||
         !WfStopWrite(s, WfPrphWriteData, 0) || !WfDropMac(s)) return 0;
     s->disabled = 1;

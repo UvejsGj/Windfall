@@ -139,7 +139,9 @@ static int ShutdownWrite(void *context, unsigned reg, unsigned v)
 
 static int StopRx(void *context)
 {
-    return WfFirmwareStop(&((WF_PHYSICAL *)context)->stop);
+    WF_SHUTDOWN *s = &((WF_PHYSICAL *)context)->stop;
+    if (WfFirmwareStop(s)) return WfStopSucceeded;
+    return s->timedOut && !s->lost ? WfStopTimedOut : WfStopFailed;
 }
 
 static int RxStatus(void *context, unsigned *cfg, unsigned *status)
@@ -259,6 +261,29 @@ static int Revoke(void *context)
     return WfRevokePages(&p->remap) && Empty(p);
 }
 
+// No platform, bus-wide or power-rail reset. Query only while in D0
+// after interrupt disconnect. Pending is never proof of completion.
+_IRQL_requires_(PASSIVE_LEVEL)
+static int FunctionReset(void *context)
+{
+    WF_PHYSICAL *p = context;
+    WF_SHUTDOWN *s = &p->stop;
+    if (!Present(p) || !s->requested || !s->timedOut || s->lost || s->acknowledged ||
+        !p->remap.revoked || !Empty(p) || p->count != WF_DMA_SLOTS) return 0;
+    DEVICE_RESET_INTERFACE_STANDARD iface = {0};
+    const USHORT size = (USHORT)FIELD_OFFSET(DEVICE_RESET_INTERFACE_STANDARD, QueryBusSpecificResetInfo);
+    NTSTATUS status = WdfFdoQueryForInterface(p->device, &GUID_DEVICE_RESET_INTERFACE_STANDARD,
+        (PINTERFACE)&iface, size, DEVICE_RESET_INTERFACE_VERSION_1, NULL);
+    if (status != STATUS_SUCCESS || !iface.InterfaceDereference) return 0;
+    int done = 0;
+    if (iface.Size >= size && iface.Version == DEVICE_RESET_INTERFACE_VERSION_1 &&
+        iface.DeviceReset && (iface.SupportedResetTypes & (1u << FunctionLevelDeviceReset)) &&
+        Present(p) && WfStopQuiet(s) && WfStopOwner(s) && Present(p))
+        done = iface.DeviceReset(iface.Context, FunctionLevelDeviceReset, 0, NULL) == STATUS_SUCCESS;
+    iface.InterfaceDereference(iface.Context);
+    return done && Present(p) && Empty(p) && Flush(p);
+}
+
 static NTSTATUS AttachEmpty(WF_PHYSICAL *p)
 {
     NTSTATUS status = IoGetIommuInterfaceEx(DMA_IOMMU_INTERFACE_EX_VERSION_2, 0, &p->api);
@@ -353,7 +378,7 @@ NTSTATUS WfPhysicalOpen(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST transla
         {p, PowerReadBar, PowerWriteBar, ControlDelay},
         {p, StartReadBar, StartWriteBar, OrderMemory},
         bar, (WF_U64)address.QuadPart, length, ReadPci, Grant, Revoke, StopRx, RxStatus,
-        Empty, AttachVerified, Released
+        Empty, AttachVerified, Released, FunctionReset
     };
     p->board = board;
     WF_SHUTDOWN stop = {p, ShutdownRead, ShutdownWrite, ControlDelay};

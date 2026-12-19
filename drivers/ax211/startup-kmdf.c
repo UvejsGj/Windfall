@@ -152,7 +152,12 @@ NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt)
         WdfInterruptReleaseLock(interrupt);
         // No wait, PCI operation, memory release or power transition under
         // the interrupt lock. A late ISR sees retired and never uses cycle.
-        if (ready) return WfCycleShutdown(&ctx->cycle) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+        if (ready) {
+            // Only the pre-disable work is complete. A pending recovery
+            // must still succeed in D0Exit before release or reuse.
+            return WfCycleShutdown(&ctx->cycle) || ctx->cycle.phase == WfResetPending ?
+                   STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+        }
         if (expired) return WfCycleRevoke(&ctx->cycle) ? STATUS_IO_TIMEOUT : STATUS_DEVICE_HARDWARE_ERROR;
         if (i < 100) KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }

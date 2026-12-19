@@ -10,6 +10,8 @@ param(
     [switch] $BuildControllerLibrary,
     [switch] $BuildPhysicalLibrary,
     [switch] $BuildLifecycleLibrary,
+    [switch] $PrepareProbeSubmission,
+    [string] $ProbeLinkRoot,
     [string] $FirmwareFixture
 )
 $ErrorActionPreference = 'Stop'
@@ -112,7 +114,7 @@ if ($BuildControllerLibrary) {
 }
 
 # Run the WDK's static checks on a private build copy. Never call SetupAPI
-# to install this package. No catalog is produced by this script.
+# to install this package. Catalog generation is a separate opt-in step.
 $template = [IO.File]::ReadAllText("$PSScriptRoot\WindfallAx211.inx")
 $header = [IO.File]::ReadAllText("$PSScriptRoot\probe.h")
 $model = [regex]::Match($header, '(?m)^#define WF_PCI_ID L"([^"]+)"').Groups[1].Value.Replace('\\','\')
@@ -173,4 +175,11 @@ if ($SanitizeHostTests) {
     } finally {
         $env:PATH = $previous
     }
+}
+
+if ($PrepareProbeSubmission) {
+    # The submission has its own object, detached public symbols and
+    # private staging directory. Never enumerate an existing build tree.
+    . "$PSScriptRoot\prepare-probe.ps1"
+    New-WindfallProbeSubmission
 }

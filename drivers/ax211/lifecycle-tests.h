@@ -18,6 +18,7 @@ typedef struct {
     size_t bytes;
     LIFE_SCENARIO scenario;
     unsigned opens, starts, waits, stops, exits, closes;
+    unsigned resetCalls, resetCase;
     int lost, error;
 } LIFE_TEST;
 
@@ -97,7 +98,7 @@ static int LifeStop(void *p)
     ++s->stops;
     if (s->lost) s->c.irq.state = WfRemoved;
     WfCycleClose(&s->c);
-    return WfCycleTakeStop(&s->c) && WfCycleShutdown(&s->c);
+    return WfCycleTakeStop(&s->c) && (WfCycleShutdown(&s->c) || s->c.phase == WfResetPending);
 }
 
 static int LifeOffline(void *p, int powered)
@@ -173,7 +174,7 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
             if (i == LifeNormal) CHECK(l->phase == WfLifeBound && !s.t.rig.pool.count);
             if (i == LifeTimeout || i == LifeSleepLost) CHECK(!WfLifeEnter(l));
         }
-        int held = i == LifeEnterLost || i == LifeGrantFail || i == LifeEnableFail ||
+        int held = i == LifeEnterLost || i == LifeEnableFail ||
                    i == LifeBeforePostLost || i == LifePostLost || i == LifeReadyLost ||
                    i == LifeStopFail || i == LifeDropFail || i == LifeNoExit ||
                    i == LifeCloseFail || i == LifeExitFail;
