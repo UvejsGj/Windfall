@@ -23,7 +23,7 @@ typedef struct {
 struct WF_PHYSICAL {
     WDFDEVICE device;
     PUCHAR base;
-    volatile LONG removed;
+    volatile LONG *removed;
     WF_BOARD board;
     WF_SHUTDOWN stop;
     DMA_IOMMU_INTERFACE_EX api;
@@ -35,14 +35,9 @@ struct WF_PHYSICAL {
     BOOLEAN attached, attempted, unexpectedAddress, retain;
 };
 
-void WfPhysicalRemoved(WF_PHYSICAL *p)
-{
-    InterlockedExchange(&p->removed, 1);
-}
-
 static int Present(WF_PHYSICAL *p)
 {
-    return !InterlockedCompareExchange(&p->removed, 0, 0);
+    return p->removed && !InterlockedCompareExchange(p->removed, 0, 0);
 }
 
 // The owner keeps this mapping resident until callbacks and removal
@@ -53,7 +48,7 @@ static int ReadBar(void *context, unsigned reg, unsigned *v)
     if ((reg & 3) || reg >= WF_BAR_BYTES || !Present(p)) return 0;
     *v = READ_REGISTER_ULONG((PULONG)(p->base + reg));
     if (*v == ~0u || (*v & ~15u) == 0xa5a5a5a0u || (*v & ~15u) == 0x5a5a5a50u)
-        WfPhysicalRemoved(p);
+        InterlockedExchange(p->removed, 1);
     return Present(p);
 }
 
@@ -318,9 +313,10 @@ static void Released(void *context)
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfPhysicalOpen(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated,
-                        WF_PHYSICAL **out)
+                        volatile LONG *removed, WF_PHYSICAL **out)
 {
-    if (!out || *out || !device || !raw || !translated ||
+    if (!out || *out || !device || !raw || !translated || !removed ||
+        InterlockedCompareExchange(removed, 0, 0) ||
         WdfCmResourceListGetCount(raw) != WdfCmResourceListGetCount(translated))
         return STATUS_INVALID_PARAMETER;
     unsigned char pci[WF_PCI_BYTES];
@@ -352,6 +348,7 @@ NTSTATUS WfPhysicalOpen(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST transla
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     p->device = device;
+    p->removed = removed;
     WF_BOARD board = {
         {p, PowerReadBar, PowerWriteBar, ControlDelay},
         {p, StartReadBar, StartWriteBar, OrderMemory},
@@ -371,7 +368,8 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfPhysicalPrepare(WF_PHYSICAL *p, WDFINTERRUPT interrupt,
                            const unsigned char *image, size_t bytes)
 {
-    if (!p || p->attempted || !interrupt || WdfInterruptGetDevice(interrupt) != p->device ||
+    if (!p || !Present(p) || !p->base || p->attempted || !interrupt ||
+        WdfInterruptGetDevice(interrupt) != p->device ||
         !image || bytes != WF_UCODE_SIZE) return STATUS_INVALID_PARAMETER;
     p->attempted = TRUE;
     WF_ALLOCATOR a = {p, TakePage, ReturnPage, MAXULONG, PAGE_SIZE};
@@ -379,13 +377,10 @@ NTSTATUS WfPhysicalPrepare(WF_PHYSICAL *p, WDFINTERRUPT interrupt,
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfPhysicalClose(WF_PHYSICAL **owner)
+static NTSTATUS DropDomain(WF_PHYSICAL *p)
 {
-    if (!owner || !*owner) return STATUS_INVALID_PARAMETER;
-    WF_PHYSICAL *p = *owner;
-    // After surprise removal a failed D0 transition can skip normal stop.
-    // Once users have drained, attempt only platform-side containment.
-    if (!Present(p) && p->remap.consumed && !p->remap.revoked) Revoke(p);
+    // No device access. A failed start can skip the normal stop sequence.
+    if (p->remap.consumed && !p->remap.revoked) Revoke(p);
     if (p->retain || p->count || p->remap.mapped || p->remap.dirty || p->unexpectedAddress)
         return STATUS_DEVICE_BUSY;
     NTSTATUS status;
@@ -404,7 +399,38 @@ NTSTATUS WfPhysicalClose(WF_PHYSICAL **owner)
         if (!NT_SUCCESS(status)) return status;
         p->token = NULL;
     }
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfPhysicalSleep(WF_PHYSICAL *p)
+{
+    if (!p || !p->base) return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = DropDomain(p);
+    if (!NT_SUCCESS(status)) {
+        p->retain = TRUE;
+        return status;
+    }
+    WF_SHUTDOWN stop = {p, ShutdownRead, ShutdownWrite, ControlDelay};
+    WF_REMAP remap = {p, MapPage, UnmapPage, Flush};
+    p->stop = stop;
+    p->remap = remap;
+    RtlZeroMemory(&p->api, sizeof(p->api));
+    p->attempted = FALSE;
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfPhysicalClose(WF_PHYSICAL **owner)
+{
+    if (!owner || !*owner || !(*owner)->base) return STATUS_INVALID_PARAMETER;
+    WF_PHYSICAL *p = *owner;
+    NTSTATUS status = DropDomain(p);
     MmUnmapIoSpace(p->base, WF_BAR_BYTES);
+    p->base = NULL;
+    p->removed = NULL;
+    p->device = NULL;
+    if (!NT_SUCCESS(status)) return status;
     ExFreePoolWithTag(p, WF_PHYS_TAG);
     *owner = NULL;
     return STATUS_SUCCESS;

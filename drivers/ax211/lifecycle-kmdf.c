@@ -1,0 +1,237 @@
+// KMDF owns the interrupt for the device lifetime. Prepare/release own
+// the BAR. Each D0 transition gets a separate verified DMA session.
+#include <ntddk.h>
+#include <wdf.h>
+#include <wdmguid.h>
+#include "lifecycle-kmdf.h"
+#include "startup-kmdf.h"
+#include "physical-kmdf.h"
+#include "lifecycle.h"
+
+typedef struct {
+    WF_LIFE life;
+    WDFDEVICE device;
+    WDFINTERRUPT irq;
+    WF_PHYSICAL *physical;
+    volatile LONG lost;
+    const unsigned char *image;
+    size_t bytes;
+    WF_VECTOR_MODE mode;
+    WDFCMRESLIST raw, translated; // Borrowed only inside PrepareHardware.
+    NTSTATUS error;
+    BOOLEAN ownsSlot;
+} WF_OWNER;
+
+// One lab device per loaded image. Never let automatic re-enumeration
+// create a second DMA owner after an uncertain close. This guard cannot
+// survive driver unload and is not proof that a device has stopped.
+static volatile LONG occupied;
+static WF_PHYSICAL * volatile quarantine;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WF_OWNER, WfOwner)
+static EVT_WDF_DEVICE_PREPARE_HARDWARE Prepare;
+static EVT_WDF_DEVICE_D0_ENTRY Enter;
+static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED Post;
+static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED Pre;
+static EVT_WDF_DEVICE_D0_EXIT Leave;
+static EVT_WDF_DEVICE_SURPRISE_REMOVAL Surprise;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE Release;
+
+static int Lost(void *context)
+{
+    WF_OWNER *o = context;
+    return InterlockedCompareExchange(&o->lost, 0, 0) != 0;
+}
+
+static int Record(WF_OWNER *o, NTSTATUS status)
+{
+    if (NT_SUCCESS(status)) return 1;
+    if (NT_SUCCESS(o->error)) o->error = status;
+    return 0;
+}
+
+static NTSTATUS Result(WF_OWNER *o, int ok)
+{
+    NTSTATUS error = o->error;
+    o->error = STATUS_SUCCESS;
+    if (ok) return STATUS_SUCCESS;
+    if (o->life.phase == WfLifeHeld) return STATUS_DEVICE_HARDWARE_ERROR;
+    if (Lost(o)) return STATUS_DEVICE_REMOVED;
+    return NT_SUCCESS(error) || error == STATUS_NOT_SUPPORTED ?
+           STATUS_DEVICE_CONFIGURATION_ERROR : error;
+}
+
+static int VerifyVector(WF_OWNER *o)
+{
+    if (Lost(o)) return 0;
+    BUS_INTERFACE_STANDARD bus = {0};
+    NTSTATUS status = WdfFdoQueryForInterface(o->device, &GUID_BUS_INTERFACE_STANDARD,
+        (PINTERFACE)&bus, sizeof(bus), 1, NULL);
+    if (!Record(o, status)) return 0;
+    UCHAR pci[256] = {0};
+    ULONG bytes = Lost(o) ? 0 :
+        bus.GetBusData(bus.Context, PCI_WHICHSPACE_CONFIG, pci, 0, sizeof(pci));
+    bus.InterfaceDereference(bus.Context);
+    return !Lost(o) && WfLifeVector(pci, bytes, o->mode);
+}
+
+static int Bind(void *context)
+{
+    WF_OWNER *o = context;
+    if (InterlockedCompareExchange(&occupied, 1, 0)) return Record(o, STATUS_DEVICE_BUSY);
+    o->ownsSlot = TRUE;
+    o->mode = WfUnknownMode;
+    if (!o->raw || !o->translated || !o->irq ||
+        WdfCmResourceListGetCount(o->raw) != WdfCmResourceListGetCount(o->translated)) return 0;
+    for (ULONG i = 0; i < WdfCmResourceListGetCount(o->raw); ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR a = WdfCmResourceListGetDescriptor(o->raw, i);
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR b = WdfCmResourceListGetDescriptor(o->translated, i);
+        if (!a || !b || a->Type != b->Type) return 0;
+        if (a->Type != CmResourceTypeInterrupt) continue;
+        if (o->mode != WfUnknownMode) return 0;
+        int message = a->Flags & CM_RESOURCE_INTERRUPT_MESSAGE;
+        o->mode = message ? WfOneMsi : WfIntx;
+        if (!WfVectorAllowed(o->mode, message, b->Flags & CM_RESOURCE_INTERRUPT_MESSAGE,
+                             message ? a->u.MessageInterrupt.Raw.MessageCount : 0)) return 0;
+    }
+    return o->mode != WfUnknownMode && VerifyVector(o) &&
+           Record(o, WfPhysicalOpen(o->device, o->raw, o->translated, &o->lost, &o->physical));
+}
+
+static int Start(void *context)
+{
+    WF_OWNER *o = context;
+    return VerifyVector(o) &&
+           Record(o, WfPhysicalPrepare(o->physical, o->irq, o->image, o->bytes));
+}
+
+static int Identify(void *context)
+{
+    WF_OWNER *o = context;
+    WF_ALIVE identity;
+    NTSTATUS status = WfStartupWait(o->irq, &identity, &o->lost);
+    RtlSecureZeroMemory(&identity, sizeof(identity));
+    return Record(o, status);
+}
+
+static int Stop(void *context)
+{
+    WF_OWNER *o = context;
+    return Record(o, WfStartupRelease(o->irq));
+}
+
+static int Offline(void *context, int powered)
+{
+    WF_OWNER *o = context;
+    int clean = Record(o, WfStartupOffline(o->irq, powered));
+    // Attempt independent DMA containment even if the IRQ cycle was held.
+    return Record(o, WfPhysicalSleep(o->physical)) && clean;
+}
+
+static int Close(void *context)
+{
+    WF_OWNER *o = context;
+    o->mode = WfUnknownMode;
+    return !o->physical || Record(o, WfPhysicalClose(&o->physical));
+}
+
+static const WF_LIFE_OPS Ops = {Lost, Bind, Start, Identify, Stop, Offline, Close};
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
+                           size_t bytes, WDFDEVICE *device)
+{
+    if (!init || !*init || !device || !image || bytes != WF_UCODE_SIZE)
+        return STATUS_INVALID_PARAMETER;
+    WDF_PNPPOWER_EVENT_CALLBACKS power;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
+    power.EvtDevicePrepareHardware = Prepare;
+    power.EvtDeviceD0Entry = Enter;
+    power.EvtDeviceD0EntryPostInterruptsEnabled = Post;
+    power.EvtDeviceD0ExitPreInterruptsDisabled = Pre;
+    power.EvtDeviceD0Exit = Leave;
+    power.EvtDeviceSurpriseRemoval = Surprise;
+    power.EvtDeviceReleaseHardware = Release;
+    WdfDeviceInitSetPnpPowerEventCallbacks(*init, &power);
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WF_OWNER);
+    NTSTATUS status = WdfDeviceCreate(init, &attributes, device);
+    if (!NT_SUCCESS(status)) return status;
+    WF_OWNER *o = WfOwner(*device);
+    o->device = *device;
+    o->image = image;
+    o->bytes = bytes;
+    o->life.ops = &Ops;
+    o->life.owner = o;
+    return WfStartupCreate(*device, &o->irq);
+}
+
+_Use_decl_annotations_
+static NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
+{
+    WF_OWNER *o = WfOwner(device);
+    o->raw = raw;
+    o->translated = translated;
+    int ok = WfLifeBind(&o->life);
+    o->raw = o->translated = NULL;
+    return Result(o, ok);
+}
+
+_Use_decl_annotations_
+static NTSTATUS Enter(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    UNREFERENCED_PARAMETER(previous);
+    WF_OWNER *o = WfOwner(device);
+    return Result(o, WfLifeEnter(&o->life));
+}
+
+_Use_decl_annotations_
+static NTSTATUS Post(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    UNREFERENCED_PARAMETER(previous);
+    WF_OWNER *o = WfOwner(device);
+    return Result(o, WfLifeIdentify(&o->life));
+}
+
+_Use_decl_annotations_
+static NTSTATUS Pre(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
+{
+    UNREFERENCED_PARAMETER(target);
+    WF_OWNER *o = WfOwner(device);
+    return Result(o, WfLifeStop(&o->life));
+}
+
+_Use_decl_annotations_
+static NTSTATUS Leave(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
+{
+    UNREFERENCED_PARAMETER(target);
+    WF_OWNER *o = WfOwner(device);
+    return Result(o, WfLifeExit(&o->life, 1));
+}
+
+_Use_decl_annotations_
+static VOID Surprise(WDFDEVICE device)
+{
+    // May race any PnP callback, including unmap/free. Never fetch the
+    // transient physical object or take a potentially disconnected lock.
+    InterlockedExchange(&WfOwner(device)->lost, 1);
+}
+
+_Use_decl_annotations_
+static NTSTATUS Release(WDFDEVICE device, WDFCMRESLIST translated)
+{
+    UNREFERENCED_PARAMETER(translated);
+    WF_OWNER *o = WfOwner(device);
+    int clean = WfLifeRelease(&o->life);
+    if (o->ownsSlot) {
+        o->ownsSlot = FALSE;
+        if (clean) InterlockedExchange(&occupied, 0);
+        else {
+            // Keep private allocations independent of WDF parent deletion.
+            // No callback can resume or dereference this retained object.
+            quarantine = o->physical;
+            o->physical = NULL;
+        }
+    }
+    return Result(o, clean);
+}

@@ -2,12 +2,10 @@
 #pragma once
 #include "cycle.h"
 
-// One-shot object for one INTx or single MSI pair in PrepareHardware.
-// The future owner must first verify exclusive ownership of the controller,
-// vector configuration, reset, power, coherency and DMA containment.
+// One interrupt per device, created in DeviceAdd. The owner validates
+// the assigned vector at PrepareHardware and on every D0 entry.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupCreate(WDFDEVICE device, WF_VECTOR_MODE mode, PCM_PARTIAL_RESOURCE_DESCRIPTOR raw,
-                         PCM_PARTIAL_RESOURCE_DESCRIPTOR translated, WDFINTERRUPT *interrupt);
+NTSTATUS WfStartupCreate(WDFDEVICE device, WDFINTERRUPT *interrupt);
 
 // D0Entry, before interrupts are enabled. All arguments are kernel-owned.
 // Keep the allocator and nonpaged board backend alive until safe release.
@@ -18,9 +16,13 @@ NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
 
 // D0EntryPostInterruptsEnabled. Success identifies the SKU only.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity);
+NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity, volatile LONG *lost);
 
 // Serialized D0ExitPreInterruptsDisabled. Failure retains the memory and
 // requires external containment. Do not destroy the pool on this path.
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt);
+
+// D0 exit after disconnect, failed entry or resource release.
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfStartupOffline(WDFINTERRUPT interrupt, int powered);

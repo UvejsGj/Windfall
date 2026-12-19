@@ -7,11 +7,13 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-Windfall now has [Windows code](../../docs/ax211.md#windows-dma-and-firmware-shutdown)
-to limit which memory the card can use and ask its firmware to stop.
-If the card stops responding, Windfall tries to block further access
-and keeps the memory reserved. We tested how it handles a late reply,
-an interrupted startup and a failed shutdown.
+We tested [Windows startup, sleep and removal](../../docs/ax211.md#windows-device-lifecycle)
+in software. The simulated card completed 64 power cycles. We also
+tested what happens if startup fails or the card stops responding.
+
+After a clean shutdown, Windfall can start a fresh session. If it can't
+confirm the card has stopped using memory, it keeps that memory reserved
+and blocks another attempt in the same driver session.
 
 These tests simulate the card. The new code is separate from both
 driver builds. No Windfall driver has run on a physical AX211.

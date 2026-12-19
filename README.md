@@ -7,7 +7,7 @@
 
 **AirDrop through built-in Windows Wi-Fi is still in development.** Keep your Intel driver installed. The [AX211 checker](drivers/ax211/README.md) can identify one version of the card, but it can't make your PC appear on an iPhone.
 
-Two simulated radios on one PC completed [26 round trips](docs/ax211-simulation.md), including a 1 GiB file. Every returned file matched. We also [tested startup failures](docs/ax211.md#startup-memory-and-events) in software. Real transfers through the AX211 still need hardware testing.
+Two simulated radios on one PC completed [26 round trips](docs/ax211-simulation.md), including a 1 GiB file. Every returned file matched. We also tested [startup, sleep and unexpected removal](docs/ax211.md#windows-device-lifecycle) in software. Real transfers through the AX211 still need hardware testing.
 
 ## Want to send a file today?
 

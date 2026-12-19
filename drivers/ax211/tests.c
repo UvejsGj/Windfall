@@ -219,6 +219,7 @@ static int FirmwareTests(const unsigned char *pci)
 #include "controller-tests.h"
 #include "cycle-tests.h"
 #include "physical-tests.h"
+#include "lifecycle-tests.h"
 
 static int LinkTests(void)
 {
@@ -304,6 +305,8 @@ int wmain(int argc, WCHAR **argv)
     size_t bytes = StartupFixture(fixture);
     CHECK(CycleTests(pci, fixture, bytes) == 0);
     CHECK(PhysicalTests(pci, fixture, bytes) == 0);
+    CHECK(VectorTests(pci) == 0);
+    CHECK(LifeScenarios(pci, fixture, bytes) == 0);
     if (argc == 3) {
         BYTE *data = ReadPinned(argv[2], WF_UCODE_SIZE, WF_UCODE_SHA256);
         if (!data) {
@@ -312,6 +315,7 @@ int wmain(int argc, WCHAR **argv)
         }
         int result = CycleTests(pci, data, WF_UCODE_SIZE);
         if (!result) result = PhysicalCycles(pci, data, WF_UCODE_SIZE);
+        if (!result) result = LifeScenarios(pci, data, WF_UCODE_SIZE);
         HeapFree(GetProcessHeap(), 0, data);
         CHECK(!result);
         puts("PASS: repeated with pinned API 89 bytes. No firmware executed.");

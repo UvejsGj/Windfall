@@ -9,6 +9,7 @@ param(
     [switch] $BuildStartupLibrary,
     [switch] $BuildControllerLibrary,
     [switch] $BuildPhysicalLibrary,
+    [switch] $BuildLifecycleLibrary,
     [string] $FirmwareFixture
 )
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,7 @@ if ($BuildReceiveDriver) {
     Write-Output 'Built unsigned receive-lab image only. Package checks below cover the identity probe.'
 }
 
-if ($BuildStartupLibrary -or $BuildPhysicalLibrary) {
+if ($BuildStartupLibrary -or $BuildPhysicalLibrary -or $BuildLifecycleLibrary) {
     $startup = (New-Item -ItemType Directory -Path "$bin\startup" -Force).FullName
     & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\startup-kmdf.c" "/Fo$startup\startup-kmdf.obj"
     if ($LASTEXITCODE) { throw 'Startup callbacks failed to compile.' }
@@ -68,7 +69,7 @@ if ($BuildStartupLibrary -or $BuildPhysicalLibrary) {
     Write-Output 'Built standalone KMDF startup library. Neither SYS includes these callbacks.'
 }
 
-if ($BuildPhysicalLibrary) {
+if ($BuildPhysicalLibrary -or $BuildLifecycleLibrary) {
     $physical = (New-Item -ItemType Directory -Path "$bin\physical" -Force).FullName
     & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\physical-kmdf.c" "/Fo$physical\physical-kmdf.obj"
     if ($LASTEXITCODE) { throw 'Physical backend failed to compile.' }
@@ -80,6 +81,20 @@ if ($BuildPhysicalLibrary) {
         Pop-Location
     }
     Write-Output 'Built static physical backend only. Neither SYS includes this code.'
+}
+
+if ($BuildLifecycleLibrary) {
+    $life = (New-Item -ItemType Directory -Path "$bin\lifecycle" -Force).FullName
+    & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\lifecycle-kmdf.c" "/Fo$life\lifecycle-kmdf.obj"
+    if ($LASTEXITCODE) { throw 'KMDF lifecycle compilation failed.' }
+    Push-Location -LiteralPath $bin
+    try {
+        & "$tools\lib.exe" /nologo /WX /Brepro /out:lifecycle\WindfallLifecycle.lib lifecycle\lifecycle-kmdf.obj physical\physical-kmdf.obj startup\startup-kmdf.obj
+        if ($LASTEXITCODE) { throw 'Lifecycle library build failed.' }
+    } finally {
+        Pop-Location
+    }
+    Write-Output 'Built static lifecycle library only. Neither SYS includes this code.'
 }
 
 if ($BuildControllerLibrary) {
