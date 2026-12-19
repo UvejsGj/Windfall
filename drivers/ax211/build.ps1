@@ -4,7 +4,8 @@ param(
     [string] $SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
     [string] $SdkVersion = '10.0.26100.0',
     [string] $Output = "$PSScriptRoot\bin",
-    [switch] $SanitizeHostTests
+    [switch] $SanitizeHostTests,
+    [switch] $BuildReceiveDriver
 )
 $ErrorActionPreference = 'Stop'
 $wdk = (Resolve-Path $WdkRoot).Path
@@ -25,13 +26,27 @@ $kernel = @('/kernel','/Zl','/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
 & "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\driver.c" "/Fo$bin\driver.obj"
 if ($LASTEXITCODE) { throw 'KMDF compilation failed.' }
-# This adapter is type-checked separately. Only driver.obj enters the read-only probe.
+# Only driver.obj enters the read-only probe. The opt-in RX binary has no INF.
 & "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\common-buffer.c" "/Fo$bin\common-buffer.obj"
 if ($LASTEXITCODE) { throw 'Common-buffer adapter compilation failed.' }
-& "$tools\link.exe" /nologo /WX /driver /machine:x64 /subsystem:native /entry:FxDriverEntry /nodefaultlib /guard:cf /dynamicbase /nxcompat /integritycheck /Brepro "/libpath:$km" "/libpath:$wdf" "/out:$bin\WindfallAx211.sys" "$bin\driver.obj" WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib hal.lib wmilib.lib wdmguid.lib BufferOverflowFastFailK.lib
+$driverFlags = @('/nologo','/WX','/driver','/machine:x64','/subsystem:native','/entry:FxDriverEntry',
+    '/nodefaultlib','/guard:cf','/dynamicbase','/nxcompat','/integritycheck','/Brepro',"/libpath:$km","/libpath:$wdf")
+$driverLibs = @('WdfDriverEntry.lib','WdfLdr.lib','ntoskrnl.lib','hal.lib','wmilib.lib','wdmguid.lib','BufferOverflowFastFailK.lib')
+& "$tools\link.exe" @driverFlags "/out:$bin\WindfallAx211.sys" "$bin\driver.obj" @driverLibs
 if ($LASTEXITCODE) { throw 'KMDF link failed.' }
 & "$tools\dumpbin.exe" /nologo /imports "$bin\WindfallAx211.sys" | Set-Content "$bin\imports.txt"
 if ($LASTEXITCODE) { throw 'Image inspection failed.' }
+
+if ($BuildReceiveDriver) {
+    $rx = (New-Item -ItemType Directory -Path "$bin\receive-lab" -Force).FullName
+    & "$tools\cl.exe" @common @kernel /DWF_AX211_RX=1 /c "$PSScriptRoot\driver.c" "/Fo$rx\receive.obj"
+    if ($LASTEXITCODE) { throw 'Receive driver compilation failed.' }
+    & "$tools\link.exe" @driverFlags "/out:$rx\WindfallAx211Rx.sys" "/map:$rx\receive.map" "$rx\receive.obj" "$bin\common-buffer.obj" @driverLibs
+    if ($LASTEXITCODE) { throw 'Receive driver link failed.' }
+    & "$tools\dumpbin.exe" /nologo /imports "$rx\WindfallAx211Rx.sys" | Set-Content "$rx\imports.txt"
+    if ($LASTEXITCODE) { throw 'Receive driver inspection failed.' }
+    Write-Output 'Built unsigned receive-lab image only. Package checks below cover the identity probe.'
+}
 
 # Run the WDK's static checks on a private build copy. Never call SetupAPI
 # to install this package. No catalog is produced by this script.

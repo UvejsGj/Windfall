@@ -11,6 +11,7 @@
 #include <wchar.h>
 #include <bcrypt.h>
 #include "firmware.h"
+#include "rx.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
 
@@ -70,6 +71,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
     printf("Offline layout: %u LMAC, %u UMAC, %u paging sections, %u payload bytes.\n",
            image.layout.count[WfLmac], image.layout.count[WfUmac],
            image.layout.count[WfPaging], WfLayoutBytes(&image.layout));
+    printf("Firmware startup notification: ALIVE v%u.\n", image.aliveVersion);
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);
     puts("Hardware unverified. No profile selected. No driver or radio access.");
@@ -77,7 +79,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
 }
 
 // Bind the optional interface query to the one matched PnP instance.
-static int QueryDriver(DEVINST instance)
+static int QueryDriver(DEVINST instance, BOOL receive)
 {
     WCHAR id[MAX_DEVICE_ID_LEN];
     WCHAR paths[2048] = {0};
@@ -95,6 +97,18 @@ static int QueryDriver(DEVINST instance)
     if (h == INVALID_HANDLE_VALUE) {
         puts("The diagnostic interface could not be opened.");
         return 3;
+    }
+    if (receive) {
+        WF_RX_REPORT rx = {0};
+        BOOL read = DeviceIoControl(h, WF_RX_QUERY, NULL, 0, &rx, sizeof(rx), &bytes, NULL);
+        CloseHandle(h);
+        if (!read || !WfValidRxReply(&rx, bytes)) {
+            puts("No valid receive-lab report. Leave the installed driver in place.");
+            return 3;
+        }
+        printf("Receive lab: %u of %u slots prepared in host memory. Radio inactive.\n",
+               rx.prepared, rx.slots);
+        return 0;
     }
     BOOL ok = DeviceIoControl(h, WF_QUERY, NULL, 0, &reply, sizeof(reply), &bytes, NULL);
     CloseHandle(h);
@@ -164,7 +178,7 @@ static WF_LINK ReadLink(DEVINST instance)
     return WfLinkState(&row, &guid);
 }
 
-static int CheckPresent(BOOL query, BOOL package)
+static int CheckPresent(BOOL query, BOOL package, BOOL receive)
 {
     ULONG chars = 0;
     CONFIGRET cr = CR_BUFFER_SMALL;
@@ -210,7 +224,7 @@ static int CheckPresent(BOOL query, BOOL package)
     }
     if (package) return PackageInfo(target);
     puts("Windows reports the device is started.");
-    if (query) return QueryDriver(target);
+    if (query || receive) return QueryDriver(target, receive);
     switch (ReadLink(target)) {
     case WfLinkActive:
         puts("Wi-Fi is connected through this AX211. Replacing the driver would disconnect it.");
@@ -232,12 +246,13 @@ int wmain(int argc, wchar_t **argv)
         return InspectPair(argv[2], argv[3]);
     BOOL package = argc == 2 && !wcscmp(argv[1], L"--driver-info");
     BOOL query = argc == 2 && !wcscmp(argv[1], L"--query-driver");
-    if (argc != 1 && !package && !query) {
-        puts("Usage: WindfallAx211Check [--driver-info | --query-driver]");
+    BOOL receive = argc == 2 && !wcscmp(argv[1], L"--query-rx");
+    if (argc != 1 && !package && !query && !receive) {
+        puts("Usage: WindfallAx211Check [--driver-info | --query-driver | --query-rx]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
         return 1;
     }
-    int result = CheckPresent(query, package);
+    int result = CheckPresent(query, package, receive);
     if (result == 1) puts("Windows device inventory is unavailable. No result.");
     if (!package) puts("Built-in AirDrop is not available in this driver milestone.");
     return result;

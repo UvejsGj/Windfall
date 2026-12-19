@@ -4,11 +4,15 @@
 #define WF_DEVICE_TYPE 0x8321u
 #define WF_INTERFACE_GUID {0x93787187,0x6b08,0x45d3,{0x8f,0x1a,0x53,0xc1,0x07,0x11,0xd9,0x10}}
 #define WF_QUERY CTL_CODE(WF_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define WF_RX_QUERY CTL_CODE(WF_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define WF_VERSION 2u
 #define WF_PCI_BYTES 48u
 #define WF_HW_REV 0x28u
 #define WF_HW_RF_ID 0x9cu
 #define WF_WINDOW (WF_HW_RF_ID + 4u)
+#define WF_MAC_TYPE 0x037u
+#define WF_RF_TYPE  0x10du
+#define WF_ALIVE_VERSION 6u
 
 #ifndef _KERNEL_MODE
 static inline int WfInstanceMatches(const wchar_t *id)
@@ -23,6 +27,13 @@ typedef struct {
     unsigned int size, version, vendorDevice, subsystem, revision, hardwareRevision, rfId, radioReady;
 } WF_REPORT;
 typedef char WF_REPORT_SIZE_CHECK[sizeof(WF_REPORT) == 32 ? 1 : -1];
+
+// Fixed-size diagnostic reply. No device or host addresses cross the boundary.
+typedef struct {
+    WF_REPORT identity;
+    unsigned int size, version, slots, prepared;
+} WF_RX_REPORT;
+typedef char WF_RX_REPORT_SIZE_CHECK[sizeof(WF_RX_REPORT) == 48 ? 1 : -1];
 
 static inline unsigned int WfMacType(unsigned int rev) { return (rev >> 4) & 0xfffu; }
 static inline unsigned int WfRfType(unsigned int id) { return (id >> 12) & 0xfffu; }
@@ -60,7 +71,7 @@ static inline int WfReport(const unsigned char *pci, size_t bytes, unsigned int 
     r->revision = pci[8];
     r->hardwareRevision = rev;
     r->rfId = rfId;
-    r->radioReady = 0; // No firmware or packet queues in this milestone.
+    r->radioReady = 0; // Neither build starts firmware or enables the radio.
     return 1;
 }
 

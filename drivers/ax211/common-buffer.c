@@ -1,14 +1,12 @@
-// WDK compile check only. This object must never be linked into the probe.
-// The enabler, address ceiling and alignment must come from a future verified
-// backend. No bus mastering, interrupt registration or firmware transfer here.
+// Linked only into the separate receive build. No device programming.
 #include <ntddk.h>
 #include <wdf.h>
-#include "bootstrap.h"
+#include "common-buffer.h"
 
-typedef struct {
-    WDFDMAENABLER enabler;
-    unsigned alignment;
-} WF_KM_POOL;
+unsigned char *WfCommonView(void *handle)
+{
+    return WdfCommonBufferGetAlignedVirtualAddress((WDFCOMMONBUFFER)handle);
+}
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static int AllocateCommon(void *context, unsigned bytes, WF_BLOCK *out)
@@ -42,11 +40,17 @@ static void ReleaseCommon(void *context, void *handle)
     WdfObjectDelete(buffer);
 }
 
+WF_ALLOCATOR WfCommonAllocator(WF_KM_POOL *pool, WF_U64 lastAddress)
+{
+    WF_ALLOCATOR ops = {pool, AllocateCommon, ReleaseCommon, lastAddress, pool->alignment};
+    return ops;
+}
+
 // The caller owns the pool and boot context for the entire session.
 _IRQL_requires_(PASSIVE_LEVEL)
 int WfReserveCommonBuffers(WF_BOOT *boot, const WF_LAYOUT *plan, WF_KM_POOL *pool, WF_U64 lastAddress)
 {
     if (!pool || !pool->enabler || !lastAddress) return 0;
-    WF_ALLOCATOR ops = {pool, AllocateCommon, ReleaseCommon, lastAddress, pool->alignment};
+    WF_ALLOCATOR ops = WfCommonAllocator(pool, lastAddress);
     return WfReserve(boot, plan, &ops);
 }

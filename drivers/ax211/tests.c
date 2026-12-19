@@ -43,6 +43,8 @@ static void SimUnmap(unsigned char *base)
     ++sim.unmaps;
 }
 
+#include "rx-tests.h"
+
 static int SessionTests(unsigned char *pci)
 {
     const WF_BUS bus = {SimMap, SimRead, SimUnmap};
@@ -124,6 +126,8 @@ static int FirmwareTests(const unsigned char *pci)
     n += AddRecord(fw + n, 36, 12, 89);
     n += AddRecord(fw + n, 27, 4, 2);
     n += AddRecord(fw + n, 58, 12, types);
+    size_t versionOffset = n + 11;
+    n += AddRecord(fw + n, 48, 4, 0x06000001);
     n += AddRecord(fw + n, 19, 5, 1);
     n += AddRecord(fw + n, 19, 8, WF_CPU_SPLIT);
     n += AddRecord(fw + n, 19, 9, 2);
@@ -142,6 +146,11 @@ static int FirmwareTests(const unsigned char *pci)
     CHECK(WfParseImage(fw, n, &image));
     CHECK(image.api == 89 && image.processors == 2 && image.sections == 5);
     CHECK(WfLayoutBytes(&image.layout) == 9);
+    CHECK(image.aliveVersion == 6);
+    fw[versionOffset] = 5;
+    CHECK(!WfParseImage(fw, n, &image));
+    fw[versionOffset] = 6;
+    CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 48, 4, 0x06000001), &image));
     CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 19, 8, WF_CPU_SPLIT), &image));
     CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 19, 4, 1), &image));
     CHECK(!WfParseImage(fw, n + AddRecord(fw + n, 36, 12, 89), &image));
@@ -178,7 +187,11 @@ static int FirmwareTests(const unsigned char *pci)
     pn[4] = 12;
     CHECK(WfParsePnvm(pn, m, &image, &profiles));
     CHECK(WfReport(pci, WF_PCI_BYTES, 0x370, 0x10d000, &report));
-    unsigned sku[] = {42, 2, 0};
+    unsigned char notification[152];
+    WF_ALIVE alive;
+    RxFixture(notification);
+    CHECK(WfDecodeAlive(notification, sizeof(notification), image.aliveVersion, &alive));
+    unsigned *sku = alive.sku;
     CHECK(WfFindProfile(&report, &image, &profiles, sku) == &profiles.profiles[2]);
     CHECK(!WfFindProfile(&report, &image, &profiles, NULL));
     sku[2] = 1;
@@ -268,6 +281,7 @@ int main(void)
     CHECK(!WfValidReply(&report, sizeof(report)));
     CHECK(SessionTests(pci) == 0);
     CHECK(FirmwareTests(pci) == 0);
+    CHECK(RxTests(pci) == 0);
     CHECK(BootTests() == 0);
     CHECK(LinkTests() == 0);
     printf("PASS: %u host checks, including 1000 simulated sleep/resume cycles. No driver loaded.\n", checks);

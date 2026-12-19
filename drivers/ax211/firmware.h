@@ -4,8 +4,6 @@
 #include "probe.h"
 #include "layout.h"
 
-#define WF_MAC_TYPE 0x037u
-#define WF_RF_TYPE  0x10du
 #define WF_FW_API 89u
 #define WF_PNVM_SKUS 4u
 
@@ -21,7 +19,7 @@ typedef struct {
 } WF_TLV;
 
 typedef struct {
-    unsigned int api, build, mac, rf, processors, sections;
+    unsigned int api, build, mac, rf, processors, sections, aliveVersion;
     WF_LAYOUT layout;
 } WF_IMAGE;
 
@@ -53,6 +51,15 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
     while (cursor.left) {
         if (!WfNextRecord(&cursor, &r)) return 0;
         switch (r.type) {
+        case 48: // CMD_VERSIONS: command, group, command version, notification version
+            if (info.aliveVersion || !r.length || r.length % 4) return 0;
+            for (unsigned i = 0; i < r.length; i += 4) {
+                if (r.data[i] != 1 || r.data[i + 1] != 0) continue;
+                if (info.aliveVersion || r.data[i + 3] != WF_ALIVE_VERSION) return 0;
+                info.aliveVersion = r.data[i + 3];
+            }
+            if (!info.aliveVersion) return 0;
+            break;
         case 36: // FW_VERSION
             if (info.api || r.length != 12 || WfDword(r.data) != WF_FW_API) return 0;
             info.api = WfDword(r.data);
@@ -74,7 +81,8 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
             break;
         }
     }
-    if (!info.mac || !info.api || !info.processors || !WfLayoutBytes(&info.layout)) return 0;
+    if (!info.mac || !info.api || !info.processors || !info.aliveVersion ||
+        !WfLayoutBytes(&info.layout)) return 0;
     *image = info;
     return 1;
 }

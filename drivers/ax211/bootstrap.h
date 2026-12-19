@@ -1,5 +1,5 @@
-// Serialized startup bookkeeping shared by host tests and a compile-only
-// KMDF adapter. Not linked into the identity probe. No device register I/O.
+// Serialized startup bookkeeping. Shared allocation checks are also used
+// by the separate KMDF receive driver. No device register I/O here.
 // The caller serializes notifications and state changes. Reserve/reclaim
 // run at passive level, outside interrupt context, with exclusive ownership.
 #pragma once
@@ -37,16 +37,16 @@ typedef struct {
 #define WF_EVENT_ERROR 2u
 #define WF_EVENT_TIMEOUT 4u
 
-static inline int WfBlockValid(const WF_BOOT *boot, const WF_BLOCK *block, unsigned size)
+static inline int WfBlockValid(const WF_ALLOCATOR *a, const WF_BLOCK *blocks,
+                               unsigned count, const WF_BLOCK *block, unsigned size)
 {
-    const WF_ALLOCATOR *a = &boot->allocator;
-    if (!block->handle || block->size != size || !block->logical ||
+    if (!size || !block->handle || block->size != size || !block->logical ||
         (block->logical & (a->alignment - 1u)) ||
         block->logical > a->lastAddress || size - 1u > a->lastAddress - block->logical)
         return 0;
     WF_U64 last = block->logical + (size - 1u);
-    for (unsigned i = 0; i < boot->count; ++i) {
-        const WF_BLOCK *prior = &boot->blocks[i];
+    for (unsigned i = 0; i < count; ++i) {
+        const WF_BLOCK *prior = &blocks[i];
         if (block->logical <= prior->logical + (prior->size - 1u) && prior->logical <= last)
             return 0;
     }
@@ -89,7 +89,7 @@ static inline int WfReserve(WF_BOOT *boot, const WF_LAYOUT *plan, const WF_ALLOC
                 WfReturnToIdle(boot);
                 return 0;
             }
-            if (!WfBlockValid(boot, &b, bytes)) {
+            if (!WfBlockValid(a, boot->blocks, boot->count, &b, bytes)) {
                 if (b.handle) a->release(a->context, b.handle);
                 WfReturnToIdle(boot);
                 return 0;

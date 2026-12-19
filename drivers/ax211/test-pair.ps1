@@ -23,6 +23,9 @@ function Test-OfflinePair {
     if (!$Expected -and $result -notcontains 'Offline layout: 15 LMAC, 17 UMAC, 26 paging sections, 1685196 payload bytes.') {
         throw 'Unexpected section layout for the pinned image.'
     }
+    if (!$Expected -and $result -notcontains 'Firmware startup notification: ALIVE v6.') {
+        throw 'Unexpected firmware startup notification for the pinned image.'
+    }
 }
 
 Test-OfflinePair 0 @($fw, $pn)

@@ -5,6 +5,13 @@ Keep your Intel driver installed. For real transfers, use the
 [Archer T2U preview](https://github.com/UvejsGj/Windfall/tree/codex/archer-t2u)
 or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page).
 
+## Driver progress
+
+The new [Windows research driver](../../docs/ax211.md#receive-queue-preparation)
+can prepare memory for incoming data. It hasn't run on a physical card.
+It can't start the radio, discover a phone or receive files yet. There
+is nothing to install for this step.
+
 ## What works in the simulator
 
 Two virtual radios on one PC completed [26 round trips](../../docs/ax211-simulation.md)
