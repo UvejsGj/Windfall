@@ -18,6 +18,10 @@ Windfall is an open-source app for sharing photos, videos and other files betwee
 
 **For most iPhone users, start with Safari.** Scan a QR code on the PC and share files in either direction. Both AirDrop versions are experimental.
 
+## Can I use built-in Wi-Fi for AirDrop on Windows?
+
+**Not yet.** The [Intel AX211 project](https://github.com/UvejsGj/Windfall/tree/codex/ax211-native) is still in development. Two simulated radios on one PC completed 26 round trips with files up to 1 GiB. Real iPhone transfers through the built-in card remain unverified. Keep your Intel driver installed.
+
 ## The other versions
 
 Each version lives on its own branch. Click a banner to open it.
