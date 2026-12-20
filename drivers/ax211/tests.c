@@ -46,6 +46,7 @@ static void SimUnmap(unsigned char *base)
 
 #include "rx-tests.h"
 #include "packet-tests.h"
+#include "transmit-tests.h"
 #include "snapshot-tests.h"
 
 static int SessionTests(unsigned char *pci)
@@ -323,6 +324,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(FirmwareTests(pci) == 0);
     CHECK(RxTests(pci) == 0);
     CHECK(PacketTests(pci) == 0);
+    CHECK(TransmitTests() == 0);
     CHECK(SnapshotTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
     CHECK(ControllerTests(pci) == 0);

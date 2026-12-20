@@ -13,14 +13,38 @@ typedef struct {
     unsigned char payload[WF_MPDU_MAX];
 } WF_PACKET;
 
-// Intel multi-queue V3 layout, followed by the 802.11 frame. Limit this
-// experiment to unprotected, unfragmented AWDL on channel 6. The user-mode
-// protocol engine is still responsible for TLVs and the IPv6 payload.
-static inline WF_PACKET_KIND WfDecodeAwdlRx(const unsigned char *p, size_t bytes, WF_PACKET *out)
+// Common admission check for plain MAC frames and padded receive records.
+// The protocol engine is still responsible for TLVs and IPv6 contents.
+static inline WF_PACKET_KIND WfClassifyAwdl(const unsigned char *mac, unsigned length,
+                                            unsigned pad, unsigned fcs)
 {
     static const unsigned char bssid[] = {0, 0x25, 0, 0xff, 0x94, 0x73};
     static const unsigned char action[] = {127, 0, 0x17, 0xf2, 8};
     static const unsigned char snap[] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4};
+    if (!mac || !length || (pad && pad != 2) || (fcs && fcs != 4)) return WfPacketInvalid;
+    unsigned header = mac[0] == 0x88 ? 26u : 24u;
+    if (length < header + pad + fcs + 16 || length - pad - fcs > WF_MPDU_MAX)
+        return WfPacketInvalid;
+    if ((mac[1] & 0xc7) || (mac[22] & 15) || memcmp(mac + 16, bssid, sizeof(bssid)) ||
+        (header == 26 && (mac[24] & 0x80))) return WfPacketFiltered;
+    const unsigned char *body = mac + header + pad;
+    unsigned bodyBytes = length - header - pad - fcs;
+    if (mac[0] == 0xd0) {
+        if (memcmp(body, action, sizeof(action)) || (body[6] != 0 && body[6] != 3))
+            return WfPacketFiltered;
+        return WfPacketAction;
+    }
+    if (mac[0] != 8 && mac[0] != 0x88) return WfPacketFiltered;
+    if (memcmp(body, snap, sizeof(snap)) || body[14] != 0x86 || body[15] != 0xdd)
+        return WfPacketFiltered;
+    if (bodyBytes < 56 || (body[16] >> 4) != 6 ||
+        (((unsigned)body[20] << 8) | body[21]) != bodyBytes - 56) return WfPacketInvalid;
+    return WfPacketData;
+}
+
+// Intel multi-queue V3 layout, followed by the 802.11 frame.
+static inline WF_PACKET_KIND WfDecodeAwdlRx(const unsigned char *p, size_t bytes, WF_PACKET *out)
+{
     if (!out) return WfPacketInvalid;
     memset(out, 0, sizeof(*out));
     if (!p || bytes < 72 || bytes > 4096) return WfPacketInvalid;
@@ -41,25 +65,11 @@ static inline WF_PACKET_KIND WfDecodeAwdlRx(const unsigned char *p, size_t bytes
     unsigned fcs = (d[2] & 0xf0u) >> 3;
     if (fcs && fcs != 4) return WfPacketFiltered;
     const unsigned char *mac = d + 64;
+    WF_PACKET_KIND kind = WfClassifyAwdl(mac, length, pad, fcs);
+    if (kind != WfPacketData && kind != WfPacketAction) return kind;
     unsigned header = mac[0] == 0x88 ? 26u : 24u;
-    if (length < header + pad + fcs + 16 || length - pad - fcs > WF_MPDU_MAX)
-        return WfPacketInvalid;
-    if ((mac[1] & 0xc7) || (mac[22] & 15) || memcmp(mac + 16, bssid, sizeof(bssid)) ||
-        (header == 26 && (mac[24] & 0x80))) return WfPacketFiltered;
     const unsigned char *body = mac + header + pad;
     unsigned bodyBytes = length - header - pad - fcs;
-    WF_PACKET_KIND kind;
-    if (mac[0] == 0xd0) {
-        if (memcmp(body, action, sizeof(action)) || (body[6] != 0 && body[6] != 3))
-            return WfPacketFiltered;
-        kind = WfPacketAction;
-    } else if (mac[0] == 8 || mac[0] == 0x88) {
-        if (memcmp(body, snap, sizeof(snap)) || body[14] != 0x86 || body[15] != 0xdd)
-            return WfPacketFiltered;
-        if (bodyBytes < 56 || (body[16] >> 4) != 6 ||
-            (((unsigned)body[20] << 8) | body[21]) != bodyBytes - 56) return WfPacketInvalid;
-        kind = WfPacketData;
-    } else return WfPacketFiltered;
 
     unsigned energy = d[40];
     if (!energy || (d[41] && d[41] < energy)) energy = d[41];

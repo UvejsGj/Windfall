@@ -45,15 +45,15 @@ if ($LASTEXITCODE -or (Get-NormalizedHash $helper) -ne 'C48BF1FD742FAEFB62579B2E
     throw 'Unexpected simulation entry point. Stopping before compilation.'
 }
 $modules = (New-Item -ItemType Directory -Path "$bin/sim").FullName
-foreach ($module in 'firmware.rs','mod.rs','tests.rs','decoder.rs','packet-host.c') {
+foreach ($module in 'firmware.rs','mod.rs','tests.rs','decoder.rs','transmit.rs','packet-host.c') {
     Copy-Item -LiteralPath "$PSScriptRoot/sim/$module" -Destination $modules
 }
-foreach ($header in 'packet.h','probe.h') {
+foreach ($header in 'packet.h','probe.h','transmit.h') {
     Copy-Item -LiteralPath "$PSScriptRoot/$header" -Destination $modules
 }
 # Only the staged simulator compiles the host shim. Reuse the locked cc package.
 git -C $root -c core.autocrlf=false apply --no-index "$PSScriptRoot/sim/decoder.patch"
-if ($LASTEXITCODE) { throw 'Failed to prepare the offline receive decoder.' }
+if ($LASTEXITCODE) { throw 'Failed to prepare the offline packet codecs.' }
 $target = if ($env:CARGO_TARGET_DIR) {
     [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $PWD.Path)
 } else {

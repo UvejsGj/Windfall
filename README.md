@@ -9,7 +9,7 @@
 
 Already have a Windows AirDrop provider? [Check your setup](docs/windows-awdl.md#check-first) without starting a service or switching Wi-Fi. We haven't verified a provider for the AX211 that works with the existing Windows trust settings.
 
-Two simulated radios on one PC completed [50 consecutive round trips](docs/ax211-simulation.md#receive-decoder-verification-on-windows-x64) using the new receive decoder. Every returned file matched. An earlier simulator also handled a 1 GiB file. Real transfers through the AX211 still need hardware testing.
+Two simulated radios on one PC completed [50 consecutive round trips](docs/ax211-simulation.md#transmit-and-receive-verification-on-windows-x64) using the new send and receive code. Files up to 100 MiB came back intact. An earlier simulator also handled a 1 GiB file. Real transfers through the AX211 still need hardware testing.
 
 ## Want to send a file today?
 

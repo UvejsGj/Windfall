@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Software-only RadioPhy backend with synthetic RX notifications.
+//! Software-only RadioPhy backend with TX plans and synthetic RX notifications.
 //! The queues model ownership, not hardware DMA layout.
 mod decoder;
 mod firmware;
 #[cfg(test)]
 mod tests;
+mod transmit;
 
 use awdl_core::{AWDL_CHANNEL, frame::min_mac_header_len};
 use firmware::Firmware;
@@ -19,15 +20,24 @@ const MAX_FRAME: usize = 2346;
 pub const LOCAL: [u8; 6] = [2, 5, 4, 3, 2, 1];
 pub const PEER: [u8; 6] = [2, 6, 7, 8, 9, 1];
 
+// A simulated completion carries the full submission number. Only its low
+// byte is packed into the command. A wrapped index alone cannot free a slot.
+struct Pending {
+    ticket: u64,
+    frame: RxFrame,
+}
+
 struct Port {
     firmware: Firmware,
-    tx: VecDeque<RxFrame>,
+    tx: VecDeque<Pending>,
     rx: VecDeque<RxFrame>,
     channel: u8,
     width: ChannelWidth,
     missed: u64,
     rssi: bool,
     submitted: u64,
+    cancelled: u64,
+    failed: u64,
     received: u64,
     filtered: u64,
     busy: u64,
@@ -44,6 +54,8 @@ impl Port {
             missed: 0,
             rssi: true,
             submitted: 0,
+            cancelled: 0,
+            failed: 0,
             received: 0,
             filtered: 0,
             busy: 0,
@@ -70,18 +82,33 @@ impl Link {
         // Both directions belong to the same session. Nothing queued before
         // a disconnect may surface in a later transfer.
         for port in &mut self.ports {
+            port.cancelled += port.tx.len() as u64;
             port.tx.clear();
             port.rx.clear();
         }
     }
 
-    fn pump(&mut self, sender: usize) {
+    fn complete(&mut self, sender: usize, ticket: u64, delivered: bool) -> bool {
         let receiver = 1 - sender;
-        while self.ports[receiver].rx.len() < DEPTH {
-            let Some(frame) = self.ports[sender].tx.pop_front() else {
+        if self.ports[sender].tx.front().map(|p| p.ticket) != Some(ticket)
+            || (delivered && self.ports[receiver].rx.len() == DEPTH)
+        {
+            return false;
+        }
+        let pending = self.ports[sender].tx.pop_front().unwrap();
+        if delivered {
+            self.ports[receiver].rx.push_back(pending.frame);
+        } else {
+            self.ports[sender].failed += 1;
+        }
+        true
+    }
+
+    fn pump(&mut self, sender: usize) {
+        while let Some(pending) = self.ports[sender].tx.front() {
+            if !self.complete(sender, pending.ticket, true) {
                 break;
-            };
-            self.ports[receiver].rx.push_back(frame);
+            }
         }
     }
 }
@@ -126,6 +153,14 @@ impl SimRadio {
         let link = self.link.lock().map_err(|_| PhyError::NotReady)?;
         link.check()?;
         Ok(link)
+    }
+
+    fn prepare(&self, frame: &[u8], channel: u8, index: u8) -> Result<Vec<u8>, PhyError> {
+        #[cfg(test)]
+        if self.raw {
+            return Ok(frame.to_vec());
+        }
+        transmit::prepare(frame, &self.address, channel, index)
     }
 
     // Radio contract tests intentionally submit non-AWDL frames.
@@ -227,19 +262,26 @@ impl RadioPhy for SimRadio {
             link.ports[self.side].busy += 1;
             return Err(PhyError::Busy);
         }
+        // Only accepted submissions consume a command index or a clock tick.
+        let ticket = link.ports[self.side].submitted;
+        let next = ticket.checked_add(1).ok_or(PhyError::NotReady)?;
+        let payload = self.prepare(frame, channel, ticket as u8)?;
         let host_us = link.clock_us;
         link.clock_us = host_us.saturating_add(1);
         let rssi_dbm = if link.ports[peer].rssi { -40 } else { 0 };
         let port = &mut link.ports[self.side];
-        port.tx.push_back(RxFrame {
-            payload: frame.to_vec(),
-            tsf_us: host_us as u32,
-            host_us,
-            rssi_dbm,
-            channel,
-            rx_rate: None,
+        port.tx.push_back(Pending {
+            ticket,
+            frame: RxFrame {
+                payload,
+                tsf_us: host_us as u32,
+                host_us,
+                rssi_dbm,
+                channel,
+                rx_rate: None,
+            },
         });
-        port.submitted += 1;
+        port.submitted = next;
         link.pump(self.side);
         Ok(())
     }
@@ -268,7 +310,7 @@ impl RadioPhy for SimRadio {
         let link = self.active().ok()?;
         let port = &link.ports[self.side];
         Some(format!(
-            "AX211 simulation tx={} rx={} busy={} pending={}/{} channel={}/{:?} missed={} filtered={}",
+            "AX211 simulation tx={} rx={} busy={} pending={}/{} channel={}/{:?} missed={} filtered={} cancelled={} failed={}",
             port.submitted,
             port.received,
             port.busy,
@@ -277,7 +319,9 @@ impl RadioPhy for SimRadio {
             port.channel,
             port.width,
             port.missed,
-            port.filtered
+            port.filtered,
+            port.cancelled,
+            port.failed
         ))
     }
 }

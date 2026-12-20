@@ -22,15 +22,15 @@ We made a [test-signed copy of the identity probe](../../docs/ax211.md#offline-l
 It can only read the chip identity. Windows does not trust the test certificate.
 There is nothing to install. Keep Secure Boot on.
 
-Windfall now uses the [receive decoder](../../docs/ax211.md#offline-receive-decoder)
-during simulated AirDrop transfers. We also tested how it handles a queue
-of packets after startup, including duplicate and damaged entries.
-It has no connection to the physical card yet.
+Windfall now prepares outgoing packets and reads incoming ones during
+[simulated AirDrop transfers](../../docs/ax211-simulation.md#transmit-and-receive-verification-on-windows-x64).
+The tests cover full queues, retries and late replies after sleep.
+The software still runs entirely in memory.
 
 ## What works in the simulator
 
-Two virtual radios on one PC completed [50 consecutive round trips](../../docs/ax211-simulation.md#receive-decoder-verification-on-windows-x64)
-with the new receive decoder. Every file came back intact.
+Two virtual radios on one PC completed 50 consecutive round trips
+and separate tests with 10, 50 and 100 MiB files. Every file came back intact.
 The earlier simulator also handled a 1 GiB file.
 When we interrupted a transfer, Windfall removed the partial copy.
 These results don't predict real Wi-Fi speed.

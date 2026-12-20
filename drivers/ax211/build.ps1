@@ -47,9 +47,9 @@ if ($LASTEXITCODE) { throw 'Image inspection failed.' }
 
 if ($BuildReceiveDriver) {
     $rx = (New-Item -ItemType Directory -Path "$bin\receive-lab" -Force).FullName
-    # Compile and analyze separately. Do not include the decoder in a driver.
+    # Analyze packet code separately. Neither driver links these functions.
     & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\packet-kernel.c" "/Fo$rx\packet-kernel.obj"
-    if ($LASTEXITCODE) { throw 'Receive decoder analysis failed.' }
+    if ($LASTEXITCODE) { throw 'Offline packet analysis failed.' }
     & "$tools\cl.exe" @common @kernel /DWF_AX211_RX=1 /c "$PSScriptRoot\driver.c" "/Fo$rx\receive.obj"
     if ($LASTEXITCODE) { throw 'Receive driver compilation failed.' }
     & "$tools\link.exe" @driverFlags "/out:$rx\WindfallAx211Rx.sys" "/map:$rx\receive.map" "$rx\receive.obj" "$bin\common-buffer.obj" @driverLibs

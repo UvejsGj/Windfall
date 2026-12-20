@@ -64,7 +64,14 @@ test harness. The Windows app's normal consent behavior is unchanged.
   `Busy` before accepting the frame. Processing a receive frees capacity.
   Stopping either end clears both directions. The model uses owned buffers
   and a shared lock. It performs no DMA or kernel calls to a radio driver.
-- Both transfer modes use channel 6 at 20 MHz. Every received frame goes
+- Both transfer modes use channel 6 at 20 MHz. Before sending, the
+  [transmit planner](ax211.md#offline-transmit-commands) prepares one
+  command per frame. Rust checks and rebuilds the frame from its three
+  spans. Full queues and invalid frames consume no command index. A delayed
+  completion with a reused index cannot release another pending frame.
+  The simulator can model local failure or cancellation. Delivery to the
+  virtual receive queue does not prove a peer accepted a file.
+- Every received frame goes
   through the [C decoder](../drivers/ax211/packet.h) before delivery to
   the AWDL engine. The [Rust adapter](../drivers/ax211/sim/decoder.rs)
   creates a synthetic Intel descriptor, QoS padding and dummy FCS bytes.
@@ -95,6 +102,21 @@ handling and a separate return connection from an independent Rust peer.
 Each round checks the file count, names, total bytes and both SHA-256
 digests. The larger suites also force a disconnect after 1 MiB and a
 missing final response. Both must report failure and allow rediscovery.
+
+### Transmit and receive verification on Windows x64
+
+All 19 Rust tests passed, including malformed sender and payload checks,
+queue saturation, retry, command index wraparound, sleep and stale
+completions. The C host suite passed 229,953 checks in both the regular
+and AddressSanitizer builds. It tests all 256 command indices and the
+maximum frame length. The driver builds exclude both packet codecs.
+
+With both codecs active, the 50-round run returned every pair with
+matching SHA-256 hashes. The per-round timers totaled 28.87 seconds and
+the longest round took 0.74 seconds. The separate 10, 50 and 100 MiB
+round trips also matched. The harness detected both forced disconnects,
+cleaned up a partial file, rediscovered the peer and respected a decline.
+These times measure the local PC only.
 
 ### Receive decoder verification on Windows x64
 

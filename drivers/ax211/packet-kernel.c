@@ -2,6 +2,14 @@
 // No WDF entry point and no device access. Neither driver links this object.
 #include <ntddk.h>
 #include "rx-snapshot.h"
+#include "transmit.h"
+
+WF_PACKET_KIND WfPlanOfflineTx(const unsigned char *frame, size_t length,
+                              const unsigned char sender[6], unsigned channel,
+                              unsigned index, WF_TX_PLAN *plan)
+{
+    return WfPrepareAwdlTx(frame, length, sender, channel, index, plan);
+}
 
 WF_PACKET_KIND WfDecodeOfflinePacket(const unsigned char *bytes, size_t length, WF_PACKET *result)
 {

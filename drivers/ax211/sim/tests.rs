@@ -203,17 +203,100 @@ fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let good = awdl_data();
     for (offset, bit) in [(1, 0x40), (16, 1), (24, 1)] {
-        let mut bad = good.clone();
-        bad[offset] ^= bit;
-        a.tx(&bad, RATE).unwrap();
+        a.tx(&good, RATE).unwrap();
+        // Simulate damage in transit, after the TX command was checked.
+        b.active().unwrap().ports[1].rx[0].payload[offset] ^= bit;
         assert!(b.rx().unwrap().is_none());
     }
-    let mut malformed = good.clone();
-    malformed.pop();
-    a.tx(&malformed, RATE).unwrap();
+    a.tx(&good, RATE).unwrap();
+    b.active().unwrap().ports[1].rx[0].payload.pop();
     assert!(matches!(b.rx(), Err(PhyError::InvalidFrame(_))));
     a.tx(&good, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, good);
     assert!(b.rx().unwrap().is_none());
     assert_eq!(b.active().unwrap().ports[1].filtered, 3);
+}
+
+#[test]
+fn invalid_transmit_never_claims_a_slot_or_reaches_the_peer() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    for (offset, bit) in [(1, 0x40), (10, 2), (16, 1), (24, 1), (44, 1)] {
+        let mut invalid = awdl_data();
+        invalid[offset] ^= bit;
+        assert!(matches!(
+            a.tx(&invalid, RATE),
+            Err(PhyError::InvalidFrame(_))
+        ));
+    }
+    assert!(b.rx().unwrap().is_none());
+    assert_eq!(a.active().unwrap().ports[0].submitted, 0);
+    assert_eq!(a.active().unwrap().clock_us, 0);
+    a.tx(&awdl_data(), RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, awdl_data());
+}
+
+#[test]
+fn old_or_failed_completion_cannot_deliver_a_newer_frame() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    // Saturate both queues, then cancel all outstanding work at sleep.
+    for _ in 0..2 * DEPTH {
+        a.tx(&good, RATE).unwrap();
+    }
+    let old = {
+        let mut link = a.active().unwrap();
+        let ticket = link.ports[0].tx.front().unwrap().ticket;
+        link.stop(0);
+        assert_eq!(link.ports[0].cancelled, DEPTH as u64);
+        assert!(!link.complete(0, ticket, true));
+        link.ports[0].firmware.boot().unwrap();
+        ticket
+    };
+    assert!(b.rx().unwrap().is_none());
+    for _ in 0..DEPTH + 2 {
+        a.tx(&good, RATE).unwrap();
+    }
+    {
+        let mut link = a.active().unwrap();
+        let new = link.ports[0].tx.front().unwrap().ticket;
+        assert_eq!(new, old + 256);
+        assert!(!link.complete(0, old, false));
+        assert!(!link.complete(0, new + 1, false));
+        assert!(!link.complete(0, new, true)); // receiver still full
+        assert!(link.complete(0, new, false));
+        assert!(!link.complete(0, new, false));
+        assert_eq!(link.ports[0].failed, 1);
+        assert_eq!(link.ports[0].tx.len(), 1);
+    }
+    for _ in 0..DEPTH + 1 {
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    }
+    assert!(b.rx().unwrap().is_none());
+    assert!(a.active().unwrap().ports[0].tx.is_empty());
+}
+
+#[test]
+fn command_wrap_and_full_queue_retry_preserve_frame_order() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    for cycle in 0..3 {
+        let base = cycle * (2 * DEPTH + 1);
+        let mut bytes = awdl_data();
+        for n in base..base + 2 * DEPTH {
+            bytes[34..36].copy_from_slice(&(n as u16).to_le_bytes());
+            a.tx(&bytes, RATE).unwrap();
+        }
+        let retry = base + 2 * DEPTH;
+        bytes[34..36].copy_from_slice(&(retry as u16).to_le_bytes());
+        assert!(matches!(a.tx(&bytes, RATE), Err(PhyError::Busy)));
+        assert_eq!(a.active().unwrap().ports[0].submitted, retry as u64);
+        for n in base..=retry {
+            let frame = b.rx().unwrap().unwrap().payload;
+            assert_eq!(frame[34..36], (n as u16).to_le_bytes());
+            if n == base {
+                a.tx(&bytes, RATE).unwrap();
+                bytes.fill(0);
+            }
+        }
+        assert!(b.rx().unwrap().is_none());
+    }
 }
