@@ -19,6 +19,7 @@ unsafe extern "C" {
         bytes: usize,
     ) -> u32;
     fn WfSimStop(state: *mut c_void);
+    fn WfSimPoll(state: *mut c_void, epoch: u64, now_ms: u64) -> i32;
     fn WfSimDestroy(state: *mut c_void);
 }
 
@@ -100,6 +101,11 @@ impl Session {
         // SAFETY: stopping is idempotent and retains the allocation.
         unsafe { WfSimStop(self.ptr.as_ptr()) };
         self.epoch = 0;
+    }
+
+    pub(super) fn poll(&mut self, now_ms: u64) -> bool {
+        // SAFETY: the allocation remains live under the link mutex.
+        unsafe { WfSimPoll(self.ptr.as_ptr(), self.epoch, now_ms) == 1 }
     }
 }
 

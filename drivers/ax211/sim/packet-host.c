@@ -42,6 +42,11 @@ int WfSimConfigure(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *reply, s
     return WfLifeConfigure(l, epoch, 1, reply, bytes);
 }
 
+int WfSimPoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
+{
+    return WfLifePoll(l, epoch, nowMs);
+}
+
 void WfSimStop(WF_LIFE *l)
 {
     if (!l->session) return;

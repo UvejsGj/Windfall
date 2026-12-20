@@ -158,7 +158,32 @@ static inline int WfLifeConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int phyAccepte
         WfLifeDrain(l);
         return 0;
     }
+    l->queue.waiting = 0;
     return WfLifePacketReady(l);
+}
+
+// Passive, caller-driven watchdog in monotonic milliseconds. No timer,
+// reset or automatic resend. The budget is a simulator policy. The first
+// observation starts the clock. Only actual progress restarts the budget.
+#define WF_PACKET_WAIT_MS 5000u
+static inline int WfLifePoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
+{
+    if (!WfLifePacketReady(l) || !epoch || l->epoch != epoch || !l->queue.phase) return 0;
+    WF_QUEUE *q = &l->queue;
+    if (nowMs < q->lastPoll) {
+        WfLifeDrain(l);
+        return 0;
+    }
+    q->lastPoll = nowMs;
+    if (q->phase == WfQueueReady && !l->pending) return 1;
+    if (!q->waiting) {
+        q->waiting = 1;
+        q->waitingSince = nowMs;
+    } else if (nowMs - q->waitingSince >= WF_PACKET_WAIT_MS) {
+        WfLifeDrain(l);
+        return 0;
+    }
+    return 1;
 }
 
 static inline int WfLifeCurrent(WF_LIFE *l, WF_PACKET_ID epoch)
@@ -205,6 +230,7 @@ static inline WF_TX_RESULT WfLifeComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PAC
     }
     WfTxClear(l->tx, WfTxSlot(WfQueuePosition(&l->queue, ticket)));
     --l->pending;
+    l->queue.waiting = 0;
     return result;
 }
 

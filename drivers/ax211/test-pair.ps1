@@ -32,6 +32,9 @@ function Test-OfflinePair {
     if (!$Expected -and $result -notcontains 'Firmware advertises the reset handshake. No reset issued.') {
         throw 'Missing reset capability in the pinned image.'
     }
+    if (!$Expected -and $result -notcontains 'Offline packet formats match the simulator. No radio commands sent.') {
+        throw 'Missing channel, queue, transmit or receive format check.'
+    }
     if (!$Expected -and $result -notcontains 'Offline copy verified: 13944 loader bytes and 58 runtime sections.') {
         throw 'Startup copy was not verified.'
     }

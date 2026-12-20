@@ -16,6 +16,10 @@ WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender
 _IRQL_requires_(PASSIVE_LEVEL)
 int WfLifecycleConfigure(WDFDEVICE device, WF_PACKET_ID epoch, int phyAccepted,
                          const unsigned char *reply, size_t bytes);
+// Call periodically from the passive owner. A zero result invalidates the
+// caller's session. Use a new open/configure sequence before submitting.
+_IRQL_requires_(PASSIVE_LEVEL)
+int WfLifecyclePoll(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID nowMs);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,

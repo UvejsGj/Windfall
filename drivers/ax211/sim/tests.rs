@@ -239,6 +239,47 @@ fn invalid_receive_length_releases_a_page_but_duplicate_ownership_stops_the_link
 }
 
 #[test]
+fn lost_completion_expires_and_cannot_cross_a_new_session() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    {
+        let mut link = a.active().unwrap();
+        let port = &mut link.ports[0];
+        // Admit the command but deliberately lose the simulated reply.
+        transmit::prepare(&mut port.session, &good, 6, 0).unwrap();
+        port.submitted = 1;
+        link.poll(0).unwrap();
+        link.poll(4999).unwrap();
+        assert!(matches!(link.poll(5000), Err(PhyError::NotReady)));
+        assert!(!link.ports[0].session.complete(0, true));
+        link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+        assert!(!link.ports[0].session.complete(0, true));
+    }
+    assert!(b.rx().unwrap().is_none());
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}
+
+#[test]
+fn full_receiver_defers_the_watchdog_until_capacity_returns() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    for _ in 0..=DEPTH {
+        a.tx(&good, RATE).unwrap();
+    }
+    {
+        let mut link = a.active().unwrap();
+        link.poll(0).unwrap();
+        link.poll(60000).unwrap();
+    }
+    for _ in 0..=DEPTH {
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    }
+    a.active().unwrap().poll(60001).unwrap();
+}
+
+#[test]
 fn invalid_transmit_never_claims_a_slot_or_reaches_the_peer() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     for (offset, bit) in [(1, 0x40), (10, 2), (16, 1), (24, 1), (44, 1)] {

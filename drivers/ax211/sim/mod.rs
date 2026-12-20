@@ -77,9 +77,23 @@ impl Port {
 struct Link {
     ports: [Port; 2],
     clock_us: u64,
+    started: std::time::Instant,
 }
 
 impl Link {
+    fn poll(&mut self, now_ms: u64) -> Result<(), PhyError> {
+        self.check()?;
+        for side in 0..2 {
+            // A deliberately full peer is normal flow control. The simulation
+            // withholds completions until that peer consumes a receive page.
+            if self.ports[1 - side].rx.len() < DEPTH && !self.ports[side].session.poll(now_ms) {
+                self.stop(side);
+                return Err(PhyError::NotReady);
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), PhyError> {
         if self
             .ports
@@ -170,6 +184,7 @@ impl SimRadio {
         let mut link = Link {
             ports: [Port::new()?, Port::new()?],
             clock_us: 0,
+            started: std::time::Instant::now(),
         };
         for port in &mut link.ports {
             port.firmware.boot()?;
@@ -248,7 +263,9 @@ impl RadioPhy for SimRadio {
     }
 
     fn health_check(&mut self) -> Result<(), PhyError> {
-        self.active().map(drop)
+        let mut link = self.active()?;
+        let now_ms = link.started.elapsed().as_millis() as u64;
+        link.poll(now_ms)
     }
 
     fn mac_addr(&self) -> [u8; 6] {

@@ -18,6 +18,8 @@ typedef struct {
     WF_QUEUE_PHASE phase;
     unsigned id, initial;
     WF_PACKET_ID first;
+    WF_PACKET_ID waitingSince, lastPoll;
+    int waiting;
 } WF_QUEUE;
 
 static inline int WfQueuePlan(unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan)

@@ -221,6 +221,16 @@ int WfLifecycleConfigure(WDFDEVICE device, WF_PACKET_ID epoch, int phyAccepted,
 }
 
 _Use_decl_annotations_
+int WfLifecyclePoll(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    int healthy = WfLifePoll(o->packetAccess ? &o->life : NULL, epoch, nowMs);
+    WdfWaitLockRelease(o->packetLock);
+    return healthy;
+}
+
+_Use_decl_annotations_
 WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,
                             WF_PACKET_ID *ticket, WF_TX_PLAN *plan)

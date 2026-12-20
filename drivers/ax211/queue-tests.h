@@ -172,6 +172,33 @@ static int QueueTests(void)
     id = TestOpen(l, lifeSender);
     l->rx->next = ~0ULL;
     CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketClosed && !l->queue.phase);
+    // No configuration reply. A late response cannot open a replacement.
+    id = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    CHECK(WfLifePoll(l, id, 12) && WfLifePoll(l, id, 5011));
+    CHECK(!WfLifePoll(l, id, 5012) && !l->queue.phase);
+    CHECK(!WfLifeConfigure(l, id, 1, reply, 8));
+    id = TestOpen(l, lifeSender);
+    CHECK(!WfLifePoll(l, id - 1, ~0ULL));
+    CHECK(WfLifePoll(l, id, 0) && WfLifePoll(l, id, 100000));
+    CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketPosted);
+    CHECK(WfLifePoll(l, id, 200000)); // idle posted receive is healthy
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &ticket, &tx) == WfPacketData);
+    CHECK(WfLifePoll(l, id, 200001));
+    WF_PACKET_ID second;
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &second, &tx) == WfPacketData);
+    CHECK(!TestRetire(l, id, second));
+    CHECK(WfLifePoll(l, id, 205000));
+    CHECK(!WfLifePoll(l, id, 205001) && !TestRetire(l, id, ticket));
+    CHECK(!memcmp(l->tx, &empty, sizeof(empty)) && !memcmp(l->rx, &emptyRx, sizeof(emptyRx)));
+    id = TestOpen(l, lifeSender);
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &ticket, &tx) == WfPacketData);
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &second, &tx) == WfPacketData);
+    CHECK(WfLifePoll(l, id, 1) && WfLifePoll(l, id, 5000));
+    CHECK(TestRetire(l, id, ticket));
+    CHECK(WfLifePoll(l, id, 5001) && WfLifePoll(l, id, 10000));
+    CHECK(TestRetire(l, id, second) && WfLifePoll(l, id, ~0ULL));
+    CHECK(!WfLifePoll(l, id, 0) && !l->queue.phase);
+    puts("PASS: timeout, late acknowledgement, restart and clock rollback.");
     puts("PASS: private TX and RX windows, 4224 receive pages and ownership faults.");
     puts("PASS: software PHY, scheduler, command versions and single-frame TX responses.");
     return 0;

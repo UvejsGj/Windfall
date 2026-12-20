@@ -27,15 +27,16 @@ It waits for startup to finish before accepting files. When the simulated
 card goes to sleep, Windfall clears queued packets and ignores late replies
 from the previous session.
 
-Windfall also checks the simulated card's channel and send queue before
-the first transfer. It can tell a failed send from a successful one and
-reject replies for the wrong packet. This still runs entirely in memory.
+Windfall checks the simulated card's channel and send queue before the
+first transfer. If a reply goes missing, a timeout clears both queues.
+Windfall leaves the choice to retry with the sender. This still runs
+entirely in memory.
 
 ## What works in the simulator
 
 Two virtual radios on one PC completed 50 consecutive round trips
 and separate tests with 10, 50 and 100 MiB files. Every file came back intact.
-The earlier simulator also handled a 1 GiB file.
+The new packet queues also passed a separate test with 500 MiB and 1 GiB files.
 When we interrupted a transfer, Windfall removed the partial copy.
 These results don't predict real Wi-Fi speed.
 

@@ -114,20 +114,34 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 20 Rust tests passed, including malformed sender and payload checks,
+All 22 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
-completions. The C host suite passed 341,792 checks in both the regular
+completions. The C host suite passed 341,813 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
-The two SYS files exclude them.
+The two SYS files exclude them. A health check polls for missing replies
+unless the simulator is deliberately holding completions for a full peer.
+Tests advance a virtual clock through a missing reply, then restart both
+sessions and reject the old completion before sending a fresh frame.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 28.51 seconds and the longest round took
+The per-round timers totaled 26.55 seconds and the longest round took
 0.72 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
+
+The [packet ring build](https://github.com/UvejsGj/Windfall/commit/d9e84feda9f18c6430f0b336027dc031ce5b5c24)
+also passed the following stress run before the timeout change. Each
+round included a 200,001-byte companion file. Both hashes matched after
+each return. The timer includes test data generation and local processing.
+
+| Random file | Simulated round trip |
+| --- | ---: |
+| 100 MiB | 12.53 s |
+| 500 MiB | 65.44 s |
+| 1 GiB | 133.46 s |
 
 ### Receive decoder verification on Windows x64
 
