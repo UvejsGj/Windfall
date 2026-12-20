@@ -48,11 +48,11 @@ card is disconnected, leave the Intel driver installed.
 
 ## Keep a recovery copy
 
-If you already have a backup, compare its version with the one shown by
-`WindfallAx211Check.exe --driver-info`. Windows updates can change it.
-The [backup tool](../../docs/ax211.md#local-driver-backup) makes a new
-ZIP without replacing an existing one. Keep it local. It doesn't contain
-your Wi-Fi passwords or install anything.
+After a Windows update, use the [backup tool](../../docs/ax211.md#local-driver-backup)
+with `-VerifyOnly` to compare your saved ZIP with the installed Intel driver.
+It checks the files without extracting them or changing your backup.
+If the driver version changed, make a new backup and keep the old one.
+Keep both local. They contain no Wi-Fi passwords.
 
 ## What the offline check tells you
 

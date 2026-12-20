@@ -4,6 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $OutputDirectory,
+    [switch] $VerifyOnly,
     [string] $Checker = "$PSScriptRoot/bin/WindfallAx211Check.exe",
     [string] $SignTool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
 )
@@ -32,7 +33,12 @@ $info = Read-IntelPackage
 $version = $info.version
 $name = "Windfall-AX211-recovery-$version"
 $zip = Join-Path $destination.FullName "$name.zip"
-if (Test-Path -LiteralPath $zip) { throw "Already exists. Keeping $zip" }
+if ($VerifyOnly) {
+    $backup = Get-Item -LiteralPath $zip
+    if ($backup.PSIsContainer -or ($backup.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a local recovery ZIP file.'
+    }
+} elseif (Test-Path -LiteralPath $zip) { throw "Already exists. Keeping $zip" }
 $installed = Join-Path "$env:windir\INF" $info.inf
 $hash = (Get-FileHash -LiteralPath $installed).Hash
 $store = "$env:windir\System32\DriverStore\FileRepository"
@@ -80,6 +86,47 @@ the package, use the PC manufacturer's support channel.
 This is a verified copy of the base driver package. Recovery has not been
 tested. It cannot undo changes to other software or Windows settings.
 "@
+$manifest = ($files | ForEach-Object { "$($digests[$_.Name])  Intel/$($_.Name)" }) -join [Environment]::NewLine
+$notes = @{'README.txt'=$instructions; 'SHA256.txt'=$manifest}
+
+function Test-IntelArchive([IO.Stream] $Stream) {
+    $Stream.Position = 0
+    $archive = [IO.Compression.ZipArchive]::new($Stream, 'Read', $true)
+    try {
+        if ($archive.Entries.Count -ne $files.Count + $notes.Count) { throw 'Unexpected archive entry count.' }
+        foreach ($file in $files) {
+            $member = $archive.GetEntry("Intel/$($file.Name)")
+            if (!$member -or $member.Length -ne $file.Length) { throw "Missing or wrong-sized file: $($file.Name)" }
+            $entry = $member.Open()
+            try { $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($entry)) }
+            finally { $entry.Dispose() }
+            if ($actual -ne $digests[$file.Name]) { throw "Archive mismatch for $($file.Name)." }
+        }
+        foreach ($item in $notes.GetEnumerator()) {
+            $member = $archive.GetEntry($item.Key)
+            if (!$member -or $member.Length -gt 16384) { throw "Missing or oversized $($item.Key)." }
+            $reader = [IO.StreamReader]::new($member.Open())
+            try { $value = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $expected = $item.Value + [Environment]::NewLine
+            if ($value.Replace("`r`n","`n") -cne $expected.Replace("`r`n","`n")) {
+                throw "Archive mismatch for $($item.Key)."
+            }
+        }
+    } finally { $archive.Dispose() }
+    $current = Read-IntelPackage
+    if ($current.version -ne $version -or $current.inf -ne $info.inf -or
+        (Get-FileHash -LiteralPath $installed).Hash -ne $hash) {
+        throw 'Installed driver changed during verification.'
+    }
+}
+
+if ($VerifyOnly) {
+    $stream = [IO.File]::OpenRead($zip)
+    try { Test-IntelArchive $stream } finally { $stream.Dispose() }
+    Write-Output "PASS: $($files.Count) signed package files match the installed Intel $version package. Recovery ZIP unchanged."
+    return
+}
+
 $partial = Join-Path $destination.FullName ([IO.Path]::GetRandomFileName())
 $stream = [IO.File]::Open($partial, 'CreateNew', 'ReadWrite', 'None')
 try {
@@ -90,29 +137,13 @@ try {
                 [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                     $archive, $file.FullName, "Intel/$($file.Name)", 'Fastest')
             }
-            $manifest = ($files | ForEach-Object { "$($digests[$_.Name])  Intel/$($_.Name)" }) -join [Environment]::NewLine
-            foreach ($item in @{'README.txt'=$instructions; 'SHA256.txt'=$manifest}.GetEnumerator()) {
+            foreach ($item in $notes.GetEnumerator()) {
                 $writer = [IO.StreamWriter]::new($archive.CreateEntry($item.Key).Open())
                 try { $writer.WriteLine($item.Value) } finally { $writer.Dispose() }
             }
         } finally { $archive.Dispose() }
 
-        $stream.Position = 0
-        $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
-        try {
-            if ($archive.Entries.Count -ne $files.Count + 2) { throw 'Incomplete archive.' }
-            foreach ($file in $files) {
-                $entry = $archive.GetEntry("Intel/$($file.Name)").Open()
-                try { $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($entry)) }
-                finally { $entry.Dispose() }
-                if ($actual -ne $digests[$file.Name]) { throw "Archive mismatch for $($file.Name)." }
-            }
-        } finally { $archive.Dispose() }
-        $current = Read-IntelPackage
-        if ($current.version -ne $version -or $current.inf -ne $info.inf -or
-            (Get-FileHash -LiteralPath $installed).Hash -ne $hash) {
-            throw 'Installed driver changed during backup.'
-        }
+        Test-IntelArchive $stream
     } finally { $stream.Dispose() }
     [IO.File]::Move($partial, $zip)
     Write-Output "Verified $($files.Count) package files in $zip"
