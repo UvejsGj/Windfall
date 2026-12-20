@@ -6,6 +6,7 @@
 
 #define WF_FW_API 89u
 #define WF_PNVM_SKUS 4u
+#define WF_SOF_TYPE 0x043u // Additional PNVM declaration, offline inspection only.
 
 typedef struct {
     const unsigned char *p;
@@ -101,6 +102,7 @@ typedef struct {
     unsigned int version;
     unsigned int sections;
     int hardwareMatch;
+    int declaresSof;
 } WF_PROFILE;
 
 typedef struct {
@@ -144,8 +146,14 @@ static inline int WfParsePnvm(const unsigned char *bytes, size_t length,
         switch (r.type) {
         case 58:
             if (r.length != 12 || profile->sections) return 0;
-            if ((WfDword(r.data) & 0xffffu) == image->mac && (WfDword(r.data) >> 16) == image->rf)
+            if ((WfDword(r.data) >> 16) != image->rf) return 0;
+            if ((WfDword(r.data) & 0xffffu) == image->mac) {
+                if (profile->hardwareMatch) return 0;
                 profile->hardwareMatch = 1;
+            } else if ((WfDword(r.data) & 0xffffu) == WF_SOF_TYPE) {
+                if (profile->declaresSof) return 0;
+                profile->declaresSof = 1;
+            } else return 0;
             break;
         case 62: // PNVM_VERSION
             if (r.length != 4 || profile->version || !WfDword(r.data)) return 0;
@@ -176,14 +184,20 @@ static inline int WfTypeMatch(const WF_REPORT *report, const WF_IMAGE *image)
 static inline const WF_PROFILE *WfFindProfile(const WF_REPORT *report, const WF_IMAGE *image,
                                             const WF_PNVM *pnvm, const unsigned sku[3])
 {
-    if (!WfTypeMatch(report, image) || image->api != WF_FW_API || !WfLayoutBytes(&image->layout) ||
+    // The SO image and a PNVM entry may cover different MAC revisions.
+    // A SOF match is evidence for this individual SKU only. Never use it as
+    // permission to start the controller or make the receive queue live.
+    int sof = WfValidReply(report, sizeof(*report)) &&
+        WfMacType(report->hardwareRevision) == WF_SOF_TYPE && WfRfType(report->rfId) == WF_RF_TYPE;
+    if (!image || image->mac != WF_MAC_TYPE || image->rf != WF_RF_TYPE ||
+        (!sof && !WfTypeMatch(report, image)) || image->api != WF_FW_API || !WfLayoutBytes(&image->layout) ||
         !pnvm || pnvm->count != WF_PNVM_SKUS || !sku || !(sku[0] | sku[1] | sku[2])) return NULL;
     const WF_PROFILE *match = NULL;
     for (unsigned i = 0; i < pnvm->count; ++i) {
         const WF_PROFILE *p = &pnvm->profiles[i];
         if (!WfProfileComplete(p)) return NULL;
         if (sku[0] != p->sku[0] || sku[1] != p->sku[1] || sku[2] != p->sku[2]) continue;
-        if (match) return NULL;
+        if (match || (sof && !p->declaresSof)) return NULL;
         match = p;
     }
     return match;

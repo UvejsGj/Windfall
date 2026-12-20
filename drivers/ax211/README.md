@@ -18,9 +18,13 @@ memory reserved and blocks another attempt in the same driver session.
 
 These tests simulate the card. The new code is separate from both
 driver builds. No Windfall driver has run on a physical AX211.
-The [first signing candidate](../../docs/ax211.md#identity-probe-signing-candidate)
-only reads the chip identity. It is unsigned and cannot transfer files.
-There's nothing to install for this step.
+We made a [test-signed copy of the identity probe](../../docs/ax211.md#offline-lab-package).
+It can only read the chip identity. Windows does not trust the test certificate.
+There is nothing to install. Keep Secure Boot on.
+
+The new [receive decoder](../../docs/ax211.md#offline-receive-decoder) can
+recognize sample AirDrop packets in memory. It has no connection to the
+physical card yet.
 
 ## What works in the simulator
 
@@ -62,7 +66,7 @@ checker cannot tell which one your PC needs. It never applies a profile
 or loads firmware. You don't need these files for the normal PC check.
 See the [development notes](../../docs/ax211.md) for commands and results.
 
-**Keep the manufacturer's driver installed.** The research driver is
-unsigned. Its setup template exists for offline validation. Replacing
+**Keep the manufacturer's driver installed.** The research driver
+has no Microsoft signature. Replacing
 Intel's driver would remove normal Wi-Fi on that card. Leave Secure Boot
 and driver signature enforcement enabled.

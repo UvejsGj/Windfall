@@ -20,6 +20,9 @@ function Test-OfflinePair {
     if (!$Expected -and !($result -like '*No profile selected*')) {
         throw 'Missing hardware limitation in checker output.'
     }
+    if (!$Expected -and $result -notcontains 'PNVM also lists MAC 043 / RF 10D in 4 of 4 profiles.') {
+        throw 'Unexpected SOF/GF calibration declarations.'
+    }
     if (!$Expected -and $result -notcontains 'Offline layout: 15 LMAC, 17 UMAC, 26 paging sections, 1685196 payload bytes.') {
         throw 'Unexpected section layout for the pinned image.'
     }

@@ -46,6 +46,11 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
     puts("Offline copy verified: 13944 loader bytes and 58 runtime sections.");
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);
+    unsigned sof = 0;
+    for (unsigned i = 0; i < profiles.count; ++i)
+        if (profiles.profiles[i].declaresSof) ++sof;
+    printf("PNVM also lists MAC %03X / RF %03X in %u of %u profiles.\n",
+           WF_SOF_TYPE, image.rf, sof, profiles.count);
     puts("Hardware unverified. No profile selected. No driver or radio access.");
     return 0;
 }
@@ -94,7 +99,10 @@ static int QueryDriver(DEVINST instance, BOOL receive)
     target.mac = WF_MAC_TYPE;
     target.rf = WF_RF_TYPE;
     if (!WfTypeMatch(&reply, &target)) {
-        puts("Controller or radio differs from the research target.");
+        if (WfMacType(reply.hardwareRevision) == WF_SOF_TYPE && WfRfType(reply.rfId) == WF_RF_TYPE)
+            puts("SOF/GF is an offline calibration candidate only. Hardware startup is blocked.");
+        printf("Stop. This build requires MAC %03X and RF %03X. Restore the Intel driver.\n",
+               WF_MAC_TYPE, WF_RF_TYPE);
         return 6;
     }
     puts("Chip types match. A confirmed SKU is still required.");

@@ -45,6 +45,7 @@ static void SimUnmap(unsigned char *base)
 }
 
 #include "rx-tests.h"
+#include "packet-tests.h"
 
 static int SessionTests(unsigned char *pci)
 {
@@ -204,6 +205,26 @@ static int FirmwareTests(const unsigned char *pci)
     CHECK(WfDecodeAlive(notification, sizeof(notification), image.aliveVersion, &alive));
     unsigned *sku = alive.sku;
     CHECK(WfFindProfile(&report, &image, &profiles, sku) == &profiles.profiles[2]);
+    // Additional hardware declarations must belong to this exact SKU.
+    WF_REPORT sof = {0};
+    CHECK(WfReport(pci, WF_PCI_BYTES, 0x430, 0x2010d000, &sof));
+    CHECK(!WfFindProfile(&sof, &image, &profiles, sku));
+    unsigned char dual[512] = {0};
+    size_t insert = 2 * (m / 4) + 40; // after the third SKU and its SO type
+    CHECK(m + 20 <= sizeof(dual));
+    memcpy(dual, pn, insert);
+    AddRecord(dual + insert, 58, 12, 0x010d0043u);
+    memcpy(dual + insert + 20, pn + insert, m - insert);
+    WF_PNVM extra = {0};
+    CHECK(WfParsePnvm(dual, m + 20, &image, &extra));
+    CHECK(WfFindProfile(&sof, &image, &extra, sku) == &extra.profiles[2]);
+    CHECK(!WfFindProfile(&sof, &image, &extra, extra.profiles[1].sku));
+    CHECK(!WfRxTarget(&sof) && !WfTypeMatch(&sof, &image));
+    dual[insert + 8] = 0x37; // duplicate SO declaration
+    CHECK(!WfParsePnvm(dual, m + 20, &image, &extra));
+    dual[insert + 8] = 0x43;
+    dual[insert + 10] ^= 1;
+    CHECK(!WfParsePnvm(dual, m + 20, &image, &extra));
     CHECK(!WfFindProfile(&report, &image, &profiles, NULL));
     sku[2] = 1;
     CHECK(!WfFindProfile(&report, &image, &profiles, sku));
@@ -300,6 +321,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(SessionTests(pci) == 0);
     CHECK(FirmwareTests(pci) == 0);
     CHECK(RxTests(pci) == 0);
+    CHECK(PacketTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
     CHECK(ControllerTests(pci) == 0);
     static unsigned char fixture[32000];
