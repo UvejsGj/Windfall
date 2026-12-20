@@ -6,7 +6,10 @@
 #include "probe.h"
 
 #define WF_MPDU_MAX 2346u
-typedef enum { WfPacketInvalid, WfPacketFiltered, WfPacketAction, WfPacketData } WF_PACKET_KIND;
+typedef enum {
+    WfPacketInvalid, WfPacketFiltered, WfPacketAction, WfPacketData,
+    WfPacketClosed, WfPacketFull
+} WF_PACKET_KIND;
 typedef struct {
     unsigned length, channel, deviceTime, rateFlags;
     int rssiDbm; // zero if no receive chain reported energy

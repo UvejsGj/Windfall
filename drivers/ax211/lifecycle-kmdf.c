@@ -12,6 +12,8 @@ typedef struct {
     WF_LIFE life;
     WDFDEVICE device;
     WDFINTERRUPT irq;
+    WDFWAITLOCK packetLock;
+    BOOLEAN packetAccess;
     WF_PHYSICAL *physical;
     volatile LONG lost;
     const unsigned char *image;
@@ -163,7 +165,66 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
     o->bytes = bytes;
     o->life.ops = &Ops;
     o->life.owner = o;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = *device;
+    status = WdfWaitLockCreate(&attributes, &o->packetLock);
+    if (!NT_SUCCESS(status)) return status;
     return WfStartupCreate(*device, &o->irq);
+}
+
+// The PnP owner publishes the ready interval after startup and closes it
+// before teardown. Never hold this lock over a hardware call or IRQ wait.
+_IRQL_requires_(PASSIVE_LEVEL)
+static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
+{
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    o->packetAccess = allow && !Lost(o);
+    if (!o->packetAccess) WfLifeDrain(&o->life);
+    WdfWaitLockRelease(o->packetLock);
+}
+
+_Use_decl_annotations_
+WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6])
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_PACKET_ID epoch = WfLifeOpenPackets(o->packetAccess ? &o->life : NULL, sender);
+    WdfWaitLockRelease(o->packetLock);
+    return epoch;
+}
+
+_Use_decl_annotations_
+WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
+                            const unsigned char *frame, size_t length, unsigned channel,
+                            WF_PACKET_ID *ticket, WF_TX_PLAN *plan)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_PACKET_KIND kind = WfLifeTx(o->packetAccess ? &o->life : NULL, epoch,
+                                  frame, length, channel, ticket, plan);
+    WdfWaitLockRelease(o->packetLock);
+    return kind;
+}
+
+_Use_decl_annotations_
+int WfLifecycleRetire(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    int retired = WfLifeRetire(o->packetAccess ? &o->life : NULL, epoch, ticket);
+    WdfWaitLockRelease(o->packetLock);
+    return retired;
+}
+
+_Use_decl_annotations_
+WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch,
+                            const unsigned char *wire, size_t bytes, WF_PACKET *packet)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_PACKET_KIND kind = WfLifeRx(o->packetAccess ? &o->life : NULL, epoch, wire, bytes, packet);
+    WdfWaitLockRelease(o->packetLock);
+    return kind;
 }
 
 _Use_decl_annotations_
@@ -190,7 +251,9 @@ static NTSTATUS Post(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
     UNREFERENCED_PARAMETER(previous);
     WF_OWNER *o = WfOwner(device);
-    return Result(o, WfLifeIdentify(&o->life));
+    int ready = WfLifeIdentify(&o->life);
+    if (ready) PacketAccess(o, TRUE);
+    return Result(o, ready);
 }
 
 _Use_decl_annotations_
@@ -198,6 +261,7 @@ static NTSTATUS Pre(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
     UNREFERENCED_PARAMETER(target);
     WF_OWNER *o = WfOwner(device);
+    PacketAccess(o, FALSE);
     return Result(o, WfLifeStop(&o->life));
 }
 
@@ -206,6 +270,7 @@ static NTSTATUS Leave(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
     UNREFERENCED_PARAMETER(target);
     WF_OWNER *o = WfOwner(device);
+    PacketAccess(o, FALSE);
     return Result(o, WfLifeExit(&o->life, 1));
 }
 
@@ -222,6 +287,7 @@ static NTSTATUS Release(WDFDEVICE device, WDFCMRESLIST translated)
 {
     UNREFERENCED_PARAMETER(translated);
     WF_OWNER *o = WfOwner(device);
+    PacketAccess(o, FALSE);
     int clean = WfLifeRelease(&o->life);
     if (o->ownsSlot) {
         o->ownsSlot = FALSE;

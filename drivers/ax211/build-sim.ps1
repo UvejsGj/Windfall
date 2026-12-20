@@ -45,10 +45,10 @@ if ($LASTEXITCODE -or (Get-NormalizedHash $helper) -ne 'C48BF1FD742FAEFB62579B2E
     throw 'Unexpected simulation entry point. Stopping before compilation.'
 }
 $modules = (New-Item -ItemType Directory -Path "$bin/sim").FullName
-foreach ($module in 'firmware.rs','mod.rs','tests.rs','decoder.rs','transmit.rs','packet-host.c') {
+foreach ($module in 'firmware.rs','mod.rs','tests.rs','decoder.rs','transmit.rs','session.rs','packet-host.c') {
     Copy-Item -LiteralPath "$PSScriptRoot/sim/$module" -Destination $modules
 }
-foreach ($header in 'packet.h','probe.h','transmit.h') {
+foreach ($header in 'packet.h','probe.h','transmit.h','packet-life.h') {
     Copy-Item -LiteralPath "$PSScriptRoot/$header" -Destination $modules
 }
 # Only the staged simulator compiles the host shim. Reuse the locked cc package.

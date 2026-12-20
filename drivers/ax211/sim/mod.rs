@@ -3,6 +3,7 @@
 //! The queues model ownership, not hardware DMA layout.
 mod decoder;
 mod firmware;
+mod session;
 #[cfg(test)]
 mod tests;
 mod transmit;
@@ -12,6 +13,7 @@ use firmware::Firmware;
 use radio_phy::{
     ChannelWidth, PhyError, RadioCapabilities, RadioPhy, RxFrame, TxRate, validate_channel_width,
 };
+use session::Session;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -24,11 +26,14 @@ pub const PEER: [u8; 6] = [2, 6, 7, 8, 9, 1];
 // byte is packed into the command. A wrapped index alone cannot free a slot.
 struct Pending {
     ticket: u64,
+    #[cfg(test)]
+    raw: bool,
     frame: RxFrame,
 }
 
 struct Port {
     firmware: Firmware,
+    session: Session,
     tx: VecDeque<Pending>,
     rx: VecDeque<RxFrame>,
     channel: u8,
@@ -44,8 +49,9 @@ struct Port {
 }
 
 impl Port {
-    fn new() -> Self {
-        Self {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            session: Session::new()?,
             firmware: Firmware::default(),
             tx: VecDeque::with_capacity(DEPTH),
             rx: VecDeque::with_capacity(DEPTH),
@@ -59,7 +65,7 @@ impl Port {
             received: 0,
             filtered: 0,
             busy: 0,
-        }
+        })
     }
 }
 
@@ -70,11 +76,22 @@ struct Link {
 
 impl Link {
     fn check(&self) -> Result<(), PhyError> {
-        if self.ports.iter().all(|port| port.firmware.ready()) {
+        if self
+            .ports
+            .iter()
+            .all(|port| port.firmware.ready() && port.session.epoch != 0)
+        {
             Ok(())
         } else {
             Err(PhyError::NotReady)
         }
+    }
+
+    fn open_sessions(&mut self) -> Result<(), String> {
+        for (port, sender) in self.ports.iter_mut().zip([LOCAL, PEER]) {
+            port.session.start(&sender)?;
+        }
+        Ok(())
     }
 
     fn stop(&mut self, side: usize) {
@@ -82,6 +99,7 @@ impl Link {
         // Both directions belong to the same session. Nothing queued before
         // a disconnect may surface in a later transfer.
         for port in &mut self.ports {
+            port.session.stop();
             port.cancelled += port.tx.len() as u64;
             port.tx.clear();
             port.rx.clear();
@@ -93,6 +111,13 @@ impl Link {
         if self.ports[sender].tx.front().map(|p| p.ticket) != Some(ticket)
             || (delivered && self.ports[receiver].rx.len() == DEPTH)
         {
+            return false;
+        }
+        #[cfg(test)]
+        let raw = self.ports[sender].tx.front().unwrap().raw;
+        #[cfg(not(test))]
+        let raw = false;
+        if !raw && !self.ports[sender].session.retire(ticket) {
             return false;
         }
         let pending = self.ports[sender].tx.pop_front().unwrap();
@@ -124,12 +149,13 @@ pub struct SimRadio {
 impl SimRadio {
     pub fn pair() -> Result<(Self, Self), String> {
         let mut link = Link {
-            ports: [Port::new(), Port::new()],
+            ports: [Port::new()?, Port::new()?],
             clock_us: 0,
         };
         for port in &mut link.ports {
             port.firmware.boot()?;
         }
+        link.open_sessions()?;
         let link = Arc::new(Mutex::new(link));
         Ok((
             Self {
@@ -155,12 +181,18 @@ impl SimRadio {
         Ok(link)
     }
 
-    fn prepare(&self, frame: &[u8], channel: u8, index: u8) -> Result<Vec<u8>, PhyError> {
+    fn prepare(
+        &self,
+        session: &mut Session,
+        frame: &[u8],
+        channel: u8,
+        ticket: u64,
+    ) -> Result<Vec<u8>, PhyError> {
         #[cfg(test)]
         if self.raw {
             return Ok(frame.to_vec());
         }
-        transmit::prepare(frame, &self.address, channel, index)
+        transmit::prepare(session, frame, channel, ticket)
     }
 
     // Radio contract tests intentionally submit non-AWDL frames.
@@ -209,7 +241,13 @@ impl RadioPhy for SimRadio {
         if address == [0; 6] || address[0] & 1 != 0 {
             return Err(PhyError::Unsupported);
         }
-        self.address = address;
+        #[cfg(test)]
+        if self.raw {
+            self.address = address;
+        }
+        if self.address != address {
+            return Err(PhyError::Unsupported);
+        }
         Ok(())
     }
 
@@ -265,13 +303,15 @@ impl RadioPhy for SimRadio {
         // Only accepted submissions consume a command index or a clock tick.
         let ticket = link.ports[self.side].submitted;
         let next = ticket.checked_add(1).ok_or(PhyError::NotReady)?;
-        let payload = self.prepare(frame, channel, ticket as u8)?;
+        let payload = self.prepare(&mut link.ports[self.side].session, frame, channel, ticket)?;
         let host_us = link.clock_us;
         link.clock_us = host_us.saturating_add(1);
         let rssi_dbm = if link.ports[peer].rssi { -40 } else { 0 };
         let port = &mut link.ports[self.side];
         port.tx.push_back(Pending {
             ticket,
+            #[cfg(test)]
+            raw: self.raw,
             frame: RxFrame {
                 payload,
                 tsf_us: host_us as u32,
@@ -297,7 +337,7 @@ impl RadioPhy for SimRadio {
             link.ports[self.side].received += 1;
             return Ok(Some(raw));
         }
-        let decoded = decoder::receive(raw)?;
+        let decoded = decoder::receive(&mut link.ports[self.side].session, raw)?;
         if decoded.is_some() {
             link.ports[self.side].received += 1;
         } else {

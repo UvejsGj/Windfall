@@ -6,7 +6,7 @@
 typedef enum {
     LifeNormal, LifeBindFail, LifeBindLost, LifeStartFail, LifeEnterLost,
     LifeGrantFail, LifeNoEnable, LifeEnableFail, LifeTimeout, LifePostLost,
-    LifeReadyLost, LifeStopFail, LifeDropFail, LifeNoPre, LifeNoExit,
+    LifeReadyLost, LifeTxLost, LifeStopFail, LifeDropFail, LifeNoPre, LifeNoExit,
     LifeExitFail, LifeCloseFail, LifeSleepLost, LifeBeforePostLost, LifeCases
 } LIFE_SCENARIO;
 
@@ -19,12 +19,15 @@ typedef struct {
     LIFE_SCENARIO scenario;
     unsigned opens, starts, waits, stops, exits, closes;
     unsigned resetCalls, resetCase;
+    unsigned loseAfter;
     int lost, error;
 } LIFE_TEST;
 
 static int LifeLost(void *p)
 {
-    return ((LIFE_TEST *)p)->lost;
+    LIFE_TEST *s = p;
+    if (s->loseAfter && !--s->loseAfter) s->lost = 1;
+    return s->lost;
 }
 
 static int LifeBind(void *p)
@@ -96,6 +99,7 @@ static int LifeStop(void *p)
 {
     LIFE_TEST *s = p;
     ++s->stops;
+    if (s->life.pending || s->life.packetsOpen) ++s->error;
     if (s->lost) s->c.irq.state = WfRemoved;
     WfCycleClose(&s->c);
     return WfCycleTakeStop(&s->c) && (WfCycleShutdown(&s->c) || s->c.phase == WfResetPending);
@@ -105,6 +109,7 @@ static int LifeOffline(void *p, int powered)
 {
     LIFE_TEST *s = p;
     ++s->exits;
+    if (s->life.pending || s->life.packetsOpen) ++s->error;
     if (s->lost && powered) ++s->error;
     unsigned accesses = powerFixture.accesses, stops = s->t.accesses;
     int ok = WfOfflineCycle(&s->c, powered);
@@ -119,7 +124,59 @@ static int LifeClose(void *p)
 {
     LIFE_TEST *s = p;
     ++s->closes;
+    if (s->life.pending || s->life.packetsOpen) ++s->error;
     return !s->t.rig.pool.count && s->scenario != LifeCloseFail;
+}
+
+static const unsigned char lifeSender[6] = {2,1,2,3,4,5};
+
+// Exercise the packet gate on the real startup fixture. Always leave one
+// outstanding command for the stop, failed stop or early release to cancel.
+static int LifeTraffic(LIFE_TEST *s)
+{
+    WF_LIFE *l = &s->life;
+    WF_TX_PLAN plan;
+    WF_PACKET rx;
+    WF_PACKET_ID ticket, old = l->epoch, first = l->nextTx;
+    unsigned char wire[4096], *mac = wire + 72;
+    size_t bytes = PacketFixture(wire, 8, 0, 0);
+    size_t len = bytes - 72;
+    mac[4] = 2;
+    CHECK(!WfLifeOpenPackets(l, mac + 10));
+    WF_PACKET_ID epoch = WfLifeOpenPackets(l, lifeSender);
+    CHECK(epoch == old + 1 && !WfLifeOpenPackets(l, lifeSender));
+    CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketFiltered);
+    CHECK(!l->pending && ticket == ~0ULL);
+    memcpy(mac + 10, lifeSender, 6);
+    CHECK(WfLifeTx(l, old, mac, len, 6, &ticket, &plan) == WfPacketClosed);
+    CHECK(WfLifeRx(l, old, wire, bytes, &rx) == WfPacketClosed && !rx.length);
+    for (unsigned i = 0; i < WF_PACKET_WINDOW; ++i) {
+        CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketData);
+        CHECK(ticket == first + i && plan.bytes[2] == (unsigned char)ticket);
+    }
+    CHECK(!memcmp(plan.bytes + WF_TX_PREFIX, mac, len));
+    CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketFull);
+    CHECK(!plan.span[0] && ticket == ~0ULL);
+    CHECK(WfLifeRx(l, epoch, wire, bytes, &rx) == WfPacketData);
+    CHECK(rx.length == len && !memcmp(rx.payload, mac, len));
+    CHECK(!WfLifeRetire(l, old, first) && !WfLifeRetire(l, epoch, first + 1));
+    if (first >= 256) CHECK(!WfLifeRetire(l, epoch, first - 256));
+    for (unsigned i = 0; i + 1 < WF_PACKET_WINDOW; ++i) {
+        CHECK(WfLifeRetire(l, epoch, first + i));
+        CHECK(!WfLifeRetire(l, epoch, first + i));
+    }
+    CHECK(l->pending == 1);
+    if (s->scenario == LifeReadyLost) {
+        s->loseAfter = 2; // removal between validation and return
+        CHECK(WfLifeRx(l, epoch, wire, bytes, &rx) == WfPacketClosed && !rx.length);
+        CHECK(!l->pending && !l->packetsOpen && s->lost);
+    } else if (s->scenario == LifeTxLost) {
+        s->loseAfter = 2;
+        CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketClosed);
+        CHECK(!plan.span[0] && ticket == ~0ULL && l->nextTx == first + WF_PACKET_WINDOW);
+        CHECK(!l->pending && !l->packetsOpen && s->lost);
+    }
+    return 0;
 }
 
 static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size_t bytes)
@@ -135,6 +192,7 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
         WF_LIFE *l = &s.life;
         l->owner = &s;
         l->ops = &ops;
+        CHECK(!WfLifeOpenPackets(l, lifeSender));
         CHECK(!WfLifeEnter(l) && !WfLifeIdentify(l) && !WfLifeStop(l));
         int bound = WfLifeBind(l);
         CHECK(bound == (i != LifeBindFail && i != LifeBindLost) && !WfLifeBind(l));
@@ -143,6 +201,7 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
             int entered = WfLifeEnter(l);
             CHECK(entered == (i != LifeStartFail && i != LifeGrantFail && i != LifeEnterLost));
             CHECK(!WfLifeEnter(l));
+            CHECK(!WfLifeOpenPackets(l, lifeSender));
             if (!entered) {
                 CHECK(s.exits == 1 && !s.stops);
                 break;
@@ -156,10 +215,12 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
                 CHECK(WfLifeIdentify(l) == (i != LifeTimeout && i != LifePostLost &&
                                             i != LifeBeforePostLost));
                 CHECK(!WfLifeIdentify(l));
-                if (i == LifeReadyLost) s.lost = 1;
+                if (l->phase == WfLifeReady) CHECK(LifeTraffic(&s) == 0);
+                else CHECK(!WfLifeOpenPackets(l, lifeSender));
                 if (i == LifeNoExit) break;
                 if (i != LifeNoPre) {
                     int stopped = WfLifeStop(l);
+                    CHECK(!WfLifeCurrent(l, l->epoch) && !l->pending);
                     CHECK(stopped == (!s.lost && i != LifeStopFail && i != LifeDropFail));
                     CHECK(WfLifeStop(l) == stopped && s.stops == j + 1);
                 }
@@ -175,7 +236,7 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
             if (i == LifeTimeout || i == LifeSleepLost) CHECK(!WfLifeEnter(l));
         }
         int held = i == LifeEnterLost || i == LifeEnableFail ||
-                   i == LifeBeforePostLost || i == LifePostLost || i == LifeReadyLost ||
+                   i == LifeBeforePostLost || i == LifePostLost || i == LifeReadyLost || i == LifeTxLost ||
                    i == LifeStopFail || i == LifeDropFail || i == LifeNoExit ||
                    i == LifeCloseFail || i == LifeExitFail;
         CHECK(WfLifeRelease(l) == !held);
@@ -188,7 +249,27 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
             CHECK(l->phase == WfLifeCold && !s.t.rig.pool.count);
             s.scenario = LifeNormal;
             CHECK(WfLifeBind(l) && WfLifeEnter(l) && WfCycleEnable(&s.c));
-            CHECK(WfLifeIdentify(l) && WfLifeStop(l) && WfLifeExit(l, 1));
+            CHECK(WfLifeIdentify(l) && LifeTraffic(&s) == 0);
+            CHECK(WfLifeStop(l) && WfLifeExit(l, 1));
+            // Neither a session nor a command ID may wrap to a reused value.
+            l->epoch = ~0ULL - 1;
+            l->nextTx = ~0ULL - 1;
+            CHECK(WfLifeEnter(l) && WfCycleEnable(&s.c) && WfLifeIdentify(l));
+            CHECK(WfLifeOpenPackets(l, lifeSender) == ~0ULL);
+            unsigned char wire[4096];
+            size_t n = PacketFixture(wire, 208, 0, 0);
+            wire[76] = 2;
+            memcpy(wire + 82, lifeSender, 6);
+            WF_TX_PLAN plan;
+            WF_PACKET_ID id;
+            CHECK(WfLifeTx(l, l->epoch, wire + 72, n - 72, 6, &id, &plan) == WfPacketAction);
+            CHECK(id == ~0ULL - 1 && WfLifeRetire(l, l->epoch, id));
+            CHECK(WfLifeTx(l, l->epoch, wire + 72, n - 72, 6, &id, &plan) == WfPacketClosed);
+            CHECK(!l->pending && id == ~0ULL && !plan.span[0]);
+            CHECK(WfLifeStop(l) && WfLifeExit(l, 1));
+            CHECK(WfLifeEnter(l) && WfCycleEnable(&s.c) && WfLifeIdentify(l));
+            CHECK(!WfLifeOpenPackets(l, lifeSender));
+            CHECK(WfLifeStop(l) && WfLifeExit(l, 1));
             CHECK(WfLifeRelease(l) && s.opens == 2 && s.closes == 2 && !s.error);
             CHECK(!s.t.rig.pool.count && !s.t.mapped && !s.t.bad);
         }

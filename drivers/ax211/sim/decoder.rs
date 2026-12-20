@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Give the host-compiled AX211 decoder a simulated RX_MPDU notification.
 //! The descriptor is synthetic. The frame comes from the actual AWDL engine.
-use super::MAX_FRAME;
+use super::{MAX_FRAME, Session};
 use radio_phy::{PhyError, RxFrame};
 
 #[repr(C)]
@@ -17,10 +17,19 @@ struct Packet {
 const _: () = assert!(size_of::<Packet>() == 2368 && std::mem::offset_of!(Packet, payload) == 20);
 
 unsafe extern "C" {
-    fn WfSimDecode(wire: *const u8, size: usize, packet: *mut Packet) -> u32;
+    fn WfSimDecode(
+        state: *mut std::ffi::c_void,
+        epoch: u64,
+        wire: *const u8,
+        size: usize,
+        packet: *mut Packet,
+    ) -> u32;
 }
 
-pub(super) fn receive(mut frame: RxFrame) -> Result<Option<RxFrame>, PhyError> {
+pub(super) fn receive(
+    session: &mut Session,
+    mut frame: RxFrame,
+) -> Result<Option<RxFrame>, PhyError> {
     let len = frame.payload.len();
     if !(24..=MAX_FRAME).contains(&len) {
         return Err(PhyError::InvalidFrame(len));
@@ -52,9 +61,18 @@ pub(super) fn receive(mut frame: RxFrame) -> Result<Option<RxFrame>, PhyError> {
     // SAFETY: wire is readable for the exact notification length. The disjoint
     // output has the C layout checked on both sides. The synchronous decoder
     // clears the entire output before parsing and retains no pointers.
-    let kind = unsafe { WfSimDecode(wire.as_ptr(), 72 + mpdu, packet.as_mut_ptr()) };
+    let kind = unsafe {
+        WfSimDecode(
+            session.ptr.as_ptr(),
+            session.epoch,
+            wire.as_ptr(),
+            72 + mpdu,
+            packet.as_mut_ptr(),
+        )
+    };
     match kind {
         1 => return Ok(None),
+        4 => return Err(PhyError::NotReady),
         2 | 3 => {}
         _ => return Err(PhyError::InvalidFrame(len)),
     }

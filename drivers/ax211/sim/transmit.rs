@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Validate the host C command layout before delivering a frame in memory.
 //! The virtual link has no firmware queue, physical addresses or radio.
-use super::MAX_FRAME;
+use super::{MAX_FRAME, Session};
 use radio_phy::PhyError;
 
 #[repr(C)]
@@ -14,21 +14,23 @@ const _: () = assert!(size_of::<TxPlan>() == 2392 && std::mem::offset_of!(TxPlan
 
 unsafe extern "C" {
     fn WfSimPrepareTx(
+        state: *mut std::ffi::c_void,
+        epoch: u64,
         frame: *const u8,
         length: usize,
-        sender: *const u8,
         channel: u32,
-        index: u32,
+        ticket: u64,
         out: *mut TxPlan,
     ) -> u32;
 }
 
 pub(super) fn prepare(
+    session: &mut Session,
     frame: &[u8],
-    sender: &[u8; 6],
     channel: u8,
-    index: u8,
+    ticket: u64,
 ) -> Result<Vec<u8>, PhyError> {
+    let index = ticket as u8;
     let len = frame.len();
     if !(24..=MAX_FRAME).contains(&len) {
         return Err(PhyError::InvalidFrame(len));
@@ -38,16 +40,20 @@ pub(super) fn prepare(
     // The host shim checks the same layout and retains no references.
     let kind = unsafe {
         WfSimPrepareTx(
+            session.ptr.as_ptr(),
+            session.epoch,
             frame.as_ptr(),
             len,
-            sender.as_ptr(),
             channel.into(),
-            index.into(),
+            ticket,
             storage.as_mut_ptr(),
         )
     };
-    if !matches!(kind, 2 | 3) {
-        return Err(PhyError::InvalidFrame(len));
+    match kind {
+        2 | 3 => {}
+        4 => return Err(PhyError::NotReady),
+        5 => return Err(PhyError::Busy),
+        _ => return Err(PhyError::InvalidFrame(len)),
     }
     // SAFETY: on success the C function has initialized the whole output.
     let plan = unsafe { storage.assume_init() };

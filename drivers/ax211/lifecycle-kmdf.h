@@ -2,6 +2,22 @@
 // DeviceAdd supplies immutable kernel-owned firmware for the device lifetime.
 // No file path, user pointer, IOCTL, radio interface or automatic restart.
 #pragma once
+#include "packet-life.h"
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
                            size_t bytes, WDFDEVICE *device);
+
+// Driver-internal, synchronous software calls for a referenced device.
+// Input and output buffers must be disjoint, CPU-owned, and valid for the
+// call. The epoch is scoped to this device lifetime. No live queue access.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6]);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
+                            const unsigned char *frame, size_t length, unsigned channel,
+                            WF_PACKET_ID *ticket, WF_TX_PLAN *plan);
+_IRQL_requires_(PASSIVE_LEVEL)
+int WfLifecycleRetire(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch,
+                            const unsigned char *wire, size_t bytes, WF_PACKET *packet);

@@ -142,6 +142,8 @@ fn interrupted_boot_and_sleep_clear_both_directions() {
         let mut link = b.link.lock().unwrap();
         link.stop(0);
         link.ports[0].firmware.boot().unwrap();
+        assert!(link.check().is_err());
+        link.open_sessions().unwrap();
     }
     assert!(a.rx().unwrap().is_none());
     assert!(b.rx().unwrap().is_none());
@@ -250,6 +252,7 @@ fn old_or_failed_completion_cannot_deliver_a_newer_frame() {
         assert_eq!(link.ports[0].cancelled, DEPTH as u64);
         assert!(!link.complete(0, ticket, true));
         link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
         ticket
     };
     assert!(b.rx().unwrap().is_none());

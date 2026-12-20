@@ -96,6 +96,11 @@ if ($BuildLifecycleLibrary) {
     try {
         & "$tools\lib.exe" /nologo /WX /Brepro /out:lifecycle\WindfallLifecycle.lib lifecycle\lifecycle-kmdf.obj physical\physical-kmdf.obj startup\startup-kmdf.obj
         if ($LASTEXITCODE) { throw 'Lifecycle library build failed.' }
+        $symbols = & "$tools\dumpbin.exe" /nologo /linkermember:1 lifecycle\WindfallLifecycle.lib
+        if ($LASTEXITCODE) { throw 'Lifecycle library inspection failed.' }
+        foreach ($entry in 'Create','OpenPackets','Tx','Retire','Rx') {
+            if (!($symbols -match "\bWfLifecycle$entry\b")) { throw "Missing WfLifecycle$entry" }
+        }
     } finally {
         Pop-Location
     }

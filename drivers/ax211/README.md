@@ -22,10 +22,10 @@ We made a [test-signed copy of the identity probe](../../docs/ax211.md#offline-l
 It can only read the chip identity. Windows does not trust the test certificate.
 There is nothing to install. Keep Secure Boot on.
 
-Windfall now prepares outgoing packets and reads incoming ones during
-[simulated AirDrop transfers](../../docs/ax211-simulation.md#transmit-and-receive-verification-on-windows-x64).
-The tests cover full queues, retries and late replies after sleep.
-The software still runs entirely in memory.
+The simulator now uses the driver's [send and receive code](../../docs/ax211.md#packet-sessions).
+It waits for startup to finish before accepting files. When the simulated
+card goes to sleep, Windfall clears queued packets and ignores late replies
+from the previous session.
 
 ## What works in the simulator
 
