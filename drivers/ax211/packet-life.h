@@ -1,12 +1,10 @@
 // Serialized passive PnP owner. Only the monotonic loss signal can race it.
 // ReleaseHardware can follow any partial transition, including failed prepare.
 #pragma once
-#include "transmit.h"
+#include "queue.h"
 
 // All buffers belong to the synchronous caller. The driver retains only the
 // sender and the in-order window of command numbers, never a packet pointer.
-#define WF_PACKET_WINDOW 128u
-typedef unsigned long long WF_PACKET_ID;
 
 typedef enum {
     WfLifeCold, WfLifeBound, WfLifeArmed, WfLifeReady,
@@ -29,13 +27,14 @@ typedef struct {
     WF_LIFE_PHASE phase;
     unsigned binding, session;
     WF_PACKET_ID epoch, nextTx;
-    unsigned pending, packetsOpen;
+    unsigned pending;
+    WF_QUEUE queue;
     unsigned char sender[6];
 } WF_LIFE;
 
 static inline void WfLifeDrain(WF_LIFE *l)
 {
-    l->packetsOpen = 0;
+    memset(&l->queue, 0, sizeof(l->queue));
     l->pending = 0;
     memset(l->sender, 0, sizeof(l->sender));
     // Never rewind epoch or nextTx across a restart of this owner.
@@ -129,20 +128,38 @@ static inline int WfLifePacketReady(WF_LIFE *l)
     return 0;
 }
 
-static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sender[6])
+static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sender[6],
+                                             unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan)
 {
     static const unsigned char zero[6] = {0};
-    if (!WfLifePacketReady(l) || l->packetsOpen || l->epoch == ~0ULL ||
-        !sender || (sender[0] & 1u) || !memcmp(sender, zero, 6)) return 0;
+    if (!plan) return 0;
+    memset(plan, 0, sizeof(*plan));
+    if (!WfLifePacketReady(l) || l->queue.phase != WfQueueOff || l->epoch == ~0ULL ||
+        !sender || (sender[0] & 1u) || !memcmp(sender, zero, 6) ||
+        !WfQueuePlan(channel, widthMHz, plan)) return 0;
     memcpy(l->sender, sender, 6);
     ++l->epoch;
-    l->packetsOpen = 1;
-    return WfLifePacketReady(l) ? l->epoch : 0;
+    l->queue.phase = WfQueueOpening;
+    l->queue.first = l->nextTx;
+    if (WfLifePacketReady(l)) return l->epoch;
+    memset(plan, 0, sizeof(*plan));
+    return 0;
+}
+
+static inline int WfLifeConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int phyAccepted,
+                                  const unsigned char *reply, size_t bytes)
+{
+    if (!WfLifePacketReady(l) || l->queue.phase != WfQueueOpening || epoch != l->epoch) return 0;
+    if (phyAccepted != 1 || !WfQueueAccept(&l->queue, reply, bytes)) {
+        WfLifeDrain(l);
+        return 0;
+    }
+    return WfLifePacketReady(l);
 }
 
 static inline int WfLifeCurrent(WF_LIFE *l, WF_PACKET_ID epoch)
 {
-    return WfLifePacketReady(l) && l->packetsOpen && epoch && epoch == l->epoch;
+    return WfLifePacketReady(l) && l->queue.phase == WfQueueReady && epoch && epoch == l->epoch;
 }
 
 static inline WF_PACKET_KIND WfLifeTx(WF_LIFE *l, WF_PACKET_ID epoch,
@@ -154,26 +171,29 @@ static inline WF_PACKET_KIND WfLifeTx(WF_LIFE *l, WF_PACKET_ID epoch,
     if (!ticket || !plan) return WfPacketInvalid;
     if (!WfLifeCurrent(l, epoch) || l->nextTx == ~0ULL) return WfPacketClosed;
     if (l->pending >= WF_PACKET_WINDOW) return WfPacketFull;
-    WF_PACKET_KIND kind = WfPrepareAwdlTx(frame, length, l->sender, channel,
-                                         (unsigned)(l->nextTx & 255u), plan);
+    unsigned pos = WfQueuePosition(&l->queue, l->nextTx);
+    WF_PACKET_KIND kind = WfPrepareAwdlTx(frame, length, l->sender, channel, pos & 255u, plan);
     if (!WfLifeCurrent(l, epoch)) {
         memset(plan, 0, sizeof(*plan));
         return WfPacketClosed;
     }
     if (kind == WfPacketData || kind == WfPacketAction) {
+        plan->bytes[3] = (unsigned char)l->queue.id;
         *ticket = l->nextTx++;
         ++l->pending;
     }
     return kind;
 }
 
-// Retirement releases one credit whether the transport delivered or dropped
-// the frame. The caller keeps the delivery result separate from this check.
-static inline int WfLifeRetire(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket)
+static inline WF_TX_RESULT WfLifeComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                                          const unsigned char *reply, size_t bytes)
 {
-    if (!WfLifeCurrent(l, epoch) || !l->pending || ticket != l->nextTx - l->pending) return 0;
+    if (!WfLifeCurrent(l, epoch) || !l->pending || ticket != l->nextTx - l->pending)
+        return WfTxRejected;
+    WF_TX_RESULT result = WfQueueResult(&l->queue, ticket, reply, bytes);
+    if (result == WfTxRejected || !WfLifeCurrent(l, epoch)) return WfTxRejected;
     --l->pending;
-    return WfLifeCurrent(l, epoch);
+    return result;
 }
 
 static inline WF_PACKET_KIND WfLifeRx(WF_LIFE *l, WF_PACKET_ID epoch,

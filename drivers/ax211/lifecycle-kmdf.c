@@ -145,6 +145,9 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
 {
     if (!init || !*init || !device || !image || bytes != WF_UCODE_SIZE)
         return STATUS_INVALID_PARAMETER;
+    WF_IMAGE info;
+    if (!WfParseImage(image, bytes, &info) || !info.packetVersions)
+        return STATUS_REVISION_MISMATCH;
     WDF_PNPPOWER_EVENT_CALLBACKS power;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
     power.EvtDevicePrepareHardware = Prepare;
@@ -184,13 +187,26 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
 }
 
 _Use_decl_annotations_
-WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6])
+WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6],
+                                    unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_PACKET_ID epoch = WfLifeOpenPackets(o->packetAccess ? &o->life : NULL, sender);
+    WF_PACKET_ID epoch = WfLifeOpenPackets(o->packetAccess ? &o->life : NULL, sender,
+                                          channel, widthMHz, plan);
     WdfWaitLockRelease(o->packetLock);
     return epoch;
+}
+
+_Use_decl_annotations_
+int WfLifecycleConfigure(WDFDEVICE device, WF_PACKET_ID epoch, int phyAccepted,
+                         const unsigned char *reply, size_t bytes)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    int ready = WfLifeConfigure(o->packetAccess ? &o->life : NULL, epoch, phyAccepted, reply, bytes);
+    WdfWaitLockRelease(o->packetLock);
+    return ready;
 }
 
 _Use_decl_annotations_
@@ -207,11 +223,13 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
-int WfLifecycleRetire(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket)
+WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                                 const unsigned char *reply, size_t bytes)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    int retired = WfLifeRetire(o->packetAccess ? &o->life : NULL, epoch, ticket);
+    WF_TX_RESULT retired = WfLifeComplete(o->packetAccess ? &o->life : NULL, epoch, ticket,
+                                         reply, bytes);
     WdfWaitLockRelease(o->packetLock);
     return retired;
 }

@@ -27,6 +27,10 @@ It waits for startup to finish before accepting files. When the simulated
 card goes to sleep, Windfall clears queued packets and ignores late replies
 from the previous session.
 
+Windfall also checks the simulated card's channel and send queue before
+the first transfer. It can tell a failed send from a successful one and
+reject replies for the wrong packet. This still runs entirely in memory.
+
 ## What works in the simulator
 
 Two virtual radios on one PC completed 50 consecutive round trips

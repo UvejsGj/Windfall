@@ -69,6 +69,10 @@ test harness. The Windows app's normal consent behavior is unchanged.
   functions as the static Windows driver library for send, completion,
   receive and shutdown. It uses memory-only callbacks in place of Windows
   device events. A restart requires new sessions on both ends.
+  The [queue setup](ax211.md#channel-and-queue-configuration-in-memory)
+  check assigns queue 7 and starts at position 65,520. The 16th accepted
+  command crosses the 16-bit boundary. A simulated firmware response
+  must release the sender's slot before a frame reaches the peer.
 - Both transfer modes use channel 6 at 20 MHz. Before sending, the
   [transmit planner](ax211.md#offline-transmit-commands) prepares one
   command per frame. Rust checks and rebuilds the frame from its three
@@ -112,14 +116,14 @@ missing final response. Both must report failure and allow rediscovery.
 
 All 19 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
-completions. The C host suite passed 314,459 checks in both the regular
+completions. The C host suite passed 315,690 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them.
 
 With both packet sessions active, the 50-round run returned every pair with
-matching SHA-256 hashes. The per-round timers totaled 27.18 seconds and
-the longest round took 0.71 seconds. The separate 10, 50 and 100 MiB
+matching SHA-256 hashes. The per-round timers totaled 25.40 seconds and
+the longest round took 0.67 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.

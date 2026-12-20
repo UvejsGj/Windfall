@@ -30,7 +30,7 @@ pub(super) fn prepare(
     channel: u8,
     ticket: u64,
 ) -> Result<Vec<u8>, PhyError> {
-    let index = ticket as u8;
+    let index = session.position(ticket) as u8;
     let len = frame.len();
     if !(24..=MAX_FRAME).contains(&len) {
         return Err(PhyError::InvalidFrame(len));
@@ -67,7 +67,7 @@ pub(super) fn prepare(
     if len < header
         || kind != if frame[0] == 0xd0 { 2 } else { 3 }
         || plan.span != [20, (12 + aligned) as u32, (len - header) as u32]
-        || bytes[..4] != [0x1c, 0, index, 1]
+        || bytes[..4] != [0x1c, 0, index, super::session::QUEUE]
         || bytes[4..6] != (len as u16).to_le_bytes()
         || bytes[6..8] != [2, 0]
         || bytes[8..12] != flags.to_le_bytes()

@@ -22,8 +22,8 @@ const MAX_FRAME: usize = 2346;
 pub const LOCAL: [u8; 6] = [2, 5, 4, 3, 2, 1];
 pub const PEER: [u8; 6] = [2, 6, 7, 8, 9, 1];
 
-// A simulated completion carries the full submission number. Only its low
-// byte is packed into the command. A wrapped index alone cannot free a slot.
+// A simulated completion carries the full submission number. The command
+// holds only the low byte of the scheduler position relative to queue setup.
 struct Pending {
     ticket: u64,
     #[cfg(test)]
@@ -89,7 +89,7 @@ impl Link {
 
     fn open_sessions(&mut self) -> Result<(), String> {
         for (port, sender) in self.ports.iter_mut().zip([LOCAL, PEER]) {
-            port.session.start(&sender)?;
+            port.session.start(&sender, port.submitted)?;
         }
         Ok(())
     }
@@ -117,7 +117,7 @@ impl Link {
         let raw = self.ports[sender].tx.front().unwrap().raw;
         #[cfg(not(test))]
         let raw = false;
-        if !raw && !self.ports[sender].session.retire(ticket) {
+        if !raw && !self.ports[sender].session.complete(ticket, delivered) {
             return false;
         }
         let pending = self.ports[sender].tx.pop_front().unwrap();

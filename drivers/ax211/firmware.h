@@ -22,7 +22,31 @@ typedef struct {
 typedef struct {
     unsigned int api, build, mac, rf, processors, sections, aliveVersion, resetHandshake;
     WF_LAYOUT layout;
+    unsigned packetVersions;
 } WF_IMAGE;
+
+// Separate compatibility gate for the software packet path. A valid
+// identity/ALIVE image alone does not establish these command formats.
+static inline int WfPacketVersions(const unsigned char *p, size_t n)
+{
+    static const unsigned char versions[4][4] = {
+        {0x08, 1, 4, 0},   // PHY_CONTEXT
+        {0x17, 5, 3, 2},   // SCD_QUEUE_CONFIG
+        {0x1c, 1, 10, 7},  // TX
+        {0xc1, 0, 99, 5}   // RX_MPDU
+    };
+    unsigned seen = 0;
+    if (!p || !n || n % 4) return 0;
+    for (; n; n -= 4, p += 4) {
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned char *v = versions[i];
+            if (p[0] != v[0] || p[1] != v[1]) continue;
+            if ((seen & (1u << i)) || p[2] != v[2] || p[3] != v[3]) return 0;
+            seen |= 1u << i;
+        }
+    }
+    return seen == 15;
+}
 
 static inline int WfNextRecord(WF_CURSOR *cursor, WF_TLV *record)
 {
@@ -69,6 +93,7 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
                 info.aliveVersion = r.data[i + 3];
             }
             if (!info.aliveVersion) return 0;
+            info.packetVersions = WfPacketVersions(r.data, r.length);
             break;
         case 36: // FW_VERSION
             if (info.api || r.length != 12 || WfDword(r.data) != WF_FW_API) return 0;

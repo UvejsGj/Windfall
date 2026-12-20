@@ -24,10 +24,18 @@ WF_LIFE *WfSimCreate(void)
     return NULL;
 }
 
-WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6])
+_Static_assert(sizeof(WF_QUEUE_PLAN) == 68 && offsetof(WF_QUEUE_PLAN, add) == 32,
+               "Check Rust queue plan layout");
+
+WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], WF_QUEUE_PLAN *plan)
 {
     if (!WfLifeEnter(l) || !WfLifeIdentify(l)) return 0;
-    return WfLifeOpenPackets(l, sender);
+    return WfLifeOpenPackets(l, sender, 6, 20, plan);
+}
+
+int WfSimConfigure(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *reply, size_t bytes)
+{
+    return WfLifeConfigure(l, epoch, 1, reply, bytes);
 }
 
 void WfSimStop(WF_LIFE *l)
@@ -55,9 +63,10 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *fra
     return (unsigned)WfLifeTx(l, epoch, frame, length, channel, &ticket, out);
 }
 
-int WfSimRetire(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket)
+unsigned WfSimComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                       const unsigned char *reply, size_t bytes)
 {
-    return WfLifeRetire(l, epoch, ticket);
+    return (unsigned)WfLifeComplete(l, epoch, ticket, reply, bytes);
 }
 
 _Static_assert(sizeof(WF_PACKET) == 2368 && offsetof(WF_PACKET, payload) == 20,
