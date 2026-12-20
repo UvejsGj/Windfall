@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! A software-only RadioPhy backend. Each frame moves from TX to the peer's RX
-//! without copying again. The queues model ownership, not hardware DMA layout.
+//! Software-only RadioPhy backend with synthetic RX notifications.
+//! The queues model ownership, not hardware DMA layout.
+mod decoder;
 mod firmware;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,7 @@ struct Port {
     rssi: bool,
     submitted: u64,
     received: u64,
+    filtered: u64,
     busy: u64,
 }
 
@@ -43,6 +45,7 @@ impl Port {
             rssi: true,
             submitted: 0,
             received: 0,
+            filtered: 0,
             busy: 0,
         }
     }
@@ -87,6 +90,8 @@ pub struct SimRadio {
     link: Arc<Mutex<Link>>,
     side: usize,
     address: [u8; 6],
+    #[cfg(test)]
+    raw: bool,
 }
 
 impl SimRadio {
@@ -104,11 +109,15 @@ impl SimRadio {
                 link: link.clone(),
                 side: 0,
                 address: LOCAL,
+                #[cfg(test)]
+                raw: false,
             },
             Self {
                 link,
                 side: 1,
                 address: PEER,
+                #[cfg(test)]
+                raw: false,
             },
         ))
     }
@@ -117,6 +126,15 @@ impl SimRadio {
         let link = self.link.lock().map_err(|_| PhyError::NotReady)?;
         link.check()?;
         Ok(link)
+    }
+
+    // Radio contract tests intentionally submit non-AWDL frames.
+    #[cfg(test)]
+    fn raw_pair() -> Result<(Self, Self), String> {
+        let (mut a, mut b) = Self::pair()?;
+        a.raw = true;
+        b.raw = true;
+        Ok((a, b))
     }
 }
 
@@ -130,11 +148,17 @@ impl Drop for SimRadio {
 
 impl RadioPhy for SimRadio {
     fn capabilities(&self) -> RadioCapabilities {
-        RadioCapabilities {
-            supports_5ghz: true,
-            max_width: ChannelWidth::Bw40,
-            ..Default::default()
+        // The shared AWDL decoder accepts channel 6 only. Advertising 5 GHz
+        // makes the engine start on 149 and leave 6 during discovery.
+        #[cfg(test)]
+        if self.raw {
+            return RadioCapabilities {
+                supports_5ghz: true,
+                max_width: ChannelWidth::Bw40,
+                ..Default::default()
+            };
         }
+        RadioCapabilities::default()
     }
 
     fn health_check(&mut self) -> Result<(), PhyError> {
@@ -165,7 +189,10 @@ impl RadioPhy for SimRadio {
 
     fn set_channel_width(&mut self, channel: u8, width: ChannelWidth) -> Result<(), PhyError> {
         validate_channel_width(channel, width)?;
-        if width == ChannelWidth::Bw80 {
+        if width == ChannelWidth::Bw80
+            || (!self.capabilities().supports_5ghz
+                && (channel != AWDL_CHANNEL || width != ChannelWidth::Bw20))
+        {
             return Err(PhyError::InvalidChannel(channel, width));
         }
         let mut link = self.active()?;
@@ -219,19 +246,29 @@ impl RadioPhy for SimRadio {
 
     fn rx(&mut self) -> Result<Option<RxFrame>, PhyError> {
         let mut link = self.active()?;
-        let frame = link.ports[self.side].rx.pop_front();
-        if frame.is_some() {
+        let Some(raw) = link.ports[self.side].rx.pop_front() else {
+            return Ok(None);
+        };
+        link.pump(1 - self.side);
+        #[cfg(test)]
+        if self.raw {
             link.ports[self.side].received += 1;
-            link.pump(1 - self.side);
+            return Ok(Some(raw));
         }
-        Ok(frame)
+        let decoded = decoder::receive(raw)?;
+        if decoded.is_some() {
+            link.ports[self.side].received += 1;
+        } else {
+            link.ports[self.side].filtered += 1;
+        }
+        Ok(decoded)
     }
 
     fn diag_summary(&mut self) -> Option<String> {
         let link = self.active().ok()?;
         let port = &link.ports[self.side];
         Some(format!(
-            "AX211 simulation tx={} rx={} busy={} pending={}/{} channel={}/{:?} missed={}",
+            "AX211 simulation tx={} rx={} busy={} pending={}/{} channel={}/{:?} missed={} filtered={}",
             port.submitted,
             port.received,
             port.busy,
@@ -239,7 +276,8 @@ impl RadioPhy for SimRadio {
             port.rx.len(),
             port.channel,
             port.width,
-            port.missed
+            port.missed,
+            port.filtered
         ))
     }
 }

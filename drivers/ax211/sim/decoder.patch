@@ -1,0 +1,34 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1958,6 +1958,7 @@
+  "airdrop-stack",
+  "awdl-core",
+  "base64 0.22.1",
++ "cc",
+  "flate2",
+  "getrandom 0.4.3",
+  "log",
+diff --git a/crates/app/Cargo.toml b/crates/app/Cargo.toml
+--- a/crates/app/Cargo.toml
++++ b/crates/app/Cargo.toml
+@@ -69,2 +69,3 @@
+ [target.'cfg(windows)'.build-dependencies]
++cc = "1"
+ winresource = "0.1"
+diff --git a/crates/app/build.rs b/crates/app/build.rs
+--- a/crates/app/build.rs
++++ b/crates/app/build.rs
+@@ -4,3 +4,12 @@
+ fn main() {
++    let path = "src/bin/sim";
++    for name in ["packet-host.c", "packet.h", "probe.h"] {
++        println!("cargo:rerun-if-changed={path}/{name}");
++    }
++    cc::Build::new()
++        .file(format!("{path}/packet-host.c"))
++        .std("c17")
++        .warnings_into_errors(true)
++        .compile("windfall_packet");
+     println!("cargo:rerun-if-changed=build.rs");
+     println!("cargo:rerun-if-changed=../../assets/windrop.ico");

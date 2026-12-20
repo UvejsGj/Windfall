@@ -1,2 +1,3 @@
 docs/archer-radio.patch text eol=lf
 drivers/ax211/sim/bridge.patch text eol=lf
+drivers/ax211/sim/decoder.patch text eol=lf

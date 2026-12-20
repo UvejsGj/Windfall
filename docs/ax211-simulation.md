@@ -9,8 +9,8 @@ internet connection active during AirDrop.
 
 ## Reproduce the test
 
-Use Windows x64, PowerShell 7.2 or later, Git, .NET 8, the Windows SDK
-and Rust with the MSVC toolchain. Start in the Windfall repository root
+Use Windows x64, PowerShell 7.2 or later, Git, .NET 8, the Windows SDK,
+MSVC C17 build tools and Rust with the MSVC toolchain. Start in the Windfall repository root
 on `codex/ax211-native`. No WDK, Intel files, admin access or radio is needed.
 
 1. Prepare a sibling `..\Windfall-radio` using the [radio source steps](technical-guide.md#run-the-simulation-first).
@@ -64,7 +64,15 @@ test harness. The Windows app's normal consent behavior is unchanged.
   `Busy` before accepting the frame. Processing a receive frees capacity.
   Stopping either end clears both directions. The model uses owned buffers
   and a shared lock. It performs no DMA or kernel calls to a radio driver.
-- The simulated pair starts on a 20 MHz channel. Each side can independently
+- Both transfer modes use channel 6 at 20 MHz. Every received frame goes
+  through the [C decoder](../drivers/ax211/packet.h) before delivery to
+  the AWDL engine. The [Rust adapter](../drivers/ax211/sim/decoder.rs)
+  creates a synthetic Intel descriptor, QoS padding and dummy FCS bytes.
+  It compares the decoded bytes, channel, timestamp and signal level with
+  the original. Rejected frames never fall back to the original payload.
+  The [build overlay](../drivers/ax211/sim/decoder.patch) uses the existing
+  locked C compiler dependency in the staging folder. No driver is linked.
+- In separate radio unit tests, each side can independently
   tune to 2.4 or 5 GHz using the shared channel plan. Both ends must be on
   the same primary channel when a frame is submitted. A 40 MHz MCS frame
   requires 40 MHz at both ends. Invalid retunes preserve the previous tuning.
@@ -88,7 +96,32 @@ Each round checks the file count, names, total bytes and both SHA-256
 digests. The larger suites also force a disconnect after 1 MiB and a
 missing final response. Both must report failure and allow rediscovery.
 
-### Dual-band simulator verification on Windows x64
+### Receive decoder verification on Windows x64
+
+The same Windows harness ran 50 rounds per configuration with two files
+per round (3,145,747 and 200,001 bytes), refreshing discovery each time
+without restarting the radios. Both file hashes matched in every round.
+The total sums the harness's per-round timers, including rediscovery.
+
+| Simulator configuration | Total for 50 rounds | Slowest round | Rounds above 5 seconds |
+| --- | ---: | ---: | ---: |
+| Earlier single-band build without the C decoder | 29.60 s | 0.72 s | 0 |
+| C decoder on channel 6 with dual-band discovery | 188.51 s | 40.50 s | 6 |
+| C decoder and discovery both on channel 6 | 28.92 s | 0.91 s | 0 |
+
+The AWDL engine can switch to 149 and 44 when 5 GHz is advertised.
+The C decoder filters those frames. The transfer simulator now advertises
+only its supported tuning, while unit tests still cover dual-band retunes.
+All 16 Rust tests passed. Reproduce the longer run with
+`dotnet $test --ax211 $sim --rounds 50`. These timings measure local
+software behavior. No data traveled over Wi-Fi.
+
+The final configuration also passed a separate ten-round run and the
+10, 50 and 100 MiB cases with a companion file in each. Every return
+matched both hashes. The harness detected two forced disconnects,
+removed the partial file, rediscovered the peer and respected a decline.
+
+### Earlier dual-band simulator verification on Windows x64
 
 All 13 Rust tests passed. The transfer harness completed ten consecutive
 two-file round trips and six large-file rounds (10, 50, 100, 100, 500 and

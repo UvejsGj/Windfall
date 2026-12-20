@@ -14,14 +14,14 @@ fn frame(index: usize) -> [u8; 32] {
 
 #[test]
 fn backend_obeys_the_shared_radio_contract() {
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     assert_driver_conformance(&mut a);
     assert_driver_conformance(&mut b);
 }
 
 #[test]
 fn fifo_wraparound_backpressure_and_retry_without_duplicates() {
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     for cycle in 0..16 {
         let base = cycle * (2 * DEPTH + 1);
         for i in 0..2 * DEPTH {
@@ -46,7 +46,7 @@ fn fifo_wraparound_backpressure_and_retry_without_duplicates() {
 
 #[test]
 fn validates_length_and_owns_an_immutable_copy_until_delivery() {
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     for data in [&[0; 23][..], &[0; MAX_FRAME + 1]] {
         assert!(matches!(a.tx(data, RATE), Err(PhyError::InvalidFrame(_))));
     }
@@ -59,7 +59,7 @@ fn validates_length_and_owns_an_immutable_copy_until_delivery() {
 
 #[test]
 fn missed_windows_do_not_replay_after_dual_band_retune() {
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     assert!(a.capabilities().supports_5ghz);
     for (i, channel) in [44, 149, 6].into_iter().cycle().take(60).enumerate() {
         a.set_channel(channel).unwrap();
@@ -79,7 +79,7 @@ fn missed_windows_do_not_replay_after_dual_band_retune() {
 #[test]
 fn wide_frames_need_both_radios_tuned_and_invalid_retunes_are_atomic() {
     use ChannelWidth::{Bw20, Bw40, Bw80};
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     let wide = TxRate::Mcs {
         mcs: 0,
         width: Bw40,
@@ -105,7 +105,7 @@ fn wide_frames_need_both_radios_tuned_and_invalid_retunes_are_atomic() {
 
 #[test]
 fn channel_at_submission_and_timestamp_wrap() {
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     a.active().unwrap().clock_us = u32::MAX as u64;
     a.tx(&frame(1), RATE).unwrap();
     b.set_channel(11).unwrap();
@@ -124,7 +124,7 @@ fn channel_at_submission_and_timestamp_wrap() {
 
 #[test]
 fn interrupted_boot_and_sleep_clear_both_directions() {
-    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let (mut a, mut b) = SimRadio::raw_pair().unwrap();
     for i in 0..=DEPTH {
         a.tx(&frame(i), RATE).unwrap();
         b.tx(&frame(i), RATE).unwrap();
@@ -150,4 +150,70 @@ fn interrupted_boot_and_sleep_clear_both_directions() {
     drop(a);
     assert!(matches!(b.health_check(), Err(PhyError::NotReady)));
     assert!(matches!(b.tx(&frame(1), RATE), Err(PhyError::NotReady)));
+}
+
+fn awdl_data() -> Vec<u8> {
+    let mut ethernet = [0u8; 62];
+    ethernet[..6].copy_from_slice(&PEER);
+    ethernet[6..12].copy_from_slice(&LOCAL);
+    ethernet[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+    ethernet[19] = 8;
+    ethernet[54..].copy_from_slice(b"Windfall");
+    awdl_core::frame::encapsulate_ethernet(&ethernet, 1, 42).unwrap()
+}
+
+#[test]
+fn decoder_pair_advertises_only_its_supported_tuning() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    assert!(!a.capabilities().supports_5ghz);
+    assert_eq!(a.capabilities().max_width, ChannelWidth::Bw20);
+    for channel in [1, 11, 44, 149] {
+        assert!(a.set_channel(channel).is_err());
+    }
+    assert!(a.set_channel_width(6, ChannelWidth::Bw40).is_err());
+    a.set_channel(6).unwrap();
+    let bytes = awdl_data();
+    a.tx(&bytes, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, bytes);
+}
+
+#[test]
+fn engine_frames_survive_c_decoder_padding_fcs_and_clock_wrap() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    a.active().unwrap().clock_us = u32::MAX as u64;
+    for qos in [false, true] {
+        let mut bytes = awdl_data();
+        if qos {
+            bytes[0] = 0x88;
+            bytes.splice(24..24, [0, 0]);
+            b.set_rx_rssi(false).unwrap();
+        }
+        a.tx(&bytes, RATE).unwrap();
+        let rx = b.rx().unwrap().unwrap();
+        assert_eq!(rx.payload, bytes);
+        assert_eq!(rx.rssi_dbm, if qos { 0 } else { -40 });
+        assert_eq!(rx.tsf_us, if qos { 0 } else { u32::MAX });
+        let data = awdl_core::frame::DataFrame::parse(&rx.payload).unwrap();
+        assert_eq!(&data.ipv6[40..], b"Windfall");
+    }
+}
+
+#[test]
+fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    for (offset, bit) in [(1, 0x40), (16, 1), (24, 1)] {
+        let mut bad = good.clone();
+        bad[offset] ^= bit;
+        a.tx(&bad, RATE).unwrap();
+        assert!(b.rx().unwrap().is_none());
+    }
+    let mut malformed = good.clone();
+    malformed.pop();
+    a.tx(&malformed, RATE).unwrap();
+    assert!(matches!(b.rx(), Err(PhyError::InvalidFrame(_))));
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    assert!(b.rx().unwrap().is_none());
+    assert_eq!(b.active().unwrap().ports[1].filtered, 3);
 }
