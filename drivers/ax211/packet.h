@@ -8,7 +8,7 @@
 #define WF_MPDU_MAX 2346u
 typedef enum {
     WfPacketInvalid, WfPacketFiltered, WfPacketAction, WfPacketData,
-    WfPacketClosed, WfPacketFull
+    WfPacketClosed, WfPacketFull, WfPacketPosted, WfPacketStale
 } WF_PACKET_KIND;
 typedef struct {
     unsigned length, channel, deviceTime, rateFlags;

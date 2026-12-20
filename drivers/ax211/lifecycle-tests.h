@@ -129,6 +129,9 @@ static int LifeClose(void *p)
 }
 
 static const unsigned char lifeSender[6] = {2,1,2,3,4,5};
+// Serial host tests keep the large packet store off the stack.
+static WF_TX_RING testTx;
+static WF_RX_RING testRx;
 
 static WF_PACKET_ID TestOpen(WF_LIFE *l, const unsigned char *sender)
 {
@@ -170,7 +173,11 @@ static int LifeTraffic(LIFE_TEST *s)
     CHECK(!l->pending && ticket == ~0ULL);
     memcpy(mac + 10, lifeSender, 6);
     CHECK(WfLifeTx(l, old, mac, len, 6, &ticket, &plan) == WfPacketClosed);
-    CHECK(WfLifeRx(l, old, wire, bytes, &rx) == WfPacketClosed && !rx.length);
+    unsigned char cd[32] = {0};
+    WF_RX_POST post;
+    WF_PACKET_ID token;
+    CHECK(WfLifePostRx(l, old, &token, &post) == WfPacketClosed);
+    CHECK(WfLifeRx(l, old, 0, cd, 32, wire, bytes, &rx) == WfPacketClosed && !rx.length);
     for (unsigned i = 0; i < WF_PACKET_WINDOW; ++i) {
         CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketData);
         CHECK(ticket == first + i && plan.bytes[2] == (unsigned char)(0xfff0 + i) && plan.bytes[3] == 7);
@@ -178,8 +185,12 @@ static int LifeTraffic(LIFE_TEST *s)
     CHECK(!memcmp(plan.bytes + WF_TX_PREFIX, mac, len));
     CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketFull);
     CHECK(!plan.span[0] && ticket == ~0ULL);
-    CHECK(WfLifeRx(l, epoch, wire, bytes, &rx) == WfPacketData);
+    CHECK(WfLifePostRx(l, epoch, &token, &post) == WfPacketPosted && !token);
+    cd[4] = post.bytes[0];
+    CHECK(WfLifeRx(l, epoch, token, cd, 32, wire, bytes, &rx) == WfPacketData);
     CHECK(rx.length == len && !memcmp(rx.payload, mac, len));
+    CHECK(WfLifePostRx(l, epoch, &token, &post) == WfPacketPosted && token == 1);
+    cd[4] = post.bytes[0];
     CHECK(!TestRetire(l, old, first) && !TestRetire(l, epoch, first + 1));
     if (first >= 256) CHECK(!TestRetire(l, epoch, first - 256));
     for (unsigned i = 0; i + 1 < WF_PACKET_WINDOW; ++i) {
@@ -189,7 +200,7 @@ static int LifeTraffic(LIFE_TEST *s)
     CHECK(l->pending == 1);
     if (s->scenario == LifeReadyLost) {
         s->loseAfter = 2; // removal between validation and return
-        CHECK(WfLifeRx(l, epoch, wire, bytes, &rx) == WfPacketClosed && !rx.length);
+        CHECK(WfLifeRx(l, epoch, token, cd, 32, wire, bytes, &rx) == WfPacketClosed && !rx.length);
         CHECK(!l->pending && !l->queue.phase && s->lost);
     } else if (s->scenario == LifeTxLost) {
         s->loseAfter = 2;
@@ -211,6 +222,8 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
         s.fw = fw;
         s.bytes = bytes;
         WF_LIFE *l = &s.life;
+        l->tx = &testTx;
+        l->rx = &testRx;
         l->owner = &s;
         l->ops = &ops;
         CHECK(!TestOpen(l, lifeSender));

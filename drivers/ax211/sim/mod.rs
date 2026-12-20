@@ -31,11 +31,16 @@ struct Pending {
     frame: RxFrame,
 }
 
+struct Incoming {
+    token: u64,
+    frame: RxFrame,
+}
+
 struct Port {
     firmware: Firmware,
     session: Session,
     tx: VecDeque<Pending>,
-    rx: VecDeque<RxFrame>,
+    rx: VecDeque<Incoming>,
     channel: u8,
     width: ChannelWidth,
     missed: u64,
@@ -118,11 +123,25 @@ impl Link {
         #[cfg(not(test))]
         let raw = false;
         if !raw && !self.ports[sender].session.complete(ticket, delivered) {
+            // All ordering and capacity checks already passed. The shared
+            // ring disagrees with our ownership, so don't try this slot again.
+            self.stop(sender);
             return false;
         }
         let pending = self.ports[sender].tx.pop_front().unwrap();
         if delivered {
-            self.ports[receiver].rx.push_back(pending.frame);
+            let token = if raw {
+                0
+            } else if let Some(id) = decoder::post(&mut self.ports[receiver].session) {
+                id
+            } else {
+                self.stop(receiver);
+                return false;
+            };
+            self.ports[receiver].rx.push_back(Incoming {
+                token,
+                frame: pending.frame,
+            });
         } else {
             self.ports[sender].failed += 1;
         }
@@ -323,21 +342,33 @@ impl RadioPhy for SimRadio {
         });
         port.submitted = next;
         link.pump(self.side);
-        Ok(())
+        link.check()
     }
 
     fn rx(&mut self) -> Result<Option<RxFrame>, PhyError> {
         let mut link = self.active()?;
-        let Some(raw) = link.ports[self.side].rx.pop_front() else {
+        let Some(incoming) = link.ports[self.side].rx.pop_front() else {
             return Ok(None);
         };
-        link.pump(1 - self.side);
         #[cfg(test)]
         if self.raw {
+            link.pump(1 - self.side);
             link.ports[self.side].received += 1;
-            return Ok(Some(raw));
+            return Ok(Some(incoming.frame));
         }
-        let decoded = decoder::receive(&mut link.ports[self.side].session, raw)?;
+        let result = decoder::receive(
+            &mut link.ports[self.side].session,
+            incoming.token,
+            incoming.frame,
+        );
+        if matches!(result, Err(PhyError::NotReady | PhyError::Transport(_))) {
+            link.stop(self.side);
+            return result;
+        }
+        // The receive page must be free before pumping another delivery.
+        link.pump(1 - self.side);
+        link.check()?;
+        let decoded = result?;
         if decoded.is_some() {
             link.ports[self.side].received += 1;
         } else {

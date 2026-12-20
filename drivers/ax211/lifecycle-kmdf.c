@@ -172,6 +172,17 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
     attributes.ParentObject = *device;
     status = WdfWaitLockCreate(&attributes, &o->packetLock);
     if (!NT_SUCCESS(status)) return status;
+    // Private CPU memory. No common buffer, device mapping or bus address.
+    WDFMEMORY memory;
+    PVOID storage = NULL;
+    status = WdfMemoryCreate(&attributes, PagedPool, 'tAfW', sizeof(WF_TX_RING), &memory, &storage);
+    if (!NT_SUCCESS(status)) return status;
+    RtlZeroMemory(storage, sizeof(WF_TX_RING));
+    o->life.tx = storage;
+    status = WdfMemoryCreate(&attributes, PagedPool, 'rAfW', sizeof(WF_RX_RING), &memory, &storage);
+    if (!NT_SUCCESS(status)) return status;
+    RtlZeroMemory(storage, sizeof(WF_RX_RING));
+    o->life.rx = storage;
     return WfStartupCreate(*device, &o->irq);
 }
 
@@ -235,12 +246,25 @@ WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET
 }
 
 _Use_decl_annotations_
-WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch,
+WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
+                                WF_PACKET_ID *ticket, WF_RX_POST *post)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_PACKET_KIND kind = WfLifePostRx(o->packetAccess ? &o->life : NULL, epoch, ticket, post);
+    WdfWaitLockRelease(o->packetLock);
+    return kind;
+}
+
+_Use_decl_annotations_
+WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                            const unsigned char *cd, size_t cdBytes,
                             const unsigned char *wire, size_t bytes, WF_PACKET *packet)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_PACKET_KIND kind = WfLifeRx(o->packetAccess ? &o->life : NULL, epoch, wire, bytes, packet);
+    WF_PACKET_KIND kind = WfLifeRx(o->packetAccess ? &o->life : NULL, epoch, ticket,
+                                  cd, cdBytes, wire, bytes, packet);
     WdfWaitLockRelease(o->packetLock);
     return kind;
 }

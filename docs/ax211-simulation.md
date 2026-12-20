@@ -114,16 +114,17 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 19 Rust tests passed, including malformed sender and payload checks,
+All 20 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
-completions. The C host suite passed 315,690 checks in both the regular
+completions. The C host suite passed 341,792 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them.
 
-With both packet sessions active, the 50-round run returned every pair with
-matching SHA-256 hashes. The per-round timers totaled 25.40 seconds and
-the longest round took 0.67 seconds. The separate 10, 50 and 100 MiB
+With the [send and receive rings](ax211.md#packet-storage-and-reuse)
+active, the 50-round run returned every pair with matching SHA-256 hashes.
+The per-round timers totaled 28.51 seconds and the longest round took
+0.72 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.

@@ -98,7 +98,7 @@ if ($BuildLifecycleLibrary) {
         if ($LASTEXITCODE) { throw 'Lifecycle library build failed.' }
         $symbols = & "$tools\dumpbin.exe" /nologo /linkermember:1 lifecycle\WindfallLifecycle.lib
         if ($LASTEXITCODE) { throw 'Lifecycle library inspection failed.' }
-        foreach ($entry in 'Create','OpenPackets','Configure','Tx','Complete','Rx') {
+        foreach ($entry in 'Create','OpenPackets','Configure','Tx','Complete','PostRx','Rx') {
             if (!($symbols -match "\bWfLifecycle$entry\b")) { throw "Missing WfLifecycle$entry" }
         }
     } finally {

@@ -19,7 +19,11 @@ WF_LIFE *WfSimCreate(void)
     if (!l) return NULL;
     l->ops = &ops;
     l->owner = l;
-    if (WfLifeBind(l)) return l;
+    l->tx = calloc(1, sizeof(*l->tx));
+    l->rx = calloc(1, sizeof(*l->rx));
+    if (l->tx && l->rx && WfLifeBind(l)) return l;
+    free(l->rx);
+    free(l->tx);
     free(l);
     return NULL;
 }
@@ -49,18 +53,31 @@ void WfSimDestroy(WF_LIFE *l)
 {
     WfSimStop(l);
     WfLifeRelease(l);
+    free(l->rx);
+    free(l->tx);
     free(l);
 }
 
 _Static_assert(sizeof(WF_TX_PLAN) == 2392 && offsetof(WF_TX_PLAN, bytes) == 12,
                "Check Rust TxPlan layout");
 
+_Static_assert(sizeof(WF_TX_RECORD) == 260, "Check Rust descriptor layout");
+
 unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *frame,
-                        size_t length, unsigned channel, WF_PACKET_ID expected, WF_TX_PLAN *out)
+                        size_t length, unsigned channel, WF_PACKET_ID expected,
+                        WF_TX_PLAN *out, WF_TX_RECORD *record)
 {
     WF_PACKET_ID ticket;
     if (l->nextTx != expected) return WfPacketClosed;
-    return (unsigned)WfLifeTx(l, epoch, frame, length, channel, &ticket, out);
+    WF_PACKET_KIND kind = WfLifeTx(l, epoch, frame, length, channel, &ticket, out);
+    if (kind == WfPacketData || kind == WfPacketAction) {
+        // Overwrite the planner output with the copy from the occupied slot.
+        if (ticket != expected || !WfTxInspect(l->tx, &l->queue, ticket, record, out)) {
+            WfLifeDrain(l);
+            return WfPacketClosed;
+        }
+    }
+    return (unsigned)kind;
 }
 
 unsigned WfSimComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
@@ -72,8 +89,16 @@ unsigned WfSimComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
 _Static_assert(sizeof(WF_PACKET) == 2368 && offsetof(WF_PACKET, payload) == 20,
                "Check Rust Packet layout");
 
-unsigned WfSimDecode(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *wire,
+_Static_assert(sizeof(WF_RX_POST) == 16, "Check Rust receive descriptor layout");
+
+unsigned WfSimPostRx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID *ticket, WF_RX_POST *post)
+{
+    return (unsigned)WfLifePostRx(l, epoch, ticket, post);
+}
+
+unsigned WfSimDecode(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                     const unsigned char *cd, size_t cdBytes, const unsigned char *wire,
                      size_t size, WF_PACKET *packet)
 {
-    return (unsigned)WfLifeRx(l, epoch, wire, size, packet);
+    return (unsigned)WfLifeRx(l, epoch, ticket, cd, cdBytes, wire, size, packet);
 }

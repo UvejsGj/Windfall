@@ -17,29 +17,76 @@ struct Packet {
 const _: () = assert!(size_of::<Packet>() == 2368 && std::mem::offset_of!(Packet, payload) == 20);
 
 unsafe extern "C" {
+    fn WfSimPostRx(
+        state: *mut std::ffi::c_void,
+        epoch: u64,
+        ticket: *mut u64,
+        post: *mut u8,
+    ) -> u32;
     fn WfSimDecode(
         state: *mut std::ffi::c_void,
         epoch: u64,
+        ticket: u64,
+        cd: *const u8,
+        cd_bytes: usize,
         wire: *const u8,
         size: usize,
         packet: *mut Packet,
     ) -> u32;
 }
 
+pub(super) fn post(session: &mut Session) -> Option<u64> {
+    let mut ticket = u64::MAX;
+    let mut td = [0u8; 16];
+    // SAFETY: both outputs are disjoint and match the C record sizes.
+    let kind = unsafe {
+        WfSimPostRx(
+            session.ptr.as_ptr(),
+            session.epoch,
+            &mut ticket,
+            td.as_mut_ptr(),
+        )
+    };
+    let slot = ticket % super::DEPTH as u64;
+    let mut expected = [0u8; 16];
+    expected[0] = (slot + 1) as u8;
+    expected[8..].copy_from_slice(&(slot * 4096).to_le_bytes());
+    (kind == 6 && td == expected && ticket != u64::MAX).then_some(ticket)
+}
+
 pub(super) fn receive(
     session: &mut Session,
+    ticket: u64,
     mut frame: RxFrame,
 ) -> Result<Option<RxFrame>, PhyError> {
     let len = frame.payload.len();
-    if !(24..=MAX_FRAME).contains(&len) {
-        return Err(PhyError::InvalidFrame(len));
-    }
     // Align the body of QoS data to a dword and simulate an included FCS.
     // This tests stripping both without claiming any real CRC measurement.
-    let qos = frame.payload[0] == 0x88;
+    let qos = frame.payload.first() == Some(&0x88);
     let header = if qos { 26 } else { 24 };
-    if len < header {
-        return Err(PhyError::InvalidFrame(len));
+    let mut cd = [0u8; 32];
+    cd[4] = (ticket % super::DEPTH as u64 + 1) as u8;
+    let mut packet = std::mem::MaybeUninit::<Packet>::uninit();
+    if !(header..=MAX_FRAME).contains(&len) {
+        // Consume the reserved page even if no valid MPDU can be built.
+        // SAFETY: the zero-length input is never read.
+        let kind = unsafe {
+            WfSimDecode(
+                session.ptr.as_ptr(),
+                session.epoch,
+                ticket,
+                cd.as_ptr(),
+                cd.len(),
+                std::ptr::null(),
+                0,
+                packet.as_mut_ptr(),
+            )
+        };
+        return Err(if kind == 0 {
+            PhyError::InvalidFrame(len)
+        } else {
+            PhyError::NotReady
+        });
     }
     let pad = if qos { 2 } else { 0 };
     let mpdu = len + pad + 4;
@@ -57,7 +104,6 @@ pub(super) fn receive(
     wire[72..72 + header].copy_from_slice(&frame.payload[..header]);
     wire[72 + header + pad..72 + pad + len].copy_from_slice(&frame.payload[header..]);
     wire[72 + mpdu - 4..72 + mpdu].fill(0xcc);
-    let mut packet = std::mem::MaybeUninit::<Packet>::uninit();
     // SAFETY: wire is readable for the exact notification length. The disjoint
     // output has the C layout checked on both sides. The synchronous decoder
     // clears the entire output before parsing and retains no pointers.
@@ -65,6 +111,9 @@ pub(super) fn receive(
         WfSimDecode(
             session.ptr.as_ptr(),
             session.epoch,
+            ticket,
+            cd.as_ptr(),
+            cd.len(),
             wire.as_ptr(),
             72 + mpdu,
             packet.as_mut_ptr(),
@@ -72,7 +121,7 @@ pub(super) fn receive(
     };
     match kind {
         1 => return Ok(None),
-        4 => return Err(PhyError::NotReady),
+        4 | 7 => return Err(PhyError::NotReady),
         2 | 3 => {}
         _ => return Err(PhyError::InvalidFrame(len)),
     }

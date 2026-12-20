@@ -25,6 +25,10 @@ static int QueueTests(void)
     l->binding = l->session = 1;
     l->phase = WfLifeReady;
     WF_QUEUE_PLAN plan;
+    CHECK(!TestOpen(l, lifeSender));
+    l->tx = &testTx;
+    CHECK(!TestOpen(l, lifeSender));
+    l->rx = &testRx;
     unsigned char reply[8] = {9,0,0,0,0xff,0xff};
     for (unsigned ch = 0; ch < 256; ++ch) {
         CHECK(!WfLifeOpenPackets(l, lifeSender, ch, 40, &plan));
@@ -54,7 +58,30 @@ static int QueueTests(void)
     status[36] = status[43] = 9;
     status[40] = 1;
     status[42] = 255;
-    l->nextTx = l->pending = 1;
+    unsigned char wire[4096];
+    size_t bytes = PacketFixture(wire, 136, 0, 0);
+    wire[76] = 2;
+    memcpy(wire + 82, lifeSender, 6);
+    WF_TX_PLAN tx;
+    WF_PACKET_ID ticket;
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &ticket, &tx) == WfPacketData && !ticket);
+    WF_TX_RECORD record;
+    WF_TX_PLAN copy;
+    CHECK(WfTxInspect(l->tx, &l->queue, ticket, &record, &copy));
+    CHECK(!memcmp(&copy, &tx, sizeof(tx)));
+    CHECK(record.slot[0] == 127 && !record.slot[1] && WfTxGet16(record.count) == bytes - 72);
+    CHECK(WfDword(record.descriptor + 4) == 127 * 4096 + 64);
+    CHECK(WfDword(record.descriptor + 14) == 127 * 4096 + 84);
+    CHECK(WfDword(record.descriptor + 24) == 127 * 4096 + 124);
+    CHECK(!WfTxStage(l->tx, &l->queue, ticket, &tx));
+    CHECK(!WfTxStage(l->tx, &l->queue, ticket + 128, &tx));
+    CHECK(!WfTxInspect(l->tx, &l->queue, ticket + 65536, &record, &copy));
+    CHECK(!record.descriptor[0] && !copy.span[0]);
+    for (unsigned i = 0; i < WF_TFH_BYTES; ++i) {
+        l->tx->descriptors[127][i] ^= 1;
+        CHECK(!WfTxInspect(l->tx, &l->queue, ticket, NULL, NULL));
+        l->tx->descriptors[127][i] ^= 1;
+    }
     for (size_t n = 0; n <= 49; ++n) {
         if (n != 48) CHECK(WfLifeComplete(l, id, 0, status, n) == WfTxRejected);
     }
@@ -74,13 +101,78 @@ static int QueueTests(void)
     CHECK(WfLifeComplete(l, id, 0, status, 48) == WfTxRejected && l->pending == 1);
     status[40] = 0x82;
     CHECK(WfLifeComplete(l, id, 0, status, 48) == WfTxDropped && !l->pending);
+    static const WF_TX_RING empty = {0};
+    CHECK(!memcmp(l->tx, &empty, sizeof(empty)));
     CHECK(WfLifeComplete(l, id, 0, status, 48) == WfTxRejected);
     // Replay the identical on-wire bytes a full 16-bit cycle later.
-    l->nextTx += 65536;
-    l->pending = 1;
+    l->nextTx = 65536;
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &ticket, &tx) == WfPacketData && ticket == 65536);
     CHECK(WfLifeComplete(l, id, 0, status, 48) == WfTxRejected && l->pending);
     s.loseAfter = 2;
     CHECK(WfLifeComplete(l, id, 65536, status, 48) == WfTxRejected && !l->queue.phase);
+    CHECK(!memcmp(l->tx, &empty, sizeof(empty)));
+    s.lost = 0;
+    id = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    CHECK(WfLifeConfigure(l, id, 1, reply, 8));
+    CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &ticket, &tx) == WfPacketData);
+    l->tx->counts[127][1] ^= 1;
+    CHECK(WfLifeComplete(l, id, ticket, status, 48) == WfTxRejected);
+    CHECK(!WfLifeCurrent(l, id) && !l->pending && !memcmp(l->tx, &empty, sizeof(empty)));
+
+    static const WF_RX_RING emptyRx = {0};
+    _Static_assert(sizeof(WF_RX_POST) == sizeof(WF_RX_TD) && WF_RX_COPY_BYTES == WF_RX_PAGE &&
+                   WF_PACKET_WINDOW == WF_RX_SEED, "Match queue-zero descriptors and seed");
+    id = TestOpen(l, lifeSender);
+    WF_RX_POST post;
+    WF_PACKET packet;
+    unsigned char cd[32] = {0};
+    for (unsigned round = 0; round < 33; ++round) {
+        unsigned base = round * WF_PACKET_WINDOW;
+        for (unsigned slot = 0; slot < WF_PACKET_WINDOW; ++slot) {
+            CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketPosted && ticket == base + slot);
+            CHECK(WfDword(post.bytes) == slot + 1 && WfDword(post.bytes + 8) == slot * 4096);
+        }
+        CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketFull && ticket == ~0ULL);
+        CHECK(WfLifeRx(l, id, base + 1, cd, 32, wire, bytes, &packet) == WfPacketStale);
+        CHECK(!packet.length && l->rx->pending == WF_PACKET_WINDOW);
+        for (unsigned slot = 0; slot < WF_PACKET_WINDOW; ++slot) {
+            cd[4] = (unsigned char)(slot + 1);
+            if (round) {
+                CHECK(WfLifeRx(l, id, base + slot - WF_PACKET_WINDOW, cd, 32, wire, bytes,
+                               &packet) == WfPacketStale && !packet.length);
+            }
+            CHECK(WfLifeRx(l, id, base + slot, cd, 32, wire, bytes, &packet) == WfPacketData);
+            CHECK(packet.length == bytes - 72 && !memcmp(packet.payload, wire + 72, packet.length));
+            CHECK(!memcmp(l->rx->page[slot], emptyRx.page[slot], WF_RX_COPY_BYTES));
+        }
+    }
+    // Rejected payloads release exactly one page. A bad completion, ownership
+    // mismatch or unexpected firmware restart closes the whole session.
+    CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketPosted);
+    cd[4] = 1;
+    CHECK(WfLifeRx(l, id, ticket, cd, 32, wire, 4097, &packet) == WfPacketInvalid);
+    CHECK(!l->rx->pending && !packet.length && WfLifeCurrent(l, id));
+    WfLifeDrain(l);
+    for (unsigned fault = 0; fault < 9; ++fault) {
+        id = TestOpen(l, lifeSender);
+        CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketPosted && !ticket);
+        memset(cd, 0, sizeof(cd));
+        cd[4] = 1;
+        if (fault == 0) cd[4] = 0;
+        if (fault == 1) cd[4] = 2;
+        if (fault == 2) cd[5] = 1;
+        if (fault == 3) cd[6] = 1;
+        if (fault == 4) l->rx->posted[0].bytes[15] ^= 1;
+        if (fault == 5) wire[4] = 1;
+        CHECK(WfLifeRx(l, id, ticket, fault == 6 ? NULL : cd, fault == 7 ? 31 : fault == 8 ? 33 : 32,
+                       wire, bytes, &packet) == WfPacketClosed);
+        wire[4] = 193;
+        CHECK(!packet.length && !WfLifeCurrent(l, id) && !memcmp(l->rx, &emptyRx, sizeof(emptyRx)));
+    }
+    id = TestOpen(l, lifeSender);
+    l->rx->next = ~0ULL;
+    CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketClosed && !l->queue.phase);
+    puts("PASS: private TX and RX windows, 4224 receive pages and ownership faults.");
     puts("PASS: software PHY, scheduler, command versions and single-frame TX responses.");
     return 0;
 }

@@ -24,5 +24,9 @@ _IRQL_requires_(PASSIVE_LEVEL)
 WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
                                  const unsigned char *reply, size_t bytes);
 _IRQL_requires_(PASSIVE_LEVEL)
-WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch,
+WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
+                                WF_PACKET_ID *ticket, WF_RX_POST *post);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                            const unsigned char *cd, size_t cdBytes,
                             const unsigned char *wire, size_t bytes, WF_PACKET *packet);

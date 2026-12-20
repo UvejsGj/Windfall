@@ -21,6 +21,7 @@ unsafe extern "C" {
         channel: u32,
         ticket: u64,
         out: *mut TxPlan,
+        record: *mut u8,
     ) -> u32;
 }
 
@@ -36,6 +37,7 @@ pub(super) fn prepare(
         return Err(PhyError::InvalidFrame(len));
     }
     let mut storage = std::mem::MaybeUninit::<TxPlan>::uninit();
+    let mut record = [0u8; 260];
     // SAFETY: both inputs are live for this call and disjoint from the output.
     // The host shim checks the same layout and retains no references.
     let kind = unsafe {
@@ -47,6 +49,7 @@ pub(super) fn prepare(
             channel.into(),
             ticket,
             storage.as_mut_ptr(),
+            record.as_mut_ptr(),
         )
     };
     match kind {
@@ -57,6 +60,20 @@ pub(super) fn prepare(
     }
     // SAFETY: on success the C function has initialized the whole output.
     let plan = unsafe { storage.assume_init() };
+    let slot = session.position(ticket) as usize % super::DEPTH;
+    let mut expected = [0u8; 260];
+    expected[0] = 3;
+    expected[256..258].copy_from_slice(&(len as u16).to_le_bytes());
+    expected[258..].copy_from_slice(&(slot as u16).to_le_bytes());
+    let mut offset = (slot * 4096 + 64) as u64;
+    for (tb, size) in expected[2..32].chunks_exact_mut(10).zip(plan.span) {
+        tb[..2].copy_from_slice(&(size as u16).to_le_bytes());
+        tb[2..].copy_from_slice(&offset.to_le_bytes());
+        offset += u64::from(size);
+    }
+    if record != expected || offset > ((slot + 1) * 4096) as u64 {
+        return Err(PhyError::Transport("AX211 ring descriptor mismatch".into()));
+    }
     let bytes = &plan.bytes;
     let (header, aligned, flags) = if frame[0] == 0x88 {
         (26, 28, 0x2d00u32)

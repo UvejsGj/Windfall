@@ -207,16 +207,35 @@ fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
     for (offset, bit) in [(1, 0x40), (16, 1), (24, 1)] {
         a.tx(&good, RATE).unwrap();
         // Simulate damage in transit, after the TX command was checked.
-        b.active().unwrap().ports[1].rx[0].payload[offset] ^= bit;
+        b.active().unwrap().ports[1].rx[0].frame.payload[offset] ^= bit;
         assert!(b.rx().unwrap().is_none());
     }
     a.tx(&good, RATE).unwrap();
-    b.active().unwrap().ports[1].rx[0].payload.pop();
+    b.active().unwrap().ports[1].rx[0].frame.payload.pop();
     assert!(matches!(b.rx(), Err(PhyError::InvalidFrame(_))));
     a.tx(&good, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, good);
     assert!(b.rx().unwrap().is_none());
     assert_eq!(b.active().unwrap().ports[1].filtered, 3);
+}
+
+#[test]
+fn invalid_receive_length_releases_a_page_but_duplicate_ownership_stops_the_link() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    for _ in 0..DEPTH {
+        a.tx(&good, RATE).unwrap();
+    }
+    b.active().unwrap().ports[1].rx[0].frame.payload.clear();
+    assert!(matches!(b.rx(), Err(PhyError::InvalidFrame(0))));
+    a.tx(&good, RATE).unwrap();
+    for _ in 0..DEPTH {
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    }
+    a.tx(&good, RATE).unwrap();
+    b.active().unwrap().ports[1].rx[0].token -= DEPTH as u64;
+    assert!(matches!(b.rx(), Err(PhyError::NotReady)));
+    assert!(a.health_check().is_err() && b.health_check().is_err());
 }
 
 #[test]
