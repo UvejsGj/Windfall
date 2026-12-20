@@ -58,6 +58,52 @@ fn validates_length_and_owns_an_immutable_copy_until_delivery() {
 }
 
 #[test]
+fn missed_windows_do_not_replay_after_dual_band_retune() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    assert!(a.capabilities().supports_5ghz);
+    for (i, channel) in [44, 149, 6].into_iter().cycle().take(60).enumerate() {
+        a.set_channel(channel).unwrap();
+        a.tx(&frame(0), RATE).unwrap();
+        b.tx(&frame(1), RATE).unwrap();
+        b.set_channel(channel).unwrap();
+        a.tx(&frame(i + 2), RATE).unwrap();
+        b.tx(&frame(i + 3), RATE).unwrap();
+        assert_eq!(b.rx().unwrap().unwrap().payload, frame(i + 2));
+        assert_eq!(a.rx().unwrap().unwrap().payload, frame(i + 3));
+        assert!(a.rx().unwrap().is_none() && b.rx().unwrap().is_none());
+    }
+    assert!(a.diag_summary().unwrap().contains("missed=60"));
+    assert!(b.diag_summary().unwrap().contains("missed=60"));
+}
+
+#[test]
+fn wide_frames_need_both_radios_tuned_and_invalid_retunes_are_atomic() {
+    use ChannelWidth::{Bw20, Bw40, Bw80};
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let wide = TxRate::Mcs {
+        mcs: 0,
+        width: Bw40,
+        short_gi: false,
+    };
+    a.set_channel_width(44, Bw40).unwrap();
+    b.set_channel(44).unwrap();
+    a.tx(&frame(1), wide).unwrap();
+    assert!(b.rx().unwrap().is_none());
+    assert!(matches!(b.tx(&frame(2), wide), Err(PhyError::Unsupported)));
+    b.tx(&frame(3), RATE).unwrap();
+    assert_eq!(a.rx().unwrap().unwrap().payload, frame(3));
+    b.set_channel_width(44, Bw40).unwrap();
+    for (channel, width) in [(165, Bw40), (37, Bw20), (44, Bw80)] {
+        assert!(matches!(
+            b.set_channel_width(channel, width),
+            Err(PhyError::InvalidChannel(..))
+        ));
+    }
+    a.tx(&frame(4), wide).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, frame(4));
+}
+
+#[test]
 fn channel_at_submission_and_timestamp_wrap() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     a.active().unwrap().clock_us = u32::MAX as u64;

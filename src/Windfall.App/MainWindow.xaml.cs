@@ -233,6 +233,7 @@ public partial class MainWindow : Window
     {
         try { await radio.MaintainAsync(_shutdown.Token); }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
+        catch (RadioSessionException ex) { await NetworkFailedAsync(ex); }
         catch (Exception) { await NetworkFailedAsync(new IOException("Lost the Windows radio service.")); }
     }
 

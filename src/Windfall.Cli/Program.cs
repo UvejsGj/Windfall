@@ -33,6 +33,12 @@ try
     if (useAwdl && (args.Contains("--bridge", StringComparer.OrdinalIgnoreCase)
                     || args.Contains("--yes", StringComparer.OrdinalIgnoreCase)))
         throw new ArgumentException("Use --awdl without --bridge or --yes. Confirm each incoming AirDrop.");
+    if (args[0].Equals("check-radio", StringComparison.OrdinalIgnoreCase))
+    {
+        if (args.Length != 1) throw new ArgumentException("Use check-radio without additional options.");
+        if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("Use check-awdl outside Windows.");
+        return RadioDiagnostics.Read().Print(Console.Out);
+    }
     if (args[0].Equals("check-awdl", StringComparison.OrdinalIgnoreCase))
     {
         Console.WriteLine(InfraWifiTransport.CheckAwdl());
@@ -91,6 +97,7 @@ static int PrintUsage()
           windfall send [--to <name>| --peer <host>] [--icon <image>] <file> [file...]
           windfall browse                   list nearby peers
           windfall check-awdl               inspect the local AirDrop link without sending anything
+          windfall check-radio              inspect Windows radio prerequisites without waking a provider
           windfall radio-stop               request an On-Demand radio shutdown (Windows)
 
         Add --awdl to receive, send or browse on a running awdl0 interface only.

@@ -359,6 +359,122 @@ public sealed class RadioLifecycleTests
     }
 
     [Fact]
+    public async Task Snapshot_reader_handles_fragmentation_and_ignores_non_state_messages()
+    {
+        string msg = """
+            {"event":"state","mode":"ondemand","effectiveMode":"ondemand","radio":"on","modeChanging":false}
+            """;
+        string wire = "{\"event\":\"log\"}\n" + new string(' ', 4090) + msg + "\r\n" + msg + "\n";
+        using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(wire));
+        var replies = new List<RadioState>();
+        await foreach (var state in RadioState.ReadSnapshotsAsync(stream)) replies.Add(state);
+        Assert.Equal([On, On], replies);
+    }
+
+    [Fact]
+    public async Task Snapshot_reader_rejects_unterminated_or_oversized_messages()
+    {
+        foreach (string wire in new[] { "{\"event\":\"log\"}", new string(' ', 256 * 1024 + 1) + "\n" })
+        {
+            using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(wire));
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            {
+                await foreach (var _ in RadioState.ReadSnapshotsAsync(stream)) Assert.Fail("Unexpected snapshot");
+            });
+        }
+        Assert.Throws<System.Text.Json.JsonException>(() =>
+            RadioState.Parse("""{"event":"state","radio":"on","radio":"off"}"""));
+    }
+
+    [Fact]
+    public void Snapshot_reads_health_and_ignores_network_names()
+    {
+        var state = RadioState.Parse("""
+            {"event":"state","mode":"ondemand","effectiveMode":"ondemand","radio":"on",
+             "modeChanging":false,"stationRetained":false,"deaf":true,"hardwareId":"8086:7A70",
+             "radioTrial":null,"ssid":"private","known":["private"]}
+            """);
+        Assert.Equal(On with { Deaf = true, HardwareId = "8086:7A70" }, state);
+        Assert.DoesNotContain("private", state.ToString());
+        Assert.Throws<InvalidOperationException>(() => RadioState.Parse("""
+            {"event":"state","mode":"ondemand","effectiveMode":"ondemand","radio":"off",
+             "modeChanging":false,"deaf":"false"}
+            """));
+    }
+
+    [Theory]
+    [InlineData("stationRetained", "true")]
+    [InlineData("radioTrial", "{}")]
+    [InlineData("deaf", "true")]
+    public async Task Unsafe_idle_snapshots_block_wake(string field, string value)
+    {
+        var state = RadioState.Parse($$"""
+            {"event":"state","mode":"ondemand","effectiveMode":"ondemand","radio":"off",
+             "modeChanging":false,"{{field}}":{{value}}}
+            """);
+        var pipe = new Control(state!.Value);
+        await using var radio = new WindowsRadio(pipe, TimeSpan.Zero);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => radio.StartAsync(() => false, default));
+        Assert.Empty(pipe.Commands);
+    }
+
+    [Fact]
+    public async Task Health_failure_stops_our_session_without_renewing_it()
+    {
+        var failed = On with { Deaf = true };
+        var pipe = new Control(Off, On, On, failed, failed, Off);
+        await using (var radio = new WindowsRadio(pipe, TimeSpan.Zero))
+        {
+            int checks = 0;
+            await radio.StartAsync(() => ++checks > 1, default);
+            Assert.True(await radio.KeepAliveAsync(default));
+            var error = await Assert.ThrowsAsync<RadioSessionException>(() => radio.KeepAliveAsync(default));
+            Assert.Contains("stopped receiving", error.Message);
+        }
+        Assert.Equal(["wake", "touch", "stop"], pipe.Commands);
+    }
+
+    [Fact]
+    public async Task Never_touch_or_auto_stop_after_an_adapter_or_session_change()
+    {
+        var pinned = On with { HardwareId = "card-a" };
+        foreach (var changed in new[] { On, On with { HardwareId = "card-b" },
+            pinned with { StationRetained = true }, pinned with { Trial = true },
+            pinned with { Changing = true }, pinned with { Radio = "off" } })
+        {
+            var pipe = new Control(Off, pinned, changed);
+            await using (var radio = new WindowsRadio(pipe, TimeSpan.Zero))
+            {
+                int checks = 0;
+                await radio.StartAsync(() => ++checks > 1, default);
+                await Assert.ThrowsAsync<RadioSessionException>(() => radio.KeepAliveAsync(default));
+            }
+            Assert.Equal(["wake"], pipe.Commands);
+        }
+    }
+
+    [Fact]
+    public async Task Reject_a_different_adapter_during_wake()
+    {
+        var pipe = new Control(Off with { HardwareId = "card-a" }, On with { HardwareId = "card-b" });
+        await using (var radio = new WindowsRadio(pipe, TimeSpan.Zero))
+            await Assert.ThrowsAsync<RadioSessionException>(() => radio.StartAsync(() => false, default));
+        Assert.Equal(["wake"], pipe.Commands);
+    }
+
+    [Fact]
+    public async Task Auto_stop_rechecks_identity_even_without_a_keepalive()
+    {
+        var pipe = new Control(Off, On with { HardwareId = "card-a" }, On with { HardwareId = "card-b" });
+        var radio = new WindowsRadio(pipe, TimeSpan.Zero);
+        int checks = 0;
+        await radio.StartAsync(() => ++checks > 1, default);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => radio.DisposeAsync().AsTask());
+        Assert.True(pipe.Closed);
+        Assert.Equal(["wake"], pipe.Commands);
+    }
+
+    [Fact]
     public async Task A_session_we_start_is_released_exactly_once()
     {
         var pipe = new Control(Off, On with { Radio = "starting" }, On, On, On with { Changing = true }, Off);
@@ -377,6 +493,7 @@ public sealed class RadioLifecycleTests
     [InlineData("concurrent", "ondemand", "off", false)]
     [InlineData("ondemand", "ondemand", "starting", true)]
     [InlineData("ondemand", "ondemand", "on", false)]
+    [InlineData("ondemand", "ondemand", "unknown", false)]
     [InlineData("ondemand", "ondemand", "off", true)]
     [InlineData("off", "off", "off", false)]
     public async Task No_control_commands_when_busy_or_mode_is_wrong(string mode, string effective, string value, bool changing)
@@ -402,6 +519,15 @@ public sealed class RadioLifecycleTests
         var pipe = new Control(Off, On, Off) { FailWake = true };
         await using (var session = new WindowsRadio(pipe, TimeSpan.Zero))
             await Assert.ThrowsAsync<IOException>(() => session.StartAsync(() => false, CancellationToken.None));
+        Assert.Equal(["wake", "stop"], pipe.Commands);
+    }
+
+    [Fact]
+    public async Task Failed_wake_is_cancelled_even_if_the_provider_still_reports_off()
+    {
+        var pipe = new Control(Off, Off, Off) { FailWake = true };
+        await using (var session = new WindowsRadio(pipe, TimeSpan.Zero))
+            await Assert.ThrowsAsync<IOException>(() => session.StartAsync(() => false, default));
         Assert.Equal(["wake", "stop"], pipe.Commands);
     }
 

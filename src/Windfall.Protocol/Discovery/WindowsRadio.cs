@@ -9,20 +9,58 @@ namespace Windfall.Protocol.Discovery;
 
 // Interoperability with the local NekoDrop service, when separately provisioned.
 // The radio is the only dependency. Files, peer identities and TLS stay in Windfall.
-internal readonly record struct RadioState(string Mode, string Effective, string Radio, bool Changing)
+internal readonly record struct RadioState(string Mode, string Effective, string Radio, bool Changing,
+    bool StationRetained = false, bool Deaf = false, bool Trial = false, string? HardwareId = null)
 {
     public bool OnDemand => Mode == "ondemand" && Effective == "ondemand";
-    public bool Idle => OnDemand && !Changing && Radio == "off";
+    public bool Controllable => OnDemand && !Changing && !StationRetained && !Trial &&
+        Radio is "off" or "starting" or "on" or "error";
+    public bool Idle => Controllable && !Deaf && Radio == "off";
 
     internal static RadioState? Parse(string line)
     {
         using var doc = JsonDocument.Parse(line);
         var item = doc.RootElement;
         if (item.GetProperty("event").GetString() != "state") return null;
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in item.EnumerateObject())
+            if (!keys.Add(property.Name)) throw new JsonException("Duplicate radio status field.");
         return new RadioState(item.GetProperty("mode").GetString() ?? "",
             item.GetProperty("effectiveMode").GetString() ?? "",
             item.GetProperty("radio").GetString() ?? "",
-            item.GetProperty("modeChanging").GetBoolean());
+            item.GetProperty("modeChanging").GetBoolean(),
+            item.TryGetProperty("stationRetained", out var retained) && retained.GetBoolean(),
+            item.TryGetProperty("deaf", out var deaf) && deaf.GetBoolean(),
+            item.TryGetProperty("radioTrial", out var trial) && trial.ValueKind != JsonValueKind.Null,
+            item.TryGetProperty("hardwareId", out var id) ? id.GetString() : null);
+    }
+
+    internal static async IAsyncEnumerable<RadioState> ReadSnapshotsAsync(Stream stream)
+    {
+        // The service can include network lists and unrelated notifications.
+        // Bound each record even if the provider never sends a newline.
+        const int limit = 256 * 1024;
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true),
+            detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        var buffer = new char[4096];
+        var line = new StringBuilder();
+        int count;
+        while ((count = await reader.ReadAsync(buffer.AsMemory()).ConfigureAwait(false)) != 0)
+        {
+            int start = 0;
+            while (start < count)
+            {
+                int end = Array.IndexOf(buffer, '\n', start, count - start);
+                int length = (end < 0 ? count : end) - start;
+                if (line.Length + length > limit) throw new InvalidDataException("Oversized radio message.");
+                line.Append(buffer, start, length);
+                if (end < 0) break;
+                if (Parse(line.ToString()) is { } state) yield return state;
+                line.Clear();
+                start = end + 1;
+            }
+        }
+        if (line.Length != 0) throw new InvalidDataException("Incomplete radio message.");
     }
 }
 
@@ -66,12 +104,11 @@ internal sealed class RadioPipe : IRadioControl
         // the window is idle so an old "off" cannot accumulate in a reader queue.
         try
         {
-            using var reader = new StreamReader(_pipe, Encoding.UTF8, leaveOpen: true);
-            while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
-                if (RadioState.Parse(line) is { } state) _states.Writer.TryWrite(state);
+            await foreach (var state in RadioState.ReadSnapshotsAsync(_pipe).ConfigureAwait(false))
+                _states.Writer.TryWrite(state);
             _states.Writer.TryComplete(new IOException("The radio service disconnected."));
         }
-        catch (Exception ex) { _states.Writer.TryComplete(ex); }
+        catch (Exception) { _states.Writer.TryComplete(new IOException("Cannot read the radio service status.")); }
     }
 
     public Task SendAsync(string command, CancellationToken ct)
@@ -88,6 +125,12 @@ internal sealed class RadioPipe : IRadioControl
     }
 }
 
+// Only fixed local messages may be surfaced in the desktop status.
+public sealed class RadioSessionException : IOException
+{
+    internal RadioSessionException(string message) : base(message) { }
+}
+
 /// <summary>
 /// A provider wake can temporarily rebind the Wi-Fi adapter. Windfall does not
 /// install anything, configure profiles or change the provider's persistent mode.
@@ -97,6 +140,7 @@ public sealed class WindowsRadio : IAsyncDisposable
     private readonly IRadioControl _control;
     private readonly TimeSpan _poll;
     private bool _requested;
+    private string? _hardwareId;
     private bool _disposed;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -116,11 +160,23 @@ public sealed class WindowsRadio : IAsyncDisposable
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(35));
         var token = deadline.Token;
+        await _gate.WaitAsync(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            await WakeAsync(linkReady, token);
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task WakeAsync(Func<bool> linkReady, CancellationToken token)
+    {
         if (_requested || linkReady())
             throw new InvalidOperationException("An AWDL link is already active. Use --awdl to attach without changing it.");
         var state = await _control.ReadAsync(token);
         if (!state.Idle)
-            throw new InvalidOperationException("Requires an idle provider in On-Demand mode. Existing session left alone.");
+            throw new InvalidOperationException("Requires an idle On-Demand radio without a retained station or radio trial.");
+        _hardwareId = state.HardwareId;
         // Even a partial write may have reached the service. Dispose also runs after failed startup.
         _requested = true;
         await _control.SendAsync("wake", token);
@@ -128,10 +184,23 @@ public sealed class WindowsRadio : IAsyncDisposable
         {
             await Task.Delay(_poll, token);
             state = await _control.ReadAsync(token);
-            if (!state.OnDemand || state.Radio == "error")
-                throw new IOException("Radio startup failed or the provider mode changed.");
-            if (state.Radio == "on" && !state.Changing && linkReady()) return;
+            CheckSession(state);
+            if (state.Radio == "on" && linkReady()) return;
         }
+    }
+
+    private void CheckSession(RadioState state)
+    {
+        // Some providers identify the adapter only after wake. Once known,
+        // losing or switching it invalidates our authority to touch or stop.
+        _hardwareId ??= state.HardwareId;
+        if (!state.Controllable || !string.Equals(state.HardwareId, _hardwareId, StringComparison.OrdinalIgnoreCase))
+        {
+            _requested = false;
+            throw new RadioSessionException("The radio provider changed session or adapter. Check its status before continuing.");
+        }
+        if (state.Deaf) throw new RadioSessionException("The radio stopped receiving. Check the provider before retrying.");
+        if (state.Radio == "error") throw new RadioSessionException("The radio provider reported an error.");
     }
 
     public async Task MaintainAsync(CancellationToken ct)
@@ -141,27 +210,52 @@ public sealed class WindowsRadio : IAsyncDisposable
             await Task.Delay(TimeSpan.FromSeconds(4), ct);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(3));
-            await _gate.WaitAsync(deadline.Token);
-            try
-            {
-                if (!_requested || _disposed) return;
-                var state = await _control.ReadAsync(deadline.Token);
-                if (!state.OnDemand || state.Radio != "on" || state.Changing)
-                    throw new IOException("The radio session changed. Restart Windfall.");
-                await _control.SendAsync("touch", deadline.Token);
-            }
-            finally { _gate.Release(); }
+            if (!await KeepAliveAsync(deadline.Token)) return;
         }
+    }
+
+    internal async Task<bool> KeepAliveAsync(CancellationToken token)
+    {
+        await _gate.WaitAsync(token);
+        try
+        {
+            if (!_requested || _disposed) return false;
+            var state = await _control.ReadAsync(token);
+            CheckSession(state);
+            if (state.Radio != "on")
+            {
+                _requested = false;
+                throw new RadioSessionException("The radio session ended. Restart Windfall.");
+            }
+            await _control.SendAsync("touch", token);
+            return true;
+        }
+        finally { _gate.Release(); }
     }
 
     // Used by the independent recovery command after explicit user confirmation.
     public async Task ReleaseAsync()
     {
+        await _gate.WaitAsync();
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            await StopAsync();
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task StopAsync()
+    {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = deadline.Token;
         var state = await _control.ReadAsync(token);
-        if (!state.OnDemand)
-            throw new InvalidOperationException("The provider is not in On-Demand mode. Use its own recovery tool.");
+        if (!state.Controllable || (_requested && _hardwareId != null &&
+            !string.Equals(state.HardwareId, _hardwareId, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Cannot safely stop this radio session. Use the provider's recovery tool.");
+        // A wake may still be pending while the provider reports "off".
+        // Cancel our request even then, but never stop an idle provider
+        // from the separate recovery command.
         if (state.Idle && !_requested) return;
         await _control.SendAsync("stop", token);
         do
@@ -180,7 +274,7 @@ public sealed class WindowsRadio : IAsyncDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            try { if (_requested) await ReleaseAsync(); }
+            try { if (_requested) await StopAsync(); }
             finally { _control.Dispose(); }
         }
         finally { _gate.Release(); }

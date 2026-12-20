@@ -7,7 +7,9 @@ mod tests;
 
 use awdl_core::{AWDL_CHANNEL, frame::min_mac_header_len};
 use firmware::Firmware;
-use radio_phy::{ChannelWidth, PhyError, RadioPhy, RxFrame, TxRate};
+use radio_phy::{
+    ChannelWidth, PhyError, RadioCapabilities, RadioPhy, RxFrame, TxRate, validate_channel_width,
+};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,6 +23,8 @@ struct Port {
     tx: VecDeque<RxFrame>,
     rx: VecDeque<RxFrame>,
     channel: u8,
+    width: ChannelWidth,
+    missed: u64,
     rssi: bool,
     submitted: u64,
     received: u64,
@@ -34,6 +38,8 @@ impl Port {
             tx: VecDeque::with_capacity(DEPTH),
             rx: VecDeque::with_capacity(DEPTH),
             channel: AWDL_CHANNEL,
+            width: ChannelWidth::Bw20,
+            missed: 0,
             rssi: true,
             submitted: 0,
             received: 0,
@@ -123,6 +129,14 @@ impl Drop for SimRadio {
 }
 
 impl RadioPhy for SimRadio {
+    fn capabilities(&self) -> RadioCapabilities {
+        RadioCapabilities {
+            supports_5ghz: true,
+            max_width: ChannelWidth::Bw40,
+            ..Default::default()
+        }
+    }
+
     fn health_check(&mut self) -> Result<(), PhyError> {
         self.active().map(drop)
     }
@@ -150,22 +164,36 @@ impl RadioPhy for SimRadio {
     }
 
     fn set_channel_width(&mut self, channel: u8, width: ChannelWidth) -> Result<(), PhyError> {
-        if !(1..=14).contains(&channel) || width != ChannelWidth::Bw20 {
+        validate_channel_width(channel, width)?;
+        if width == ChannelWidth::Bw80 {
             return Err(PhyError::InvalidChannel(channel, width));
         }
-        self.active()?.ports[self.side].channel = channel;
+        let mut link = self.active()?;
+        let port = &mut link.ports[self.side];
+        port.channel = channel;
+        port.width = width;
         Ok(())
     }
 
-    fn tx(&mut self, frame: &[u8], _rate: TxRate) -> Result<(), PhyError> {
+    fn tx(&mut self, frame: &[u8], rate: TxRate) -> Result<(), PhyError> {
         if !(min_mac_header_len(frame)..=MAX_FRAME).contains(&frame.len()) {
             return Err(PhyError::InvalidFrame(frame.len()));
         }
         let mut link = self.active()?;
         let peer = 1 - self.side;
         let channel = link.ports[self.side].channel;
-        if link.ports[peer].channel != channel {
-            // No reception on another channel. Submission cannot promise delivery.
+        // Legacy and 20 MHz traffic uses the primary even on a wider tuning.
+        let width = match rate {
+            TxRate::Mcs { width, .. } => width,
+            _ => ChannelWidth::Bw20,
+        };
+        if width != ChannelWidth::Bw20 && width != link.ports[self.side].width {
+            return Err(PhyError::Unsupported);
+        }
+        if link.ports[peer].channel != channel
+            || (width != ChannelWidth::Bw20 && link.ports[peer].width != width)
+        {
+            link.ports[self.side].missed += 1;
             return Ok(());
         }
         if link.ports[self.side].tx.len() == DEPTH {
@@ -203,12 +231,15 @@ impl RadioPhy for SimRadio {
         let link = self.active().ok()?;
         let port = &link.ports[self.side];
         Some(format!(
-            "AX211 simulation tx={} rx={} busy={} pending={}/{}",
+            "AX211 simulation tx={} rx={} busy={} pending={}/{} channel={}/{:?} missed={}",
             port.submitted,
             port.received,
             port.busy,
             port.tx.len(),
-            port.rx.len()
+            port.rx.len(),
+            port.channel,
+            port.width,
+            port.missed
         ))
     }
 }

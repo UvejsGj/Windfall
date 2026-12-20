@@ -64,9 +64,14 @@ test harness. The Windows app's normal consent behavior is unchanged.
   `Busy` before accepting the frame. Processing a receive frees capacity.
   Stopping either end clears both directions. The model uses owned buffers
   and a shared lock. It performs no DMA or kernel calls to a radio driver.
-- The AWDL engine runs on a simulated 20 MHz channel with unrestricted
-  transmit timing. The link models matching channels, frame lengths and
-  timestamps. It omits real radio timing, propagation, interference, hardware
+- The simulated pair starts on a 20 MHz channel. Each side can independently
+  tune to 2.4 or 5 GHz using the shared channel plan. Both ends must be on
+  the same primary channel when a frame is submitted. A 40 MHz MCS frame
+  requires 40 MHz at both ends. Invalid retunes preserve the previous tuning.
+  The `missed` counter records frames lost to different channels or receive
+  widths. Tests cycle through channels 44, 149 and 6 in both directions.
+  These virtual settings do not authorize or initiate any real transmission.
+  The model omits real radio timing, propagation, interference, hardware
   acknowledgements and interrupt behavior. Elapsed times are local test
   measurements only.
 
@@ -83,7 +88,16 @@ Each round checks the file count, names, total bytes and both SHA-256
 digests. The larger suites also force a disconnect after 1 MiB and a
 missing final response. Both must report failure and allow rediscovery.
 
-### Recorded Windows x64 run
+### Dual-band simulator verification on Windows x64
+
+All 13 Rust tests passed. The transfer harness completed ten consecutive
+two-file round trips and six large-file rounds (10, 50, 100, 100, 500 and
+1,024 MiB, each with a companion file). All 16 pairs matched both SHA-256
+digests. Forced disconnects, rediscovery, partial-file cleanup and decline
+checks passed. Channel changes were exercised separately by Rust tests.
+The file transfers ran entirely on the PC.
+
+### Original Windows x64 run
 
 | Check | Result |
 | --- | --- |
