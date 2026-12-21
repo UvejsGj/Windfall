@@ -127,7 +127,7 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
         WF_STREAM_ITEM *item = &s->items[(s->head + s->count + i) % WF_STREAM_DEPTH];
         item->origin = origins[i];
         // A delayed record may never match a request made after its arrival.
-        item->issuedTx = l->nextTx;
+        item->issuedTx = l->nextTx - l->queue.staged;
         item->issuedRx = l->rx->next;
         item->bound = l->stationEpoch == epoch;
         item->length = (WfDword(wire + offset) & 0x3fffu) + 4u;

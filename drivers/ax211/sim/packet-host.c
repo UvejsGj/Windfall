@@ -107,15 +107,7 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *fra
                         size_t length, unsigned channel, WF_PACKET_ID *issued,
                         WF_TX_PLAN *out, WF_TX_RECORD *record)
 {
-    WF_PACKET_KIND kind = WfLifeTx(l, epoch, frame, length, channel, issued, out);
-    if (kind == WfPacketData || kind == WfPacketAction) {
-        // Overwrite the planner output with the copy from the occupied slot.
-        if (!WfTxInspect(l->tx, &l->queue, *issued, record, out)) {
-            WfLifeDrain(l);
-            return WfPacketClosed;
-        }
-    }
-    return (unsigned)kind;
+    return (unsigned)WfLifeTxOne(l, epoch, frame, length, channel, issued, out, record);
 }
 
 _Static_assert(sizeof(WF_DELIVERY) == 2384 && offsetof(WF_DELIVERY, resolved) == 8 &&

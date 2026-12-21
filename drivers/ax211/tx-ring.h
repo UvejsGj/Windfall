@@ -18,6 +18,8 @@ typedef struct {
     unsigned char counts[WF_PACKET_WINDOW][2];
     WF_PACKET_ID owner[WF_PACKET_WINDOW];
     unsigned char used[WF_PACKET_WINDOW];
+    // Serialized planning scratch. No command may escape through stage.
+    WF_TX_PLAN scratch;
 } WF_TX_RING;
 
 typedef char WF_TX_PAGE_FITS[WF_TX_OFFSET + WF_TX_CAPACITY <= WF_TX_STRIDE ? 1 : -1];
@@ -53,6 +55,9 @@ static inline int WfTxDescribe(const unsigned char *cmd, unsigned slot, unsigned
     unsigned pad = header == 26 ? 2u : 0u;
     if (len < header + 16 || len > WF_MPDU_MAX || cmd[6] != 2 || cmd[7] ||
         WfDword(cmd + 8) != (pad ? 0x2d00u : 0x0c00u)) return 0;
+    for (unsigned i = 12; i < WF_TX_PREFIX; ++i)
+        if (cmd[i]) return 0;
+    if (pad && (cmd[WF_TX_PREFIX + header] || cmd[WF_TX_PREFIX + header + 1])) return 0;
     unsigned sizes[3] = {WF_TX_FIRST, WF_TX_PREFIX + header + pad - WF_TX_FIRST, len - header};
     out->descriptor[0] = 3;
     unsigned offset = slot * WF_TX_STRIDE + WF_TX_OFFSET;

@@ -147,7 +147,7 @@ Every record goes through [simulated completion interrupts](ax211.md#replaying-c
 before it can reach the protocol engine.
 The simulator uses the same [deferred publication policy](ax211.md#deferred-publication-on-windows)
 as the driver library, with synchronous calls under the link lock.
-The C host suite passed 398,667 checks in both the regular
+The C host suite passed 400,156 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies

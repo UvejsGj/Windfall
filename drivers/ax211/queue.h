@@ -21,7 +21,7 @@ typedef struct {
 typedef struct {
     WF_QUEUE_PHASE phase;
     unsigned char requestIndex;
-    unsigned id, initial;
+    unsigned id, initial, staged;
     WF_PACKET_ID first;
     WF_PACKET_ID waitingSince, lastPoll;
     int waiting;

@@ -275,6 +275,32 @@ int WfLifecyclePoll(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
 }
 
 _Use_decl_annotations_
+WF_PACKET_KIND WfLifecycleStageTx(WDFDEVICE device, WF_PACKET_ID epoch,
+                                 const unsigned char *frame, size_t length, unsigned channel,
+                                 WF_PACKET_ID *ticket)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_PACKET_KIND kind = WfLifeStageTx(o->packetAccess ? &o->life : NULL, epoch,
+                                       frame, length, channel, ticket);
+    WdfWaitLockRelease(o->packetLock);
+    return kind;
+}
+
+_Use_decl_annotations_
+WF_HANDOFF_RESULT WfLifecycleHandoff(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                     WF_TX_RECORD *records, WF_TX_PLAN *plans,
+                                     unsigned capacity, unsigned *written)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_HANDOFF_RESULT result = WfLifeHandoff(o->packetAccess ? &o->life : NULL, epoch,
+                                             first, records, plans, capacity, written);
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
 WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,
                             WF_PACKET_ID *ticket, WF_TX_PLAN *plan)

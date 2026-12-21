@@ -47,6 +47,16 @@ WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
 // caller's session. Use a new open/configure sequence before submitting.
 _IRQL_requires_(PASSIVE_LEVEL)
 int WfLifecyclePoll(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID nowMs);
+// Staging returns only a ticket. Handoff requires disjoint caller-owned
+// arrays of capacity elements in heap storage, never on the kernel stack.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_KIND WfLifecycleStageTx(WDFDEVICE device, WF_PACKET_ID epoch,
+                                 const unsigned char *frame, size_t length, unsigned channel,
+                                 WF_PACKET_ID *ticket);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_HANDOFF_RESULT WfLifecycleHandoff(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                     WF_TX_RECORD *records, WF_TX_PLAN *plans,
+                                     unsigned capacity, unsigned *written);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,
