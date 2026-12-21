@@ -248,6 +248,7 @@ static int FirmwareTests(const unsigned char *pci)
 #include "stream-tests.h"
 #include "service-tests.h"
 #include "capture-tests.h"
+#include "channel-tests.h"
 #include "recovery-tests.h"
 
 static int LinkTests(void)
@@ -335,6 +336,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(StreamTests() == 0);
     CHECK(ServiceTests() == 0);
     CHECK(CaptureTests() == 0);
+    CHECK(ChannelTests() == 0);
     CHECK(SnapshotTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
     CHECK(ControllerTests(pci) == 0);
@@ -352,7 +354,7 @@ int wmain(int argc, WCHAR **argv)
             return 5;
         }
         WF_IMAGE profile;
-        int result = !WfParseImage(data, WF_UCODE_SIZE, &profile) || !profile.packetVersions;
+        int result = !WfParseImage(data, WF_UCODE_SIZE, &profile) || !WfRadioFixture(&profile);
         if (!result) result = CycleTests(pci, data, WF_UCODE_SIZE);
         if (!result) result = PhysicalCycles(pci, data, WF_UCODE_SIZE);
         if (!result) result = LifeScenarios(pci, data, WF_UCODE_SIZE);

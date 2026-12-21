@@ -1,6 +1,7 @@
 // Shared metadata parser. No firmware instructions are interpreted.
 // Field definitions and source provenance are documented in docs/ax211.md.
 #pragma once
+#include <string.h>
 #include "probe.h"
 #include "layout.h"
 
@@ -20,10 +21,50 @@ typedef struct {
 } WF_TLV;
 
 typedef struct {
+    unsigned mac, link, station, nvm, mcc;
+} WF_RADIO_VERSIONS;
+
+// Record only explicitly advertised versions. A missing STA_CONFIG
+// entry is not evidence for either a default layout or lack of support.
+static inline int WfRadioVersions(const unsigned char *p, size_t n, WF_RADIO_VERSIONS *out)
+{
+    WF_RADIO_VERSIONS v = {0};
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!p || !n || n % 4) return 0;
+    for (; n; n -= 4, p += 4) {
+        unsigned *field;
+        unsigned value = p[2];
+        switch (((unsigned)p[1] << 8) | p[0]) {
+        case 0x0308: field = &v.mac; break;
+        case 0x0309: field = &v.link; break;
+        case 0x030a: field = &v.station; break;
+        case 0x0c02: field = &v.nvm; value = p[3]; break;
+        case 0x01c8: field = &v.mcc; value = p[3]; break;
+        default: continue;
+        }
+        if (*field || !value || value == 99 || (value == 0xff) ||
+            ((field == &v.nvm || field == &v.mcc) ? p[2] != 1 : p[3] != 0)) return 0;
+        *field = value;
+    }
+    *out = v;
+    return 1;
+}
+
+typedef struct {
     unsigned int api, build, mac, rf, processors, sections, aliveVersion, resetHandshake;
     WF_LAYOUT layout;
     unsigned packetVersions;
+    WF_RADIO_VERSIONS radio;
+    unsigned mcc11ax;
 } WF_IMAGE;
+
+static inline int WfRadioFixture(const WF_IMAGE *image)
+{
+    return image && image->api == WF_FW_API && image->packetVersions && image->mcc11ax &&
+           image->radio.mac == 2 && image->radio.link == 2 && !image->radio.station &&
+           image->radio.nvm == 4 && image->radio.mcc == 6;
+}
 
 // Separate compatibility gate for the software packet path. A valid
 // identity/ALIVE image alone does not establish these command formats.
@@ -73,6 +114,7 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
     WF_CURSOR cursor = {bytes + 88, length - 88};
     WF_GROUP group = WfLmac;
     unsigned resetWord = 0;
+    unsigned mccWord = 0;
     WF_TLV r;
     while (cursor.left) {
         if (!WfNextRecord(&cursor, &r)) return 0;
@@ -83,6 +125,10 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
                 if (resetWord) return 0;
                 resetWord = 1;
                 info.resetHandshake = (WfDword(r.data + 4) >> 25) & 1u;
+            } else if (WfDword(r.data) == 2) {
+                if (mccWord) return 0;
+                mccWord = 1;
+                info.mcc11ax = (WfDword(r.data + 4) >> 25) & 1u; // capability 89
             }
             break;
         case 48: // CMD_VERSIONS: command, group, command version, notification version
@@ -94,6 +140,7 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
             }
             if (!info.aliveVersion) return 0;
             info.packetVersions = WfPacketVersions(r.data, r.length);
+            if (!WfRadioVersions(r.data, r.length, &info.radio)) return 0;
             break;
         case 36: // FW_VERSION
             if (info.api || r.length != 12 || WfDword(r.data) != WF_FW_API) return 0;

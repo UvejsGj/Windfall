@@ -12,8 +12,50 @@
 #include "pinned.h"
 #include "firmware.h"
 #include "startup-host.h"
+#include "channel.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
+
+// Fixed caller buffers. Reject directories, devices and reparse points,
+// and refuse extra trailing bytes instead of parsing a truncated prefix.
+static DWORD ReadReply(const WCHAR *path, BYTE *out, DWORD capacity)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD read = 0;
+    BOOL ok = GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) &&
+              !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+              !info.nFileSizeHigh && info.nFileSizeLow && info.nFileSizeLow <= capacity &&
+              ReadFile(h, out, info.nFileSizeLow, &read, NULL) && read == info.nFileSizeLow;
+    CloseHandle(h);
+    return ok ? read : 0;
+}
+
+static int InspectChannel(const WCHAR *nvPath, const WCHAR *mccPath)
+{
+    BYTE nvm[WF_NVM_V4_BYTES], mcc[WF_MCC_MAX_BYTES];
+    DWORD n = ReadReply(nvPath, nvm, sizeof(nvm));
+    DWORD m = ReadReply(mccPath, mcc, sizeof(mcc));
+    WF_CHANNEL_REPORT r;
+    if (!WfInspectChannel6(nvm, n, mcc, m, &r)) {
+        puts("Missing or malformed offline reply bodies. No channel decision.");
+        return 5;
+    }
+    printf("Channel 6 offline flags. NVM %08X (%u entries), MCC %08X (%u entries).\n",
+           r.nvmFlags, r.nvmCount, r.mccFlags, r.mccCount);
+    unsigned warnings = WfChannelWarnings(&r);
+    if (warnings & WfNoBand) puts("2.4 GHz capability missing.");
+    if (warnings & WfNoChains) puts("Missing transmit or receive chains.");
+    if (warnings & WfNoProfile) puts("Regional profile unavailable or inconclusive.");
+    if (warnings & WfNoValid) puts("Channel validity missing.");
+    if (warnings & WfNoActive) puts("Active channel flag missing.");
+    if (warnings & WfNoWidth) puts("20 MHz flag missing.");
+    if (warnings & WfRestrictions) puts("Radar or indoor restrictions present.");
+    puts("Unauthenticated snapshots only. Physical transmission remains disabled.");
+    return warnings ? 6 : 0;
+}
 
 static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
 {
@@ -21,7 +63,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
     BYTE *data = ReadPinned(ucode, imageBytes, WF_UCODE_SHA256);
     WF_IMAGE image = {0};
     BOOL ok = data && WfParseImage(data, imageBytes, &image) &&
-              image.resetHandshake && image.packetVersions && HostStagePinned(data, imageBytes);
+              image.resetHandshake && WfRadioFixture(&image) && HostStagePinned(data, imageBytes);
     if (data) HeapFree(GetProcessHeap(), 0, data);
     if (!ok) {
         puts("Cannot verify or prepare the firmware fixture in host memory.");
@@ -44,6 +86,10 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
     printf("Firmware startup notification: ALIVE v%u.\n", image.aliveVersion);
     puts("Firmware advertises the reset handshake. No reset issued.");
     puts("Offline packet formats match the simulator. No radio commands sent.");
+    printf("MAC v%u and link v%u. Station version unlisted. Physical setup disabled.\n",
+           image.radio.mac, image.radio.link);
+    printf("NVM reply v%u and MCC reply v%u. No live channel permissions checked.\n",
+           image.radio.nvm, image.radio.mcc);
     puts("Offline copy verified: 13944 loader bytes and 58 runtime sections.");
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);
@@ -223,6 +269,8 @@ static int CheckPresent(BOOL query, BOOL package, BOOL receive)
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 4 && !wcscmp(argv[1], L"--inspect-channel"))
+        return InspectChannel(argv[2], argv[3]);
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-pair"))
         return InspectPair(argv[2], argv[3]);
     BOOL package = argc == 2 && !wcscmp(argv[1], L"--driver-info");
@@ -231,6 +279,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc != 1 && !package && !query && !receive) {
         puts("Usage: WindfallAx211Check [--driver-info | --query-driver | --query-rx]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
+        puts("       WindfallAx211Check --inspect-channel <NVM v4 body> <MCC v6 body>");
         return 1;
     }
     int result = CheckPresent(query, package, receive);
