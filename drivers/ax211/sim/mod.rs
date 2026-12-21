@@ -166,6 +166,20 @@ impl Link {
         }
     }
 
+    // Select a TCP data segment even when the only application bytes
+    // left to send are the short encrypted HTTP confirmation.
+    fn carries_tcp_data(frame: &[u8]) -> bool {
+        let Ok(data) = awdl_core::frame::DataFrame::parse(frame) else {
+            return false;
+        };
+        let ip = data.ipv6;
+        if ip.len() < 60 || ip[6] != 6 {
+            return false;
+        }
+        let header = usize::from(ip[52] >> 4) * 4;
+        header >= 20 && ip.len() > 40 + header
+    }
+
     fn complete(&mut self, sender: usize, ticket: u64, delivered: bool) -> bool {
         let receiver = 1 - sender;
         if self.ports[sender].tx.front().map(|p| p.ticket) != Some(ticket)
@@ -179,14 +193,13 @@ impl Link {
         let raw = false;
         let front = self.ports[sender].tx.front().unwrap();
         let request = front.request;
-        // Inject only on a substantial data frame, never a sync or ACK.
+        // Inject only on application data, never a sync or empty TCP ACK.
         // Leave room for the peer so flow control cannot pause the clock.
         let lose = self.ports[sender].lose_reply
             && delivered
             && !raw
             && self.ports[receiver].rx.len() + 1 < DEPTH
-            && front.frame.payload.len() >= 1024
-            && matches!(front.frame.payload[0], 0x08 | 0x88);
+            && Self::carries_tcp_data(&front.frame.payload);
         if !raw && !lose && self.ports[sender].session.complete(request, delivered) != Some(ticket)
         {
             // All ordering and capacity checks already passed. The shared

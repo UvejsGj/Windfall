@@ -9,11 +9,11 @@ using Windfall.Protocol.Tls;
 // code over two isolated radios. Only the simulator accepts these faults.
 internal static class InterruptedUpload
 {
-    private enum Step { Withdraw, LoseReply, Decline, Deliver }
+    private enum Step { Withdraw, LoseReply, LoseConfirmation, Decline, Deliver }
     private const AirDropReceiverFlags Flags =
         AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
 
-    public static async Task RunAsync(string helper, bool loseReply, CancellationToken ct)
+    public static async Task RunAsync(string helper, string mode, CancellationToken ct)
     {
         var folder = Directory.CreateTempSubdirectory("windfall-interruption-");
         try
@@ -37,17 +37,21 @@ internal static class InterruptedUpload
                     return TransferAsync(radio, peer, files, inbox, step, () => verifiedInterruption = true, token);
                 }, ct);
 
-            if (loseReply)
+            bool afterCommit = mode == "--lose-confirmation";
+            if (mode == "--lose-reply" || afterCommit)
             {
-                var outcome = await OfferAsync(session, Step.LoseReply);
+                var outcome = await OfferAsync(session, afterCommit ? Step.LoseConfirmation : Step.LoseReply);
+                int saved = afterCommit ? files.Length : 0;
                 if (!verifiedInterruption || outcome != Ax211Simulation.Outcome.InterruptedAndRediscovered || attempts != 1 ||
-                    session.InstanceId is not { } fresh || fresh == original || inbox.EnumerateFileSystemInfos().Any())
-                    throw new IOException("Expected one interrupted offer, clean inbox and fresh discovery.");
-                Console.WriteLine("PASS: TX reply expired during upload. Clean inbox, automatic rediscovery and no replay.");
+                    session.InstanceId is not { } fresh || fresh == original || inbox.EnumerateFileSystemInfos().Count() != saved)
+                    throw new IOException("Unexpected interrupted offer, saved file count or recovery.");
+                Console.WriteLine(afterCommit
+                    ? "PASS: Final confirmation lost after commit. Sender unconfirmed, automatic rediscovery and no replay."
+                    : "PASS: TX reply expired during upload. Clean inbox, automatic rediscovery and no replay.");
                 if (await OfferAsync(session, Step.Decline) != Ax211Simulation.Outcome.Completed ||
-                    attempts != 2 || session.InstanceId != fresh || inbox.EnumerateFileSystemInfos().Any())
+                    attempts != 2 || session.InstanceId != fresh || inbox.EnumerateFileSystemInfos().Count() != saved)
                     throw new IOException("Recovered session ignored a decline or reused stale consent.");
-                Console.WriteLine("PASS: New offer declined on the recovered link. No files retained.");
+                if (!afterCommit) Console.WriteLine("PASS: New offer declined on the recovered link. No files retained.");
             }
             else
             {
@@ -63,8 +67,8 @@ internal static class InterruptedUpload
                     throw new IOException("Unexpected files or automatic restart after withdrawal.");
                 Console.WriteLine("PASS: Confirmed channel withdrawal during upload. No files retained.");
             }
-            if (await OfferAsync(session, Step.Deliver) != Ax211Simulation.Outcome.Completed ||
-                attempts != (loseReply ? 3 : 2)) throw new IOException("Fresh transfer did not finish.");
+            if (!afterCommit && (await OfferAsync(session, Step.Deliver) != Ax211Simulation.Outcome.Completed ||
+                attempts != (mode == "--lose-reply" ? 3 : 2))) throw new IOException("Fresh transfer did not finish.");
             if (inbox.EnumerateFileSystemInfos().Count() != files.Length)
                 throw new IOException("Unexpected retry output.");
             foreach (var file in files)
@@ -74,7 +78,9 @@ internal static class InterruptedUpload
                 if (!(await SHA256.HashDataAsync(src, ct)).SequenceEqual(await SHA256.HashDataAsync(dst, ct)))
                     throw new IOException("Recovered transfer changed bytes.");
             }
-            Console.WriteLine("PASS: Fresh discovery and consent. Both original names and hashes matched.");
+            Console.WriteLine(afterCommit
+                ? "PASS: New offer declined. Exactly one copy of each committed file, both hashes matched."
+                : "PASS: Fresh discovery and consent. Both original names and hashes matched.");
         }
         finally { folder.Delete(recursive: true); }
     }
@@ -87,6 +93,7 @@ internal static class InterruptedUpload
         using var client = AirDropCertificate.CreateSelfSigned("Test-Sender");
         using var server = AirDropCertificate.CreateSelfSigned("Test-Receiver");
         int asks = 0;
+        bool confirmed = false;
         var receiver = new AirDropReceiver(new AirDropReceiverOptions
         {
             DownloadDirectory = inbox.FullName,
@@ -101,7 +108,13 @@ internal static class InterruptedUpload
             if (!await listener.MoveNextAsync()) throw new IOException("No receiver stream.");
             await using var raw = listener.Current;
             await using var tls = await AirDropTls.AuthenticateAsServerAsync(raw, server, ct);
-            try { return await receiver.HandleConnectionAsync(tls, ct); }
+            // The final reply is the first server write after extraction
+            // moves both members out of staging. Let the actual TLS write run.
+            Stream response = step == Step.LoseConfirmation
+                ? new PausedStream(tls, () => files.All(f => File.Exists(Path.Combine(inbox.FullName, f.FileName))),
+                    async () => { await radio.LoseSimulatedReplyAsync(ct); confirmed = true; })
+                : tls;
+            try { return await receiver.HandleConnectionAsync(response, ct); }
             catch (Exception e) when (interrupt && e is IOException or AirDropHttpException
                                       or CpioFormatException or InvalidDataException)
             {
@@ -111,7 +124,6 @@ internal static class InterruptedUpload
 
         await using var prepared = await AwdlUpload.PrepareAsync(files, peer, ct);
         var receiving = ReceiveAsync();
-        bool confirmed = false;
         async Task InterruptAsync()
         {
             // Pause the next write until one member has been staged and
@@ -148,7 +160,8 @@ internal static class InterruptedUpload
         {
             await using var connection = await radio.ConnectAsync(peer, ct);
             await using var stream = await AirDropTls.AuthenticateAsClientAsync(connection, client, ct);
-            Stream transport = interrupt ? new PausedStream(stream, prepared, InterruptAsync) : stream;
+            Stream transport = interrupt
+                ? new PausedStream(stream, () => prepared.BodyBytesWritten >= 1 << 20, InterruptAsync) : stream;
             await using var session = new AirDropSenderSession(transport, Flags, prepared: prepared);
             bool accepted = await session.AskAsync(new("Test", "Windows", "1234", AirDropAskRequest.FinderBundleId,
                 files.Select(f => f.ToEntry()).ToArray()), ct);
@@ -158,11 +171,21 @@ internal static class InterruptedUpload
         try
         {
             await SendAsync();
-            if (interrupt) throw new InvalidOperationException("Interrupted transfer reported success.");
+            if (interrupt || step == Step.LoseConfirmation)
+                throw new InvalidOperationException("Interrupted transfer reported success.");
+        }
+        catch (Exception ex) when (step == Step.LoseConfirmation && ex is IOException or AirDropHttpException)
+        {
+            var saved = await receiving.WaitAsync(ct);
+            if (!confirmed || asks != 1 || saved?.Files.Count != files.Length ||
+                !prepared.RequestWritten || !prepared.ConfirmationMissing)
+                throw new InvalidOperationException("Expected saved files and missing final confirmation.", ex);
+            verifiedInterruption();
+            throw;
         }
         catch (Exception ex) when (interrupt && confirmed && ex is IOException or AirDropHttpException)
         {
-            if (prepared.RequestWritten || prepared.BodyBytesWritten is 0 ||
+            if (prepared.RequestWritten || prepared.ConfirmationMissing || prepared.BodyBytesWritten is 0 ||
                 prepared.BodyBytesWritten >= prepared.Length)
                 throw new InvalidOperationException("Expected a partially written upload.", ex);
             if (await receiving.WaitAsync(ct) is not null || asks != 1 || inbox.EnumerateFileSystemInfos().Any())
@@ -171,19 +194,18 @@ internal static class InterruptedUpload
             throw;
         }
         var result = await receiving.WaitAsync(ct);
-        if (asks != 1 || (result is null) != (step == Step.Decline) ||
+        if (asks != 1 || prepared.ConfirmationMissing || (result is null) != (step == Step.Decline) ||
             (step == Step.Decline && prepared.BodyBytesWritten != 0))
             throw new InvalidOperationException("Unexpected consent or delivery status.");
     }
 
-    // The caller owns the underlying TLS stream. Pause once at the next
-    // HTTP write after the sender accounts for its first MiB of body data.
-    private sealed class PausedStream(Stream inner, AwdlUpload upload, Func<Task> pause) : Stream
+    // The caller owns the TLS stream. Pause once at a verified HTTP write.
+    private sealed class PausedStream(Stream inner, Func<bool> ready, Func<Task> pause) : Stream
     {
         private bool _paused;
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
         {
-            if (!_paused && upload.BodyBytesWritten >= 1 << 20)
+            if (!_paused && ready())
             {
                 _paused = true;
                 await pause();

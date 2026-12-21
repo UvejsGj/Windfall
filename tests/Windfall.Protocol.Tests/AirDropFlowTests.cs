@@ -396,7 +396,7 @@ public class AirDropFlowTests : IDisposable
     }
 
     [Fact]
-    public async Task A_second_upload_meets_a_closed_connection()
+    public async Task A_second_upload_is_blocked_before_writing_to_the_closed_connection()
     {
         // One /Upload per connection: the receiver closes once it has answered. An iPhone
         // sends a share of several items as one archive, so nothing it sends is lost by this.
@@ -414,9 +414,9 @@ public class AirDropFlowTests : IDisposable
 
             await h.Session.UploadAsync([first]);
 
-            // Our sender meets the close either writing the request or reading its answer.
-            Exception? refusal = await Record.ExceptionAsync(() => h.Session.UploadAsync([second]));
-            Assert.True(refusal is AirDropHttpException or IOException, $"Expected a closed connection, got {refusal?.GetType().Name ?? "success"}.");
+            // The sender consumes the offer before writing, independent of
+            // whether the receiver's close has propagated through TLS yet.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => h.Session.UploadAsync([second]));
         }
         finally
         {

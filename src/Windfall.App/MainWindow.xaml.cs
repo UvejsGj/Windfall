@@ -60,6 +60,7 @@ public partial class MainWindow : Window
     // Bumped on every new selection. Previews are slow and arrive late; one that belongs
     // to a selection the user has already replaced is dropped rather than shown.
     private int _selection;
+    private int? _unconfirmedSelection;
     private Task<byte[]?> _fileIcon = Task.FromResult<byte[]?>(null);
 
     // Read from the consent path, which is not on the UI thread, so it is cached here
@@ -619,6 +620,8 @@ public partial class MainWindow : Window
         // Snapshot the selection, icon included, before the first await: the user is free
         // to pick different files while this one is still in flight.
         string[] selection = _files.ToArray();
+        int selectionId = _selection;
+        bool unconfirmed = false;
         Task<byte[]?> fileIcon = _fileIcon;
         peer.State = PeerState.Sending;
         peer.Progress = 0;
@@ -647,7 +650,10 @@ public partial class MainWindow : Window
             {
                 if (usb is null) return Task.FromResult(true);
                 string name = PeerText.Printable(identity!.ComputerName);
-                bool approved = MessageBox.Show(this, $"Send {outgoing.Count} item(s) to {name}?\n\nThis name is supplied by the nearby device. Verify it before sending.",
+                string caution = _unconfirmedSelection == selectionId
+                    ? "An earlier send of this selection may have arrived. Check the receiving device to avoid duplicates.\n\n"
+                    : "";
+                bool approved = MessageBox.Show(this, $"{caution}Send {outgoing.Count} item(s) to {name}?\n\nThis name is supplied by the nearby device. Verify it before sending.",
                     "Confirm AirDrop receiver", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
                 if (approved)
                 {
@@ -704,13 +710,17 @@ public partial class MainWindow : Window
             }
             catch (Exception error) when (prepared is not null && usb is not null && !_shutdown.IsCancellationRequested)
             {
+                unconfirmed = prepared.ConfirmationMissing;
+                if (unconfirmed && _selection == selectionId) _unconfirmedSelection = selectionId;
                 var attempt = new TransferSpeed(true, selection.Length, prepared.FileBytes, prepared.Length,
                     Stopwatch.GetElapsedTime(started), TimeSpan.Zero, prepared.MaxWriteGap);
                 var failure = attempt.Interrupted(prepared.BodyBytesWritten, error, usb.RadioStopped,
                     prepared.RequestWritten);
                 try { _measurements?.WriteLine(failure.Row); }
                 catch (IOException) { /* Keep the original failure visible. */ }
-                throw new IOException(failure.Message, error);
+                throw new IOException(unconfirmed
+                    ? "Windfall sent the file data but received no confirmation. The files may already be saved. Check the receiving device before sending again."
+                    : failure.Message, error);
             }
             var elapsed = Stopwatch.GetElapsedTime(started);
 
@@ -725,12 +735,13 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             RouteStep reached = _route;
-            peer.State = PeerState.Failed;
-            peer.Status = "Failed";
+            peer.State = unconfirmed ? PeerState.Unconfirmed : PeerState.Failed;
+            peer.Status = unconfirmed ? "Unconfirmed" : "Failed";
             peer.Progress = 0;
             SetRoute(peer, reached, failed: true);
             string error = PeerText.Printable(ex.Message);
-            SetStatus($"Send failed: {error}");
+            string title = unconfirmed ? "AirDrop delivery unconfirmed" : "AirDrop send failed";
+            SetStatus($"{title}. {error}");
             if (_transport is T2uTransport && !_shutdown.IsCancellationRequested)
             {
                 // A connection can die while the phone changes its advertised
@@ -738,7 +749,7 @@ public partial class MainWindow : Window
                 if (connectingToArcherPeer && _transport is T2uTransport { RadioStopped: false }
                     && ex is IOException or TimeoutException or Windfall.Protocol.Http.AirDropHttpException)
                     RefreshDiscovery(newSearch: true);
-                MessageBox.Show(this, error, "AirDrop send failed", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, error, title, MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
     }
@@ -870,6 +881,7 @@ public partial class MainWindow : Window
         RefreshDiscovery(newSearch: true);
 
         int selection = ++_selection;
+        _unconfirmedSelection = null;
 
         PreviewStack.ItemsSource = null;
         PreviewStack.Visibility = Visibility.Collapsed;

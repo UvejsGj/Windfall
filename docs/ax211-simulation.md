@@ -41,6 +41,8 @@ dotnet $test --ax211 $sim --revoke
 if ($LASTEXITCODE) { throw 'Channel withdrawal failed' }
 dotnet $test --ax211 $sim --lose-reply
 if ($LASTEXITCODE) { throw 'Lost reply recovery failed' }
+dotnet $test --ax211 $sim --lose-confirmation
+if ($LASTEXITCODE) { throw 'Post-save confirmation test failed' }
 dotnet $test --ax211 $sim --large
 if ($LASTEXITCODE) { throw 'Large transfers failed' }
 ```
@@ -52,17 +54,17 @@ test harness. The Windows app's normal consent behavior is unchanged.
 
 ### Interrupted uploads
 
-Each [interruption check](../tests/Windfall.UsbCheck/InterruptedUpload.cs)
-pauses an accepted two-file upload after the sender writes 1 MiB.
-It verifies the first staged member and waits for the second to open.
-Only the loopback simulator accepts the fault commands. In both cases
+The first two [interruption checks](../tests/Windfall.UsbCheck/InterruptedUpload.cs)
+pause an accepted two-file upload after the sender writes 1 MiB.
+They verify the first staged member and wait for the second to open.
+Only the loopback simulator accepts the fault commands. In these two cases
 the sender must report failure, the receiver must finish cleanup and
 the inbox must be empty.
 
 * `--revoke` withdraws channel permission. The simulator acknowledges
   the stop and clears both directions. Windfall must leave that link
   closed. The test starts a separate session for the next offer.
-* `--lose-reply` lets a data frame reach the other radio's receive queue
+* `--lose-reply` lets a TCP data frame reach the other radio's receive queue
   and withholds its transmit completion. It advances the virtual clock
   by five seconds to exercise the shared watchdog. The
   [simulation owner](../src/Windfall.Protocol/Discovery/Ax211Simulation.cs)
@@ -76,6 +78,14 @@ recovered link before accepting another. Both original filenames and
 SHA-256 digests must match after the accepted transfer. All ten repeated
 lost reply tests passed on Windows x64. This exercise does not start a
 physical adapter or enable retries in the Windows app.
+
+The third check, `--lose-confirmation`, waits until both files are in
+the receiver's inbox. It withholds the transmit completion for the
+final HTTP response. The simulator skips packets without TCP payload,
+including empty acknowledgements. The receiver must report both saved
+files and the sender must report an unconfirmed upload. Discovery
+restarts once. A declined new offer must leave exactly one copy of each
+original, with both hashes unchanged. Ten consecutive runs passed.
 
 ## What runs
 
@@ -157,7 +167,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 33 Rust tests passed, including malformed sender and payload checks,
+All 34 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -185,8 +195,8 @@ expires. A restart rejects the old completion before accepting a fresh one.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 29.49 seconds and the longest round took
-0.74 seconds. The separate 10, 50 and 100 MiB
+The per-round timers totaled 27.45 seconds and the longest round took
+0.68 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.

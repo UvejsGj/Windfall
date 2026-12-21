@@ -5,7 +5,7 @@ using Windfall.Protocol.Discovery;
 
 namespace Windfall.App;
 
-public enum PeerState { Idle, Sending, Sent, Failed, Declined }
+public enum PeerState { Idle, Sending, Sent, Failed, Declined, Unconfirmed }
 
 /// <summary>
 /// One peer tile: a disc with initials, the name beneath, and during a transfer a ring
@@ -90,6 +90,7 @@ public sealed class PeerViewModel : INotifyPropertyChanged
     public string Hint => State switch
     {
         PeerState.Sending => $"Sending to {DisplayName}",
+        PeerState.Unconfirmed => "Check the receiving device before sending again.",
         _ => $"Send to {DisplayName}",
     };
 

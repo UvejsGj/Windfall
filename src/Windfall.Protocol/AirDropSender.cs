@@ -102,7 +102,7 @@ public sealed class AirDropSenderSession : IAsyncDisposable
 {
     private readonly HttpConnection _connection;
     private readonly AirDropReceiverFlags _peerFlags;
-    private bool _accepted;
+    private int _accepted;
 
     private readonly AwdlUpload? _prepared;
 
@@ -203,7 +203,7 @@ public sealed class AirDropSenderSession : IAsyncDisposable
     /// <summary>Asks for consent. False means the user declined; the session cannot upload.</summary>
     public async Task<bool> AskAsync(AirDropAskRequest request, CancellationToken ct = default)
     {
-        _accepted = false;
+        Interlocked.Exchange(ref _accepted, 0);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (_prepared is not null) timeout.CancelAfter(TimeSpan.FromSeconds(45));
         string step = "sending the offer";
@@ -219,8 +219,8 @@ public sealed class AirDropSenderSession : IAsyncDisposable
             }
             step = "reading the answer";
             await _connection.ReadBodyAsync(response.Headers, 1024 * 1024, timeout.Token);
-            _accepted = response.IsSuccess;
-            return _accepted;
+            if (response.IsSuccess) Interlocked.Exchange(ref _accepted, 1);
+            return response.IsSuccess;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -238,12 +238,13 @@ public sealed class AirDropSenderSession : IAsyncDisposable
         IProgress<long>? progress = null,
         CancellationToken ct = default)
     {
-        if (!_accepted)
-            throw new InvalidOperationException("Upload attempted before /Ask was accepted.");
+        // Consume consent before the first write on either transport.
+        // A missing response never authorizes another upload.
+        if (Interlocked.Exchange(ref _accepted, 0) != 1)
+            throw new InvalidOperationException("Upload requires a fresh accepted /Ask.");
 
         if (_prepared is not null)
         {
-            _accepted = false;
             // A slow archive can take minutes. Bound only a lack of progress,
             // including a stalled final response. Never replay an accepted offer.
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -281,6 +282,7 @@ public sealed class AirDropSenderSession : IAsyncDisposable
     {
         HttpResponseHead response = await _connection.ReadResponseHeadAsync(ct);
         await _connection.ReadBodyAsync(response.Headers, 64 * 1024, ct);
+        if (_prepared is not null) _prepared.ResponseReceived = true;
         if (!response.IsSuccess)
             throw new AirDropHttpException($"Upload rejected: {response.StatusCode} {response.ReasonPhrase}");
     }

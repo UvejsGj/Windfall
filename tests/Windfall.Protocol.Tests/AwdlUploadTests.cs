@@ -111,6 +111,7 @@ public sealed class AwdlUploadTests : IDisposable
         Assert.Equal(65536 - 8, prepared.BodyBytesWritten);
         Assert.False(prepared.RequestWritten);
         Assert.True(prepared.BodyBytesWritten < prepared.Length);
+        Assert.False(prepared.ConfirmationMissing);
         Assert.False(wire.ToArray().AsSpan().EndsWith("\r\n0\r\n\r\n"u8));
         await Assert.ThrowsAsync<InvalidOperationException>(() => prepared.SendAsync(http, [file], null, default));
         Assert.Equal(3, wire.Writes);
@@ -126,6 +127,7 @@ public sealed class AwdlUploadTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => prepared.SendAsync(http, [file], null, default));
         Assert.Equal(prepared.Length, prepared.BodyBytesWritten);
         Assert.False(prepared.RequestWritten);
+        Assert.True(prepared.ConfirmationMissing);
         await Assert.ThrowsAsync<InvalidOperationException>(() => prepared.SendAsync(http, [file], null, default));
         Assert.Equal(3, wire.Writes);
     }
@@ -172,13 +174,19 @@ public sealed class AwdlUploadTests : IDisposable
         Assert.Equal(2, wire.Writes);
     }
 
-    private sealed class SilentPhone : MemoryStream
+    private sealed class TestPhone(string? final = null) : MemoryStream
     {
         private bool _accepted;
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
         {
             if (_accepted)
             {
+                if (final is not null)
+                {
+                    var response = System.Text.Encoding.ASCII.GetBytes(final);
+                    response.CopyTo(buffer);
+                    return response.Length;
+                }
                 await Task.Delay(Timeout.InfiniteTimeSpan, ct);
                 return 0;
             }
@@ -194,7 +202,7 @@ public sealed class AwdlUploadTests : IDisposable
     {
         var file = FileWith("one", "some data");
         await using var prepared = await AwdlUpload.PrepareAsync([file], Peer, default);
-        using var wire = new SilentPhone();
+        using var wire = new TestPhone();
         await using var session = new AirDropSenderSession(wire, Peer.Flags, prepared: prepared)
         {
             UploadIdleTimeout = TimeSpan.FromMilliseconds(150)
@@ -204,7 +212,28 @@ public sealed class AwdlUploadTests : IDisposable
         await Assert.ThrowsAsync<TimeoutException>(() => session.UploadAsync([file], ct: guard.Token));
         Assert.Equal(prepared.Length, prepared.BodyBytesWritten);
         Assert.True(prepared.RequestWritten);
+        Assert.True(prepared.ConfirmationMissing);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.UploadAsync([file]));
+    }
+
+    [Theory]
+    [InlineData(true, 200)]
+    [InlineData(true, 403)]
+    [InlineData(false, 200)]
+    [InlineData(false, 403)]
+    public async Task A_complete_reply_consumes_consent_exactly_once(bool spool, int status)
+    {
+        var file = FileWith("one", "data");
+        await using var prepared = spool ? await AwdlUpload.PrepareAsync([file], Peer, default) : null;
+        using var wire = new TestPhone($"HTTP/1.1 {status} Reply\r\nContent-Length: 0\r\n\r\n");
+        await using var session = new AirDropSenderSession(wire, Peer.Flags, prepared: prepared);
+        Assert.True(await session.AskAsync(Ask(file)));
+        if (status == 200) await session.UploadAsync([file]);
+        else await Assert.ThrowsAsync<AirDropHttpException>(() => session.UploadAsync([file]));
+        if (prepared is not null) Assert.False(prepared.ConfirmationMissing);
+        long bytes = wire.Length;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.UploadAsync([file]));
+        Assert.Equal(bytes, wire.Length);
     }
 
     [Fact]

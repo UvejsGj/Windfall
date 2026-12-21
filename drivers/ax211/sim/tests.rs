@@ -155,15 +155,16 @@ fn interrupted_boot_and_sleep_clear_both_directions() {
 }
 
 fn awdl_data() -> Vec<u8> {
-    awdl_payload(b"Windfall")
+    awdl_payload(0, b"Windfall")
 }
 
-fn awdl_payload(payload: &[u8]) -> Vec<u8> {
+fn awdl_payload(protocol: u8, payload: &[u8]) -> Vec<u8> {
     let mut ethernet = vec![0u8; 54 + payload.len()];
     ethernet[..6].copy_from_slice(&PEER);
     ethernet[6..12].copy_from_slice(&LOCAL);
     ethernet[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
     ethernet[18..20].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    ethernet[20] = protocol;
     ethernet[54..].copy_from_slice(payload);
     awdl_core::frame::encapsulate_ethernet(&ethernet, 1, 42).unwrap()
 }
@@ -361,7 +362,11 @@ fn lost_data_reply_clears_both_directions_and_leaves_old_control_stale() {
     b.tx(&back, RATE).unwrap();
     a.tx(&awdl_data(), RATE).unwrap();
     assert!(!control.reply_timed_out());
-    let data = awdl_payload(&[0x5a; 1100]);
+    let mut tcp = [0u8; 21];
+    tcp[12] = 5 << 4;
+    a.tx(&awdl_payload(6, &tcp[..20]), RATE).unwrap();
+    assert!(!control.reply_timed_out());
+    let data = awdl_payload(6, &tcp);
     assert!(matches!(a.tx(&data, RATE), Err(PhyError::NotReady)));
     assert!(control.reply_timed_out());
     assert!(a.health_check().is_err() && b.rx().is_err());
@@ -380,6 +385,23 @@ fn lost_data_reply_clears_both_directions_and_leaves_old_control_stale() {
     assert!(a.rx().unwrap().is_none() && b.rx().unwrap().is_none());
     a.tx(&data, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, data);
+}
+
+#[test]
+fn reply_loss_targets_only_tcp_payload_after_the_full_header() {
+    let mut tcp = [0u8; 61];
+    for words in 0..=15 {
+        tcp[12] = words << 4;
+        for len in 0..=tcp.len() {
+            let frame = awdl_payload(6, &tcp[..len]);
+            assert_eq!(
+                Link::carries_tcp_data(&frame),
+                words >= 5 && len > usize::from(words) * 4
+            );
+        }
+    }
+    assert!(!Link::carries_tcp_data(&awdl_payload(17, &tcp)));
+    assert!(!Link::carries_tcp_data(&[]));
 }
 
 #[test]

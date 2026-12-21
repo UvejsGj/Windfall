@@ -16,18 +16,23 @@ public sealed class AwdlUpload : IAsyncDisposable
     private readonly string _host;
     private int _started;
     private readonly string _transferId = Guid.NewGuid().ToString("D").ToUpperInvariant();
-    public long Length => _spool.Length;
+    public long Length { get; }
     public long FileBytes { get; private init; }
     /// <summary>Encoded bytes written locally. Only the final response confirms receipt.</summary>
     public long BodyBytesWritten { get; private set; }
     /// <summary>The terminating HTTP chunk and flush also finished locally.</summary>
     public bool RequestWritten { get; private set; }
+    internal bool ResponseReceived { get; set; }
+    /// <summary>All archive bytes were written locally but no complete response was received.
+    /// The receiver may have saved the files even if the closing chunk failed.</summary>
+    public bool ConfirmationMissing => !ResponseReceived && BodyBytesWritten > 0 && BodyBytesWritten == Length;
     /// <summary>Longest wait between local writes, excluding the receiver's reply.</summary>
     public TimeSpan MaxWriteGap { get; private set; }
 
     private AwdlUpload(FileStream spool, AirDropOutgoingFile[] files, AirDropPeer peer)
     {
         _spool = spool;
+        Length = spool.Length;
         _selection = files;
         _host = $"[{new System.Net.IPAddress(peer.EndPoint.Address.GetAddressBytes())}]:{peer.EndPoint.Port}";
     }

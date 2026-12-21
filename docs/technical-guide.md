@@ -247,6 +247,12 @@ keeps the receiver certificate check across confirmation, and frees
 completed connections when the radio runs out of slots. Always check the
 recipient before sending. This is an experimental build.
 
+If Windfall shows **Unconfirmed**, the PC wrote all file data but
+didn't get a complete answer. Check the receiving device before
+sending again. Windfall never repeats an upload on its own. If you
+send again without changing the selection, the confirmation dialog
+reminds you that the files may already be there.
+
 **Live Preview 7 test, 15 December 2026.** The tester confirmed that all
 ten selected 100-byte files arrived on the iPhone in one Windows session.
 Windows received ten individual returns. Five were copies of one earlier
