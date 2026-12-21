@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <stdlib.h>
-#include "capture.h"
+#include "packet-work.h"
 
 // The Rust firmware model checks startup first. These callbacks only model
 // transitions, without opening any device or running the KMDF backend.
@@ -55,13 +55,12 @@ _Static_assert(sizeof(WF_STREAM_CONTEXT) == 64 && offsetof(WF_STREAM_CONTEXT, cd
 static WF_SERVICE_RESULT SimFlush(WF_LIFE *l, WF_PACKET_ID epoch, WF_STREAM_WAKE *wake)
 {
     WF_CAPTURE_HEAD head = WfCaptureHead(epoch, l->stream->capture.submitted);
-    if (WfLifeSignal(l, head, 0) == WfNoticeClosed) return WfServiceClosed;
-    unsigned more;
-    WF_SERVICE_RESULT result;
-    do {
-        result = WfLifePublish(l, epoch, 8, &more, wake);
-    } while (more);
-    return result;
+    WF_PACKET_WORK work = {0};
+    if (WfWorkSignal(&work, l, head, 0) == WfNoticeClosed) return WfServiceClosed;
+    // The link mutex excludes other producers. Complete the same bounded
+    // passes synchronously here. Only the KMDF library schedules callbacks.
+    while (work.queued) WfWorkRun(&work, l);
+    return WfLifeWake(l, epoch, wake);
 }
 
 unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,

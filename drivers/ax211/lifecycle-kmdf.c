@@ -4,6 +4,7 @@
 #include <wdf.h>
 #include <wdmguid.h>
 #include "lifecycle-kmdf.h"
+#include "packet-work.h"
 #include "startup-kmdf.h"
 #include "physical-kmdf.h"
 #include "lifecycle.h"
@@ -13,6 +14,8 @@ typedef struct {
     WDFDEVICE device;
     WDFINTERRUPT irq;
     WDFWAITLOCK packetLock;
+    WDFWORKITEM packetWork;
+    WF_PACKET_WORK pendingWork;
     BOOLEAN packetAccess;
     WF_PHYSICAL *physical;
     volatile LONG lost;
@@ -38,6 +41,7 @@ static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED Pre;
 static EVT_WDF_DEVICE_D0_EXIT Leave;
 static EVT_WDF_DEVICE_SURPRISE_REMOVAL Surprise;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE Release;
+static EVT_WDF_WORKITEM PublishPackets;
 
 static int Lost(void *context)
 {
@@ -172,6 +176,13 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
     attributes.ParentObject = *device;
     status = WdfWaitLockCreate(&attributes, &o->packetLock);
     if (!NT_SUCCESS(status)) return status;
+    WDF_WORKITEM_CONFIG workConfig;
+    WDF_WORKITEM_CONFIG_INIT(&workConfig, PublishPackets);
+    // Only the explicit packet lock serializes the worker. A PnP
+    // callback can flush it without waiting on its own framework lock.
+    workConfig.AutomaticSerialization = FALSE;
+    status = WdfWorkItemCreate(&workConfig, &attributes, &o->packetWork);
+    if (!NT_SUCCESS(status)) return status;
     // Private CPU memory. No common buffer, device mapping or bus address.
     WDFMEMORY memory;
     PVOID storage = NULL;
@@ -197,7 +208,24 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
 {
     WdfWaitLockAcquire(o->packetLock, NULL);
     o->packetAccess = allow && !Lost(o);
-    if (!o->packetAccess) WfLifeDrain(&o->life);
+    if (!o->packetAccess) {
+        WfWorkCancel(&o->pendingWork);
+        WfLifeDrain(&o->life);
+    }
+    WdfWaitLockRelease(o->packetLock);
+    // The closed gate prevents enqueue after cancellation. Never flush
+    // under the lock needed by a callback already waiting to run.
+    if (!allow) WdfWorkItemFlush(o->packetWork);
+}
+
+_Use_decl_annotations_
+static VOID PublishPackets(WDFWORKITEM work)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(work);
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    if (WfWorkRun(&o->pendingWork, o->packetAccess ? &o->life : NULL))
+        WdfWorkItemEnqueue(work);
     WdfWaitLockRelease(o->packetLock);
 }
 
@@ -287,19 +315,19 @@ WF_CAPTURE_NOTICE WfLifecycleSignal(WDFDEVICE device, WF_CAPTURE_HEAD head, int 
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_CAPTURE_NOTICE result = WfLifeSignal(o->packetAccess ? &o->life : NULL, head, fatal);
+    WF_CAPTURE_NOTICE result = WfWorkSignal(&o->pendingWork, o->packetAccess ? &o->life : NULL,
+                                            head, fatal);
+    if (result == WfNoticeSchedule) WdfWorkItemEnqueue(o->packetWork);
     WdfWaitLockRelease(o->packetLock);
     return result;
 }
 
 _Use_decl_annotations_
-WF_SERVICE_RESULT WfLifecyclePublish(WDFDEVICE device, WF_PACKET_ID epoch, unsigned budget,
-                                     unsigned *more, WF_STREAM_WAKE *wake)
+WF_SERVICE_RESULT WfLifecycleWake(WDFDEVICE device, WF_PACKET_ID epoch, WF_STREAM_WAKE *wake)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_SERVICE_RESULT result = WfLifePublish(o->packetAccess ? &o->life : NULL, epoch,
-                                            budget, more, wake);
+    WF_SERVICE_RESULT result = WfLifeWake(o->packetAccess ? &o->life : NULL, epoch, wake);
     WdfWaitLockRelease(o->packetLock);
     return result;
 }

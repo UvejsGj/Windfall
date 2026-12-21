@@ -145,7 +145,9 @@ A 40-frame test reads across the 16-result boundary and interrupts the
 second burst. No prefetched or unread frames survive a restart.
 Every record goes through [simulated completion interrupts](ax211.md#replaying-completion-interrupts)
 before it can reach the protocol engine.
-The C host suite passed 397,280 checks in both the regular
+The simulator uses the same [deferred publication policy](ax211.md#deferred-publication-on-windows)
+as the driver library, with synchronous calls under the link lock.
+The C host suite passed 398,667 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies
@@ -168,9 +170,9 @@ each return. The timer includes test data generation and local processing.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 15.94 s |
-| 500 MiB | 69.30 s |
-| 1 GiB | 143.80 s |
+| 100 MiB | 13.49 s |
+| 500 MiB | 80.89 s |
+| 1 GiB | 160.91 s |
 
 ### Receive decoder verification on Windows x64
 
