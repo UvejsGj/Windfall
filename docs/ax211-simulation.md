@@ -201,16 +201,17 @@ round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
 
-An earlier build passed the stress run with the shared notification
-stream, request matching, staged sends and receive refills enabled. Each
+The build with lost confirmation handling passed the stress run after
+all three interrupted upload tests. The combined suite also passed
+45 offline checker cases, 390 protocol tests and 16 desktop tests. Each
 round included a 200,001-byte companion file. Both hashes matched after
 each return. The timer includes test data generation and local processing.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 13.61 s |
-| 500 MiB | 70.97 s |
-| 1 GiB | 156.45 s |
+| 100 MiB | 14.50 s |
+| 500 MiB | 67.61 s |
+| 1 GiB | 143.90 s |
 
 ### Receive decoder verification on Windows x64
 
