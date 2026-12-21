@@ -2,6 +2,7 @@
 // model as the static backend. The fixture alone owns simulated devices.
 #pragma once
 #include "lifecycle.h"
+#include "stream.h"
 
 typedef enum {
     LifeNormal, LifeBindFail, LifeBindLost, LifeStartFail, LifeEnterLost,
@@ -99,7 +100,7 @@ static int LifeStop(void *p)
 {
     LIFE_TEST *s = p;
     ++s->stops;
-    if (s->life.pending || s->life.queue.phase) ++s->error;
+    if (s->life.pending || s->life.queue.phase || (s->life.stream && s->life.stream->count)) ++s->error;
     if (s->lost) s->c.irq.state = WfRemoved;
     WfCycleClose(&s->c);
     return WfCycleTakeStop(&s->c) && (WfCycleShutdown(&s->c) || s->c.phase == WfResetPending);
@@ -109,7 +110,7 @@ static int LifeOffline(void *p, int powered)
 {
     LIFE_TEST *s = p;
     ++s->exits;
-    if (s->life.pending || s->life.queue.phase) ++s->error;
+    if (s->life.pending || s->life.queue.phase || (s->life.stream && s->life.stream->count)) ++s->error;
     if (s->lost && powered) ++s->error;
     unsigned accesses = powerFixture.accesses, stops = s->t.accesses;
     int ok = WfOfflineCycle(&s->c, powered);
@@ -124,7 +125,7 @@ static int LifeClose(void *p)
 {
     LIFE_TEST *s = p;
     ++s->closes;
-    if (s->life.pending || s->life.queue.phase) ++s->error;
+    if (s->life.pending || s->life.queue.phase || (s->life.stream && s->life.stream->count)) ++s->error;
     return !s->t.rig.pool.count && s->scenario != LifeCloseFail;
 }
 
@@ -132,6 +133,7 @@ static const unsigned char lifeSender[6] = {2,1,2,3,4,5};
 // Serial host tests keep the large packet store off the stack.
 static WF_TX_RING testTx;
 static WF_RX_RING testRx;
+static WF_STREAM testStream;
 
 // Build independent complete RX records for the existing payload tests.
 static int TestConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int accepted,
@@ -226,6 +228,9 @@ static int LifeTraffic(LIFE_TEST *s)
         CHECK(!TestRetire(l, epoch, first + i));
     }
     CHECK(l->pending == 1);
+    WF_STREAM_CONTEXT queued = {epoch, ~0ULL, token, {0}, 0, 0};
+    queued.cd[4] = post.bytes[0];
+    CHECK(WfLifeEnqueue(l, &queued, wire, bytes) == WfStreamQueued);
     if (s->scenario == LifeReadyLost) {
         s->loseAfter = 2; // removal between validation and return
         CHECK(WfLifeRx(l, epoch, token, cd, 32, wire, bytes, &rx) == WfPacketClosed && !rx.length);
@@ -252,6 +257,7 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
         WF_LIFE *l = &s.life;
         l->tx = &testTx;
         l->rx = &testRx;
+        l->stream = &testStream;
         l->owner = &s;
         l->ops = &ops;
         CHECK(!TestOpen(l, lifeSender));

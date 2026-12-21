@@ -183,6 +183,10 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
     if (!NT_SUCCESS(status)) return status;
     RtlZeroMemory(storage, sizeof(WF_RX_RING));
     o->life.rx = storage;
+    status = WdfMemoryCreate(&attributes, PagedPool, 'sAfW', sizeof(WF_STREAM), &memory, &storage);
+    if (!NT_SUCCESS(status)) return status;
+    RtlZeroMemory(storage, sizeof(WF_STREAM));
+    o->life.stream = storage;
     return WfStartupCreate(*device, &o->irq);
 }
 
@@ -210,14 +214,14 @@ WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender
 }
 
 _Use_decl_annotations_
-int WfLifecycleConfigure(WDFDEVICE device, WF_PACKET_ID epoch, int phyAccepted,
-                         const unsigned char *reply, size_t bytes)
+WF_STREAM_RESULT WfLifecycleEnqueue(WDFDEVICE device, const WF_STREAM_CONTEXT *origin,
+                                    const unsigned char *wire, size_t bytes)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    int ready = WfLifeConfigure(o->packetAccess ? &o->life : NULL, epoch, phyAccepted, reply, bytes);
+    WF_STREAM_RESULT result = WfLifeEnqueue(o->packetAccess ? &o->life : NULL, origin, wire, bytes);
     WdfWaitLockRelease(o->packetLock);
-    return ready;
+    return result;
 }
 
 _Use_decl_annotations_
@@ -244,15 +248,14 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
-WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID generation,
-                                 const unsigned char *reply, size_t bytes, WF_PACKET_ID *resolved)
+WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
+                                 WF_PACKET_ID *resolved, WF_PACKET *packet)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_TX_RESULT retired = WfLifeComplete(o->packetAccess ? &o->life : NULL, epoch, generation,
-                                         reply, bytes, resolved);
+    WF_STREAM_RESULT result = WfLifeNext(o->packetAccess ? &o->life : NULL, epoch, resolved, packet);
     WdfWaitLockRelease(o->packetLock);
-    return retired;
+    return result;
 }
 
 _Use_decl_annotations_
@@ -262,19 +265,6 @@ WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
     WF_PACKET_KIND kind = WfLifePostRx(o->packetAccess ? &o->life : NULL, epoch, ticket, post);
-    WdfWaitLockRelease(o->packetLock);
-    return kind;
-}
-
-_Use_decl_annotations_
-WF_PACKET_KIND WfLifecycleRx(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
-                            const unsigned char *cd, size_t cdBytes,
-                            const unsigned char *wire, size_t bytes, WF_PACKET *packet)
-{
-    WF_OWNER *o = WfOwner(device);
-    WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_PACKET_KIND kind = WfLifeRx(o->packetAccess ? &o->life : NULL, epoch, ticket,
-                                  cd, cdBytes, wire, bytes, packet);
     WdfWaitLockRelease(o->packetLock);
     return kind;
 }

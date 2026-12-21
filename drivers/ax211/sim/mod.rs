@@ -38,6 +38,8 @@ struct Incoming {
 
 struct Port {
     firmware: Firmware,
+    #[cfg(test)]
+    replace_next_payload: Option<Vec<u8>>,
     session: Session,
     tx: VecDeque<Pending>,
     rx: VecDeque<Incoming>,
@@ -56,6 +58,8 @@ struct Port {
 impl Port {
     fn new() -> Result<Self, String> {
         Ok(Self {
+            #[cfg(test)]
+            replace_next_payload: None,
             session: Session::new()?,
             firmware: Firmware::default(),
             tx: VecDeque::with_capacity(DEPTH),
@@ -119,6 +123,10 @@ impl Link {
         // a disconnect may surface in a later transfer.
         for port in &mut self.ports {
             port.session.stop();
+            #[cfg(test)]
+            {
+                port.replace_next_payload = None;
+            }
             port.cancelled += port.tx.len() as u64;
             port.tx.clear();
             port.rx.clear();
@@ -145,18 +153,28 @@ impl Link {
         }
         let pending = self.ports[sender].tx.pop_front().unwrap();
         if delivered {
+            let frame = pending.frame;
+            #[cfg(test)]
+            let frame = {
+                let mut frame = frame;
+                if let Some(bytes) = self.ports[receiver].replace_next_payload.take() {
+                    frame.payload = bytes;
+                }
+                frame
+            };
             let token = if raw {
                 0
             } else if let Some(id) = decoder::post(&mut self.ports[receiver].session) {
+                if !decoder::enqueue(&mut self.ports[receiver].session, id, &frame) {
+                    self.stop(receiver);
+                    return false;
+                }
                 id
             } else {
                 self.stop(receiver);
                 return false;
             };
-            self.ports[receiver].rx.push_back(Incoming {
-                token,
-                frame: pending.frame,
-            });
+            self.ports[receiver].rx.push_back(Incoming { token, frame });
         } else {
             self.ports[sender].failed += 1;
         }

@@ -27,10 +27,10 @@ It waits for startup to finish before accepting files. When the simulated
 card goes to sleep, Windfall clears queued packets and ignores late replies
 from the previous session.
 
-Windfall checks the simulated card's channel and send queue before the
-first transfer. It now reads the card's full simulated reply to find
-which packet finished. The tests include late replies that arrive after
-Windfall has reused a packet number.
+Windfall now handles incoming packets and replies from the simulated
+card in the same order they arrive. If a send finishes while incoming
+packets are waiting, Windfall keeps those packets for the app to read.
+We tested sending and receiving at the same time with a full queue.
 
 If a reply goes missing, a timeout clears both queues.
 Windfall leaves the choice to retry with the sender. This still runs

@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <stdlib.h>
-#include "packet-life.h"
+#include "stream.h"
 
 // The Rust firmware model checks startup first. These callbacks only model
 // transitions, without opening any device or running the KMDF backend.
@@ -21,7 +21,9 @@ WF_LIFE *WfSimCreate(void)
     l->owner = l;
     l->tx = calloc(1, sizeof(*l->tx));
     l->rx = calloc(1, sizeof(*l->rx));
-    if (l->tx && l->rx && WfLifeBind(l)) return l;
+    l->stream = calloc(1, sizeof(*l->stream));
+    if (l->tx && l->rx && l->stream && WfLifeBind(l)) return l;
+    free(l->stream);
     free(l->rx);
     free(l->tx);
     free(l);
@@ -38,9 +40,13 @@ WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], WF_QUEUE_PLAN 
     return WfLifeOpenPackets(l, sender, 6, 20, plan);
 }
 
-int WfSimConfigure(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *reply, size_t bytes)
+_Static_assert(sizeof(WF_STREAM_CONTEXT) == 64 && offsetof(WF_STREAM_CONTEXT, cd) == 24 &&
+               offsetof(WF_STREAM_CONTEXT, phyAccepted) == 56, "Check Rust origin layout");
+
+unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
+                      const unsigned char *wire, size_t bytes)
 {
-    return WfLifeConfigure(l, epoch, 1, reply, bytes);
+    return (unsigned)WfLifeEnqueue(l, origin, wire, bytes);
 }
 
 int WfSimPoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
@@ -59,6 +65,7 @@ void WfSimDestroy(WF_LIFE *l)
 {
     WfSimStop(l);
     WfLifeRelease(l);
+    free(l->stream);
     free(l->rx);
     free(l->tx);
     free(l);
@@ -84,10 +91,9 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *fra
     return (unsigned)kind;
 }
 
-unsigned WfSimComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID generation,
-                       const unsigned char *reply, size_t bytes, WF_PACKET_ID *resolved)
+unsigned WfSimNext(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID *resolved, WF_PACKET *packet)
 {
-    return (unsigned)WfLifeComplete(l, epoch, generation, reply, bytes, resolved);
+    return (unsigned)WfLifeNext(l, epoch, resolved, packet);
 }
 
 _Static_assert(sizeof(WF_PACKET) == 2368 && offsetof(WF_PACKET, payload) == 20,
@@ -98,11 +104,4 @@ _Static_assert(sizeof(WF_RX_POST) == 16, "Check Rust receive descriptor layout")
 unsigned WfSimPostRx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID *ticket, WF_RX_POST *post)
 {
     return (unsigned)WfLifePostRx(l, epoch, ticket, post);
-}
-
-unsigned WfSimDecode(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
-                     const unsigned char *cd, size_t cdBytes, const unsigned char *wire,
-                     size_t size, WF_PACKET *packet)
-{
-    return (unsigned)WfLifeRx(l, epoch, ticket, cd, cdBytes, wire, size, packet);
 }

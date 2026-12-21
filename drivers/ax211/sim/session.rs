@@ -1,6 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Own one in-memory instance of the driver's packet lifecycle per endpoint.
-use std::{ffi::c_void, ptr::NonNull};
+use super::decoder::Packet;
+use std::{collections::VecDeque, ffi::c_void, ptr::NonNull};
+
+// Matches WF_STREAM_CONTEXT. There is no caller-selected record type.
+#[repr(C)]
+pub(super) struct Origin {
+    pub epoch: u64,
+    pub generation: u64,
+    pub rx_ticket: u64,
+    pub cd: [u8; 32],
+    pub phy_accepted: u32,
+    reserved: u32,
+}
+
+impl Origin {
+    pub(super) fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            generation: u64::MAX,
+            rx_ticket: u64::MAX,
+            cd: [0; 32],
+            phy_accepted: 0,
+            reserved: 0,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<Origin>() == 64 && std::mem::offset_of!(Origin, cd) == 24);
+
+// WF_STREAM_RESULT is returned as an integer, never as an unchecked enum.
+const QUEUED: u32 = 1;
+const FULL: u32 = 2;
+const IGNORED: u32 = 5;
+const CONFIGURED: u32 = 6;
+const SENT: u32 = 7;
+const DROPPED: u32 = 8;
+pub(super) const ACTION: u32 = 9;
+pub(super) const DATA: u32 = 10;
+pub(super) const FILTERED: u32 = 11;
+pub(super) const BAD_FRAME: u32 = 12;
+
+struct Event {
+    kind: u32,
+    ticket: u64,
+    packet: Packet,
+}
+
+impl Event {
+    fn is_receive(&self) -> bool {
+        matches!(self.kind, ACTION | DATA | FILTERED | BAD_FRAME)
+    }
+}
 
 // A non-default queue and a starting offset near wrap exercise both
 // 8-bit command indices and 16-bit scheduler positions on short runs.
@@ -20,15 +71,13 @@ pub(super) struct TxRequest {
 unsafe extern "C" {
     fn WfSimCreate() -> *mut c_void;
     fn WfSimBoot(state: *mut c_void, sender: *const u8, plan: *mut u8) -> u64;
-    fn WfSimConfigure(state: *mut c_void, epoch: u64, reply: *const u8, bytes: usize) -> i32;
-    fn WfSimComplete(
+    fn WfSimEnqueue(
         state: *mut c_void,
-        epoch: u64,
-        generation: u64,
-        reply: *const u8,
+        origin: *const Origin,
+        wire: *const u8,
         bytes: usize,
-        resolved: *mut u64,
     ) -> u32;
+    fn WfSimNext(state: *mut c_void, epoch: u64, resolved: *mut u64, packet: *mut Packet) -> u32;
     fn WfSimStop(state: *mut c_void);
     fn WfSimPoll(state: *mut c_void, epoch: u64, now_ms: u64) -> i32;
     fn WfSimDestroy(state: *mut c_void);
@@ -38,6 +87,8 @@ pub(super) struct Session {
     pub(super) ptr: NonNull<c_void>,
     pub(super) epoch: u64,
     first: u64,
+    // Decoded frames that preceded a reply and still await RadioPhy::rx.
+    received: VecDeque<Event>,
 }
 
 // SAFETY: the allocation is exclusively owned, has no thread-affine resources,
@@ -52,6 +103,7 @@ impl Session {
             ptr,
             epoch: 0,
             first: 0,
+            received: VecDeque::new(),
         })
     }
 
@@ -74,16 +126,75 @@ impl Session {
         reply[4..8].copy_from_slice(&plan[32..36]);
         reply[8] = QUEUE;
         reply[12..14].copy_from_slice(&START.to_le_bytes());
-        // SAFETY: only the sixteen bytes of this local response are read.
-        if plan != expected
-            || unsafe { WfSimConfigure(self.ptr.as_ptr(), epoch, reply.as_ptr(), reply.len()) } != 1
-        {
+        self.epoch = epoch;
+        let mut origin = Origin::new(epoch);
+        origin.phy_accepted = 1;
+        if plan != expected || !self.enqueue(&origin, &reply) || self.next().kind != CONFIGURED {
             self.stop();
             return Err("AX211 simulated channel or queue configuration refused".into());
         }
         self.first = first;
-        self.epoch = epoch;
         Ok(())
+    }
+
+    pub(super) fn enqueue(&mut self, origin: &Origin, wire: &[u8]) -> bool {
+        // A full queue hasn't consumed the record. Make room without
+        // dropping an earlier frame or attempting another transmission.
+        for _ in 0..3 {
+            // SAFETY: C copies both inputs synchronously and retains no pointers.
+            let result =
+                unsafe { WfSimEnqueue(self.ptr.as_ptr(), origin, wire.as_ptr(), wire.len()) };
+            if result != FULL {
+                return result == QUEUED;
+            }
+            let event = self.next();
+            if !self.defer(event) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn defer(&mut self, event: Event) -> bool {
+        if event.kind == IGNORED {
+            return true;
+        }
+        if !event.is_receive() || self.received.len() == super::DEPTH {
+            return false;
+        }
+        self.received.push_back(event);
+        true
+    }
+
+    fn next(&mut self) -> Event {
+        let mut ticket = u64::MAX;
+        let mut packet = std::mem::MaybeUninit::<Packet>::uninit();
+        // SAFETY: WfLifeNext clears the entire disjoint packet output on every
+        // path, including an empty or closed stream. Both layouts are checked.
+        unsafe {
+            let kind = WfSimNext(
+                self.ptr.as_ptr(),
+                self.epoch,
+                &mut ticket,
+                packet.as_mut_ptr(),
+            );
+            Event {
+                kind,
+                ticket,
+                packet: packet.assume_init(),
+            }
+        }
+    }
+
+    pub(super) fn receive(&mut self, ticket: u64) -> Option<(u32, Packet)> {
+        for _ in 0..=super::DEPTH {
+            let event = self.received.pop_front().unwrap_or_else(|| self.next());
+            if event.kind != IGNORED {
+                return (event.is_receive() && event.ticket == ticket)
+                    .then_some((event.kind, event.packet));
+            }
+        }
+        None
     }
 
     pub(super) fn position(&self, ticket: u64) -> u16 {
@@ -100,25 +211,30 @@ impl Session {
         body[40] = if delivered { 1 } else { 0x82 };
         body[42..44].copy_from_slice(&request.header[2..]);
         body[44..46].copy_from_slice(&request.next.to_le_bytes());
-        let mut resolved = u64::MAX;
-        // SAFETY: the response and disjoint output live for this synchronous call.
-        let result = unsafe {
-            WfSimComplete(
-                self.ptr.as_ptr(),
-                request.epoch,
-                request.generation,
-                reply.as_ptr(),
-                reply.len(),
-                &mut resolved,
-            )
-        };
-        let expected = if delivered { 1 } else { 2 };
-        (result == expected && resolved != u64::MAX).then_some(resolved)
+        let mut origin = Origin::new(request.epoch);
+        origin.generation = request.generation;
+        if !self.enqueue(&origin, &reply) {
+            return None;
+        }
+        let expected = if delivered { SENT } else { DROPPED };
+        // The peer may have sent frames before our local TX completed.
+        // Route them in FIFO order, without consuming them on behalf of the app.
+        for _ in 0..=super::DEPTH {
+            let event = self.next();
+            if event.kind == expected {
+                return (event.ticket != u64::MAX).then_some(event.ticket);
+            }
+            if !self.defer(event) {
+                return None;
+            }
+        }
+        None
     }
 
     pub(super) fn stop(&mut self) {
         // SAFETY: stopping is idempotent and retains the allocation.
         unsafe { WfSimStop(self.ptr.as_ptr()) };
+        self.received.clear();
         self.epoch = 0;
     }
 

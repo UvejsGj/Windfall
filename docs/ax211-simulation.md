@@ -75,6 +75,12 @@ test harness. The Windows app's normal consent behavior is unchanged.
   must release the sender's slot before a frame reaches the peer.
   Rust echoes the short command header and checks the full ticket
   [resolved by the driver](ax211.md#matching-firmware-replies).
+- Received frames enter the [notification stream](ax211.md#notification-stream)
+  on delivery. Setup and send replies join the same queue. When a send
+  completes behind incoming frames, the simulator decodes those frames
+  first and holds them for the application's next reads. The application
+  still sees at most 128 pending frames per endpoint. Stopping a session
+  clears both unread notifications and frames awaiting application delivery.
 - Both transfer modes use channel 6 at 20 MHz. Before sending, the
   [transmit planner](ax211.md#offline-transmit-commands) prepares one
   command per frame. Rust checks and rebuilds the frame from its three
@@ -116,11 +122,13 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 23 Rust tests passed, including malformed sender and payload checks,
+All 26 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
-position repeat. The C host suite passed 342,997 checks in both the regular
+position repeat. Other tests cover two-way traffic with a full receive
+window, unrelated records and sleep with frames awaiting delivery.
+The C host suite passed 345,292 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies
@@ -130,22 +138,22 @@ sessions and reject the old completion before sending a fresh frame.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 29.28 seconds and the longest round took
-0.73 seconds. The separate 10, 50 and 100 MiB
+The per-round timers totaled 26.27 seconds and the longest round took
+0.75 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
 
-The simulator also passed the stress run with complete firmware reply
-records, request matching and timeout checks enabled. Each
+The simulator also passed the stress run with the shared notification
+stream, request matching and timeout checks enabled. Each
 round included a 200,001-byte companion file. Both hashes matched after
 each return. The timer includes test data generation and local processing.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 14.38 s |
-| 500 MiB | 76.17 s |
-| 1 GiB | 145.09 s |
+| 100 MiB | 13.55 s |
+| 500 MiB | 69.29 s |
+| 1 GiB | 137.89 s |
 
 ### Receive decoder verification on Windows x64
 

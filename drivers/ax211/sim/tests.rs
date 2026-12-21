@@ -205,13 +205,15 @@ fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let good = awdl_data();
     for (offset, bit) in [(1, 0x40), (16, 1), (24, 1)] {
-        a.tx(&good, RATE).unwrap();
         // Simulate damage in transit, after the TX command was checked.
-        b.active().unwrap().ports[1].rx[0].frame.payload[offset] ^= bit;
+        let mut damaged = good.clone();
+        damaged[offset] ^= bit;
+        b.active().unwrap().ports[1].replace_next_payload = Some(damaged);
+        a.tx(&good, RATE).unwrap();
         assert!(b.rx().unwrap().is_none());
     }
+    b.active().unwrap().ports[1].replace_next_payload = Some(good[..good.len() - 1].to_vec());
     a.tx(&good, RATE).unwrap();
-    b.active().unwrap().ports[1].rx[0].frame.payload.pop();
     assert!(matches!(b.rx(), Err(PhyError::InvalidFrame(_))));
     a.tx(&good, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, good);
@@ -223,10 +225,10 @@ fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
 fn invalid_receive_length_releases_a_page_but_duplicate_ownership_stops_the_link() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let good = awdl_data();
+    b.active().unwrap().ports[1].replace_next_payload = Some(Vec::new());
     for _ in 0..DEPTH {
         a.tx(&good, RATE).unwrap();
     }
-    b.active().unwrap().ports[1].rx[0].frame.payload.clear();
     assert!(matches!(b.rx(), Err(PhyError::InvalidFrame(0))));
     a.tx(&good, RATE).unwrap();
     for _ in 0..DEPTH {
@@ -236,6 +238,86 @@ fn invalid_receive_length_releases_a_page_but_duplicate_ownership_stops_the_link
     b.active().unwrap().ports[1].rx[0].token -= DEPTH as u64;
     assert!(matches!(b.rx(), Err(PhyError::NotReady)));
     assert!(a.health_check().is_err() && b.health_check().is_err());
+}
+
+#[test]
+fn unrelated_records_do_not_steal_frames_or_completions() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    {
+        let mut link = a.active().unwrap();
+        for port in &mut link.ports {
+            let origin = session::Origin::new(port.session.epoch);
+            let unknown = [4, 0, 0, 0, 0x45, 0, 0, 0x80];
+            let mut stale = [0u8; 16];
+            stale[0] = 12;
+            stale[4] = 0x17;
+            stale[5] = 5;
+            assert!(port.session.enqueue(&origin, &stale));
+            for _ in 1..DEPTH {
+                assert!(port.session.enqueue(&origin, &unknown));
+            }
+        }
+    }
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    assert!(b.rx().unwrap().is_none());
+    assert!(a.health_check().is_ok() && b.health_check().is_ok());
+}
+
+#[test]
+fn sleep_clears_both_deferred_and_queued_frames() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    let mut back = good.clone();
+    back[4..10].copy_from_slice(&LOCAL);
+    back[10..16].copy_from_slice(&PEER);
+    a.tx(&good, RATE).unwrap();
+    b.tx(&back, RATE).unwrap(); // Decodes the first incoming frame while waiting for TX.
+    a.tx(&good, RATE).unwrap();
+    {
+        let mut link = a.active().unwrap();
+        link.stop(0);
+        link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+    }
+    assert!(a.rx().unwrap().is_none() && b.rx().unwrap().is_none());
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    assert!(b.rx().unwrap().is_none());
+}
+
+#[test]
+fn reply_behind_a_full_receive_window_preserves_every_frame_in_order() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let mut good = awdl_data();
+    let mut back = good.clone();
+    back[4..10].copy_from_slice(&LOCAL);
+    back[10..16].copy_from_slice(&PEER);
+    // Each peer must process TX replies while it still owes frames to the app.
+    for i in 0..DEPTH {
+        *good.last_mut().unwrap() = i as u8;
+        a.tx(&good, RATE).unwrap();
+    }
+    b.tx(&back, RATE).unwrap();
+    assert_eq!(a.rx().unwrap().unwrap().payload, back);
+    for i in 0..DEPTH {
+        *good.last_mut().unwrap() = i as u8;
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    }
+    assert!(b.rx().unwrap().is_none());
+    for _ in 0..3 {
+        for i in 0..DEPTH {
+            *good.last_mut().unwrap() = i as u8;
+            *back.last_mut().unwrap() = !i as u8;
+            a.tx(&good, RATE).unwrap();
+            b.tx(&back, RATE).unwrap();
+        }
+        for i in 0..DEPTH {
+            assert_eq!(a.rx().unwrap().unwrap().payload.last(), Some(&(!i as u8)));
+            assert_eq!(b.rx().unwrap().unwrap().payload.last(), Some(&(i as u8)));
+        }
+    }
 }
 
 #[test]

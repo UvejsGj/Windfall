@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Give the host-compiled AX211 decoder a simulated RX_MPDU notification.
 //! The descriptor is synthetic. The frame comes from the actual AWDL engine.
-use super::{MAX_FRAME, Session};
+use super::{
+    MAX_FRAME, Session,
+    session::{ACTION, BAD_FRAME, DATA, FILTERED, Origin},
+};
 use radio_phy::{PhyError, RxFrame};
 
 #[repr(C)]
-struct Packet {
+pub(super) struct Packet {
     length: u32,
     channel: u32,
     device_time: u32,
@@ -22,16 +25,6 @@ unsafe extern "C" {
         epoch: u64,
         ticket: *mut u64,
         post: *mut u8,
-    ) -> u32;
-    fn WfSimDecode(
-        state: *mut std::ffi::c_void,
-        epoch: u64,
-        ticket: u64,
-        cd: *const u8,
-        cd_bytes: usize,
-        wire: *const u8,
-        size: usize,
-        packet: *mut Packet,
     ) -> u32;
 }
 
@@ -54,39 +47,18 @@ pub(super) fn post(session: &mut Session) -> Option<u64> {
     (kind == 6 && td == expected && ticket != u64::MAX).then_some(ticket)
 }
 
-pub(super) fn receive(
-    session: &mut Session,
-    ticket: u64,
-    mut frame: RxFrame,
-) -> Result<Option<RxFrame>, PhyError> {
+pub(super) fn enqueue(session: &mut Session, ticket: u64, frame: &RxFrame) -> bool {
     let len = frame.payload.len();
     // Align the body of QoS data to a dword and simulate an included FCS.
     // This tests stripping both without claiming any real CRC measurement.
     let qos = frame.payload.first() == Some(&0x88);
     let header = if qos { 26 } else { 24 };
-    let mut cd = [0u8; 32];
-    cd[4] = (ticket % super::DEPTH as u64 + 1) as u8;
-    let mut packet = std::mem::MaybeUninit::<Packet>::uninit();
+    let mut origin = Origin::new(session.epoch);
+    origin.rx_ticket = ticket;
+    origin.cd[4] = (ticket % super::DEPTH as u64 + 1) as u8;
     if !(header..=MAX_FRAME).contains(&len) {
-        // Consume the reserved page even if no valid MPDU can be built.
-        // SAFETY: the zero-length input is never read.
-        let kind = unsafe {
-            WfSimDecode(
-                session.ptr.as_ptr(),
-                session.epoch,
-                ticket,
-                cd.as_ptr(),
-                cd.len(),
-                std::ptr::null(),
-                0,
-                packet.as_mut_ptr(),
-            )
-        };
-        return Err(if kind == 0 {
-            PhyError::InvalidFrame(len)
-        } else {
-            PhyError::NotReady
-        });
+        // A valid record with no MPDU consumes just the reserved receive page.
+        return session.enqueue(&origin, &[4, 0, 0, 0, 0xc1, 0, 0, 0x80]);
     }
     let pad = if qos { 2 } else { 0 };
     let mpdu = len + pad + 4;
@@ -104,29 +76,22 @@ pub(super) fn receive(
     wire[72..72 + header].copy_from_slice(&frame.payload[..header]);
     wire[72 + header + pad..72 + pad + len].copy_from_slice(&frame.payload[header..]);
     wire[72 + mpdu - 4..72 + mpdu].fill(0xcc);
-    // SAFETY: wire is readable for the exact notification length. The disjoint
-    // output has the C layout checked on both sides. The synchronous decoder
-    // clears the entire output before parsing and retains no pointers.
-    let kind = unsafe {
-        WfSimDecode(
-            session.ptr.as_ptr(),
-            session.epoch,
-            ticket,
-            cd.as_ptr(),
-            cd.len(),
-            wire.as_ptr(),
-            72 + mpdu,
-            packet.as_mut_ptr(),
-        )
-    };
+    session.enqueue(&origin, &wire[..72 + mpdu])
+}
+
+pub(super) fn receive(
+    session: &mut Session,
+    ticket: u64,
+    mut frame: RxFrame,
+) -> Result<Option<RxFrame>, PhyError> {
+    let len = frame.payload.len();
+    let (kind, decoded) = session.receive(ticket).ok_or(PhyError::NotReady)?;
     match kind {
-        1 => return Ok(None),
-        4 | 7 => return Err(PhyError::NotReady),
-        2 | 3 => {}
-        _ => return Err(PhyError::InvalidFrame(len)),
+        FILTERED => return Ok(None),
+        BAD_FRAME => return Err(PhyError::InvalidFrame(len)),
+        ACTION | DATA => {}
+        _ => return Err(PhyError::NotReady),
     }
-    // SAFETY: both success codes mean the decoder initialized every field.
-    let decoded = unsafe { packet.assume_init() };
     if decoded.length as usize != len
         || decoded.channel != u32::from(frame.channel)
         || decoded.device_time != frame.tsf_us

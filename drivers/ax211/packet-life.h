@@ -5,6 +5,31 @@
 #include "rx-ring.h"
 
 // Each device has private packet storage. No caller-owned pointers survive.
+// One extra slot lets a control reply follow a full window of receive pages.
+#define WF_STREAM_DEPTH (WF_PACKET_WINDOW + 1u)
+typedef struct {
+    WF_PACKET_ID epoch, generation, rxTicket;
+    unsigned char cd[32];
+    unsigned phyAccepted, reserved;
+} WF_STREAM_CONTEXT;
+
+typedef struct {
+    WF_STREAM_CONTEXT origin;
+    WF_PACKET_ID issuedTx, issuedRx;
+    unsigned length;
+    unsigned char wire[WF_RX_COPY_BYTES];
+} WF_STREAM_ITEM;
+
+typedef struct {
+    unsigned head, count;
+    WF_STREAM_ITEM items[WF_STREAM_DEPTH];
+} WF_STREAM;
+
+typedef enum {
+    WfStreamEmpty, WfStreamQueued, WfStreamFull, WfStreamClosed, WfStreamInvalid,
+    WfStreamIgnored, WfStreamConfigured, WfStreamSent, WfStreamDropped,
+    WfStreamAction, WfStreamData, WfStreamFiltered, WfStreamBadFrame
+} WF_STREAM_RESULT;
 
 typedef enum {
     WfLifeCold, WfLifeBound, WfLifeArmed, WfLifeReady,
@@ -31,11 +56,13 @@ typedef struct {
     WF_QUEUE queue;
     WF_TX_RING *tx;
     WF_RX_RING *rx;
+    WF_STREAM *stream;
     unsigned char sender[6];
 } WF_LIFE;
 
 static inline void WfLifeDrain(WF_LIFE *l)
 {
+    if (l->stream) memset(l->stream, 0, sizeof(*l->stream));
     if (l->tx && l->queue.phase != WfQueueOff) memset(l->tx, 0, sizeof(*l->tx));
     if (l->rx && l->queue.phase != WfQueueOff) memset(l->rx, 0, sizeof(*l->rx));
     memset(&l->queue, 0, sizeof(l->queue));
