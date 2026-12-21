@@ -13,6 +13,7 @@
 #include "firmware.h"
 #include "startup-host.h"
 #include "channel.h"
+#include "packet.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
 
@@ -57,7 +58,46 @@ static int InspectChannel(const WCHAR *nvPath, const WCHAR *mccPath)
     return warnings ? 6 : 0;
 }
 
-static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
+// Saved snapshots only. Keep raw revision IDs and calibration identifiers
+// out of the output. A PNVM declaration alone cannot validate an image.
+static int InspectIdentity(const WF_IMAGE *image, const WF_PNVM *profiles,
+                           const WCHAR *reportPath, const WCHAR *alivePath)
+{
+    WF_REPORT report = {0};
+    BYTE packet[WF_FW_PREFIX + WF_ALIVE_BYTES];
+    WF_ALIVE alive;
+    puts("Unauthenticated snapshots only. No profile applied. Physical startup disabled.");
+    DWORD bytes = ReadReply(reportPath, (BYTE *)&report, sizeof(report));
+    if (!WfValidReply(&report, bytes)) {
+        puts("Missing or malformed identity report.");
+        return 5;
+    }
+    bytes = ReadReply(alivePath, packet, sizeof(packet));
+    if (bytes != sizeof(packet) || !WfFwRecord(packet, bytes) ||
+        !WfDecodeAlive(packet, bytes, image->aliveVersion, &alive)) {
+        puts("Missing or malformed ALIVE v6 record.");
+        return 5;
+    }
+    int imageMatch = WfTypeMatch(&report, image);
+    if (!imageMatch && (WfMacType(report.hardwareRevision) != WF_SOF_TYPE ||
+                       WfRfType(report.rfId) != image->rf)) {
+        puts("Controller or radio type outside the pinned pair.");
+        return 6;
+    }
+    if (!WfFindProfile(&report, image, profiles, alive.sku)) {
+        puts("No unique calibration match for this identity and all three SKU words.");
+        return 6;
+    }
+    if (!imageMatch) {
+        puts("Calibration declaration only. Controller type differs from the firmware image.");
+        return 6;
+    }
+    puts("Image types and one calibration profile match the supplied records.");
+    return 0;
+}
+
+static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
+                       const WCHAR *reportPath, const WCHAR *alivePath)
 {
     const DWORD imageBytes = WF_UCODE_SIZE, pnvmBytes = 55208;
     BYTE *data = ReadPinned(ucode, imageBytes, WF_UCODE_SHA256);
@@ -78,6 +118,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm)
         puts("PNVM unavailable or different from the approved offline fixture.");
         return 5;
     }
+    if (reportPath && alivePath) return InspectIdentity(&image, &profiles, reportPath, alivePath);
     printf("Verified offline pair. API %u, build %08X, %u CPUs, %u runtime records.\n",
            image.api, image.build, image.processors, image.sections);
     printf("Offline layout: %u LMAC, %u UMAC, %u paging sections, %u payload bytes.\n",
@@ -272,13 +313,16 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-channel"))
         return InspectChannel(argv[2], argv[3]);
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-pair"))
-        return InspectPair(argv[2], argv[3]);
+        return InspectPair(argv[2], argv[3], NULL, NULL);
+    if (argc == 6 && !wcscmp(argv[1], L"--inspect-identity"))
+        return InspectPair(argv[2], argv[3], argv[4], argv[5]);
     BOOL package = argc == 2 && !wcscmp(argv[1], L"--driver-info");
     BOOL query = argc == 2 && !wcscmp(argv[1], L"--query-driver");
     BOOL receive = argc == 2 && !wcscmp(argv[1], L"--query-rx");
     if (argc != 1 && !package && !query && !receive) {
         puts("Usage: WindfallAx211Check [--driver-info | --query-driver | --query-rx]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
+        puts("       WindfallAx211Check --inspect-identity <ucode file> <pnvm file> <report> <ALIVE>");
         puts("       WindfallAx211Check --inspect-channel <NVM v4 body> <MCC v6 body>");
         return 1;
     }

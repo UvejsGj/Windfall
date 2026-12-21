@@ -89,6 +89,9 @@ Developers can use `--inspect-pair` to verify two local files without
 checking the PC. The files contain four possible radio profiles. The
 checker cannot tell which one your PC needs. It never applies a profile
 or loads firmware. You don't need these files for the normal PC check.
+The [identity check](../../docs/ax211.md#compare-a-saved-identity-with-the-pinned-pair)
+can compare saved lab records with those files. It cannot collect records
+from your PC or prove that the card will work.
 The [channel checker](../../docs/ax211.md#offline-station-and-channel-checks)
 also works with saved test data. It cannot change your Wi-Fi settings.
 See the [development notes](../../docs/ax211.md) for commands and results.

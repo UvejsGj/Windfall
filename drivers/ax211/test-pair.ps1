@@ -10,6 +10,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 $exe = (Get-Item -LiteralPath $Checker).FullName
 $fw = (Get-Item -LiteralPath $Firmware).FullName
 $pn = (Get-Item -LiteralPath $Pnvm).FullName
+$script:cases = 0
 
 function Test-OfflinePair {
     param([int]$Expected, [string[]]$Files)
@@ -42,6 +43,7 @@ function Test-OfflinePair {
     if (!$Expected -and $result -notcontains 'Offline copy verified: 13944 loader bytes and 58 runtime sections.') {
         throw 'Startup copy was not verified.'
     }
+    ++$script:cases
 }
 
 Test-OfflinePair 0 @($fw, $pn)
@@ -63,11 +65,11 @@ foreach ($size in 1, 1737112, 55208) {
     }
 }
 
-function Test-ChannelReport {
-    param([int]$Expected, [byte[]]$Nvm, [byte[]]$Mcc, [string]$Message)
+function Test-SavedReplies {
+    param([int]$Expected, [byte[]]$First, [byte[]]$Second, [string]$Message, [switch]$Identity)
     $created = [Collections.Generic.List[string]]::new()
     try {
-        foreach ($body in $Nvm, $Mcc) {
+        foreach ($body in $First, $Second) {
             $path = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
             $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
             try {
@@ -75,13 +77,23 @@ function Test-ChannelReport {
                 $stream.Write($body, 0, $body.Length)
             } finally { $stream.Dispose() }
         }
-        $result = & $exe --inspect-channel $created[0] $created[1]
-        if ($LASTEXITCODE -ne $Expected -or $result -notcontains $Message) {
-            throw "Unexpected channel report. $LASTEXITCODE $result"
+        if ($Identity) {
+            $result = & $exe --inspect-identity $fw $pn $created[0] $created[1]
+        } else {
+            $result = & $exe --inspect-channel $created[0] $created[1]
         }
-        if ($Expected -ne 5 -and $result -notcontains 'Unauthenticated snapshots only. Physical transmission remains disabled.') {
+        if ($LASTEXITCODE -ne $Expected -or $result -notcontains $Message) {
+            throw "Unexpected offline report. $LASTEXITCODE $result"
+        }
+        if ($Identity) {
+            if ($result.Count -ne 2 -or
+                $result[0] -cne 'Unauthenticated snapshots only. No profile applied. Physical startup disabled.') {
+                throw 'Unexpected output or missing identity warning.'
+            }
+        } elseif ($Expected -ne 5 -and $result -notcontains 'Unauthenticated snapshots only. Physical transmission remains disabled.') {
             throw 'Missing offline-only warning.'
         }
+        ++$script:cases
     } finally {
         foreach ($path in $created) { [IO.File]::Delete($path) }
     }
@@ -93,13 +105,76 @@ $nv[8] = $nv[12] = $nv[16] = $nv[20] = 1
 $nv[24] = $mc[16] = 6
 $nv[48] = $mc[40] = 9
 $nv[49] = $mc[41] = 1
-Test-ChannelReport 0 $nv $mc 'Channel 6 offline flags. NVM 00000109 (6 entries), MCC 00000109 (6 entries).'
+Test-SavedReplies 0 $nv $mc 'Channel 6 offline flags. NVM 00000109 (6 entries), MCC 00000109 (6 entries).'
 $mc[40] = 1
-Test-ChannelReport 6 $nv $mc 'Active channel flag missing.'
+Test-SavedReplies 6 $nv $mc 'Active channel flag missing.'
 $mc[0] = 2
-Test-ChannelReport 6 $nv $mc 'Regional profile unavailable or inconclusive.'
+Test-SavedReplies 6 $nv $mc 'Regional profile unavailable or inconclusive.'
 $bad = 'Missing or malformed offline reply bodies. No channel decision.'
-Test-ChannelReport 5 $nv $mc[0..42] $bad
-Test-ChannelReport 5 ($nv + 0) $mc $bad
-Test-ChannelReport 5 $mc $nv $bad
-Write-Output 'PASS: 15 offline checker cases. No driver or hardware required.'
+Test-SavedReplies 5 $nv $mc[0..42] $bad
+Test-SavedReplies 5 ($nv + 0) $mc $bad
+Test-SavedReplies 5 $mc $nv $bad
+
+# Synthetic report and ALIVE only. Exercise all four calibration records
+# without storing firmware or SKU values in the repository or logs.
+$stream = [IO.File]::OpenRead($pn)
+try {
+    $cal = [byte[]]::new(55208)
+    if ($stream.Length -ne $cal.Length -or $stream.Read($cal,0,$cal.Length) -ne $cal.Length -or
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($cal)) -ne
+        '7340883F82BF6151C7494B32C73AEFC690817B1FD3F67C39FD54070AC8F30345') {
+        throw 'Calibration fixture changed.'
+    }
+} finally { $stream.Dispose() }
+$report = [byte[]]::new(32)
+$words = @(32,2,0x7a708086,0x00948086,0x11,0x370,0x10d000,0)
+[Buffer]::BlockCopy([int[]]$words,0,$report,0,32)
+$alive = [byte[]]::new(152)
+$alive[0] = 148
+$alive[4] = 1
+$alive[8] = 0xfe
+$alive[9] = 0xca
+$profiles = 0
+for ($p = 0; $p -lt $cal.Length; $p += 8 + (($length + 3) -band -4)) {
+    $length = [BitConverter]::ToUInt32($cal,$p + 4)
+    if ([BitConverter]::ToUInt32($cal,$p) -ne 64) { continue }
+    if ($length -ne 12) { throw 'Unexpected SKU length.' }
+    [Buffer]::BlockCopy($cal,$p + 8,$alive,124,12)
+    Test-SavedReplies 0 $report $alive 'Image types and one calibration profile match the supplied records.' -Identity
+    $sof = $report.Clone()
+    $sof[20] = 0x30
+    $sof[21] = 4
+    Test-SavedReplies 6 $sof $alive 'Calibration declaration only. Controller type differs from the firmware image.' -Identity
+    ++$profiles
+}
+if ($profiles -ne 4) { throw 'Unexpected calibration profile count.' }
+foreach ($offset in 127,131,135) {
+    $wrong = $alive.Clone()
+    $wrong[$offset] = $wrong[$offset] -bxor 128
+    Test-SavedReplies 6 $report $wrong 'No unique calibration match for this identity and all three SKU words.' -Identity
+}
+$badReport = 'Missing or malformed identity report.'
+$badAlive = 'Missing or malformed ALIVE v6 record.'
+Test-SavedReplies 5 $report[0..30] $alive $badReport -Identity
+Test-SavedReplies 5 ($report + 0) $alive $badReport -Identity
+Test-SavedReplies 5 $report $alive[0..150] $badAlive -Identity
+Test-SavedReplies 5 $report ($alive + 0) $badAlive -Identity
+foreach ($offset in 0,4,8,12,16,28) {
+    $wrong = $report.Clone()
+    $wrong[$offset] = $wrong[$offset] -bxor 1
+    Test-SavedReplies 5 $wrong $alive $badReport -Identity
+}
+foreach ($offset in 20,26) {
+    $wrong = $report.Clone()
+    $wrong[$offset] = $wrong[$offset] -bxor 16
+    Test-SavedReplies 6 $wrong $alive 'Controller or radio type outside the pinned pair.' -Identity
+}
+foreach ($offset in 0,2,4,5,7,8) {
+    $wrong = $alive.Clone()
+    $bit = if ($offset -eq 2) { 1 } else { 64 }
+    $wrong[$offset] = $wrong[$offset] -bxor $bit
+    Test-SavedReplies 5 $report $wrong $badAlive -Identity
+}
+[Array]::Clear($alive,124,12)
+Test-SavedReplies 5 $report $alive $badAlive -Identity
+Write-Output "PASS: $script:cases offline checker cases. No driver or hardware required."
