@@ -28,7 +28,11 @@ card goes to sleep, Windfall clears queued packets and ignores late replies
 from the previous session.
 
 Windfall checks the simulated card's channel and send queue before the
-first transfer. If a reply goes missing, a timeout clears both queues.
+first transfer. It now reads the card's full simulated reply to find
+which packet finished. The tests include late replies that arrive after
+Windfall has reused a packet number.
+
+If a reply goes missing, a timeout clears both queues.
 Windfall leaves the choice to retry with the sender. This still runs
 entirely in memory.
 

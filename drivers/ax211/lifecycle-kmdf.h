@@ -25,8 +25,10 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,
                             WF_PACKET_ID *ticket, WF_TX_PLAN *plan);
 _IRQL_requires_(PASSIVE_LEVEL)
-WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
-                                 const unsigned char *reply, size_t bytes);
+// Both reply entry points require a complete transport record.
+// Preserve generation = issued ticket >> 16 with the submission.
+WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID generation,
+                                 const unsigned char *reply, size_t bytes, WF_PACKET_ID *resolved);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
                                 WF_PACKET_ID *ticket, WF_RX_POST *post);

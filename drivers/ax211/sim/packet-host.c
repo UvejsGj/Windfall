@@ -28,7 +28,8 @@ WF_LIFE *WfSimCreate(void)
     return NULL;
 }
 
-_Static_assert(sizeof(WF_QUEUE_PLAN) == 68 && offsetof(WF_QUEUE_PLAN, add) == 32,
+_Static_assert(sizeof(WF_QUEUE_PLAN) == 76 && offsetof(WF_QUEUE_PLAN, request) == 32 &&
+               offsetof(WF_QUEUE_PLAN, add) == 40,
                "Check Rust queue plan layout");
 
 WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], WF_QUEUE_PLAN *plan)
@@ -69,15 +70,13 @@ _Static_assert(sizeof(WF_TX_PLAN) == 2392 && offsetof(WF_TX_PLAN, bytes) == 12,
 _Static_assert(sizeof(WF_TX_RECORD) == 260, "Check Rust descriptor layout");
 
 unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *frame,
-                        size_t length, unsigned channel, WF_PACKET_ID expected,
+                        size_t length, unsigned channel, WF_PACKET_ID *issued,
                         WF_TX_PLAN *out, WF_TX_RECORD *record)
 {
-    WF_PACKET_ID ticket;
-    if (l->nextTx != expected) return WfPacketClosed;
-    WF_PACKET_KIND kind = WfLifeTx(l, epoch, frame, length, channel, &ticket, out);
+    WF_PACKET_KIND kind = WfLifeTx(l, epoch, frame, length, channel, issued, out);
     if (kind == WfPacketData || kind == WfPacketAction) {
         // Overwrite the planner output with the copy from the occupied slot.
-        if (ticket != expected || !WfTxInspect(l->tx, &l->queue, ticket, record, out)) {
+        if (!WfTxInspect(l->tx, &l->queue, *issued, record, out)) {
             WfLifeDrain(l);
             return WfPacketClosed;
         }
@@ -85,10 +84,10 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *fra
     return (unsigned)kind;
 }
 
-unsigned WfSimComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
-                       const unsigned char *reply, size_t bytes)
+unsigned WfSimComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID generation,
+                       const unsigned char *reply, size_t bytes, WF_PACKET_ID *resolved)
 {
-    return (unsigned)WfLifeComplete(l, epoch, ticket, reply, bytes);
+    return (unsigned)WfLifeComplete(l, epoch, generation, reply, bytes, resolved);
 }
 
 _Static_assert(sizeof(WF_PACKET) == 2368 && offsetof(WF_PACKET, payload) == 20,

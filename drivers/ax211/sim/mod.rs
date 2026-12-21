@@ -13,7 +13,7 @@ use firmware::Firmware;
 use radio_phy::{
     ChannelWidth, PhyError, RadioCapabilities, RadioPhy, RxFrame, TxRate, validate_channel_width,
 };
-use session::Session;
+use session::{Session, TxRequest};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -22,10 +22,10 @@ const MAX_FRAME: usize = 2346;
 pub const LOCAL: [u8; 6] = [2, 5, 4, 3, 2, 1];
 pub const PEER: [u8; 6] = [2, 6, 7, 8, 9, 1];
 
-// A simulated completion carries the full submission number. The command
-// holds only the low byte of the scheduler position relative to queue setup.
+// The Rust ticket independently checks the driver's resolved result.
 struct Pending {
     ticket: u64,
+    request: TxRequest,
     #[cfg(test)]
     raw: bool,
     frame: RxFrame,
@@ -136,7 +136,8 @@ impl Link {
         let raw = self.ports[sender].tx.front().unwrap().raw;
         #[cfg(not(test))]
         let raw = false;
-        if !raw && !self.ports[sender].session.complete(ticket, delivered) {
+        let request = self.ports[sender].tx.front().unwrap().request;
+        if !raw && self.ports[sender].session.complete(request, delivered) != Some(ticket) {
             // All ordering and capacity checks already passed. The shared
             // ring disagrees with our ownership, so don't try this slot again.
             self.stop(sender);
@@ -221,10 +222,10 @@ impl SimRadio {
         frame: &[u8],
         channel: u8,
         ticket: u64,
-    ) -> Result<Vec<u8>, PhyError> {
+    ) -> Result<(Vec<u8>, TxRequest), PhyError> {
         #[cfg(test)]
         if self.raw {
-            return Ok(frame.to_vec());
+            return Ok((frame.to_vec(), TxRequest::default()));
         }
         transmit::prepare(session, frame, channel, ticket)
     }
@@ -339,13 +340,22 @@ impl RadioPhy for SimRadio {
         // Only accepted submissions consume a command index or a clock tick.
         let ticket = link.ports[self.side].submitted;
         let next = ticket.checked_add(1).ok_or(PhyError::NotReady)?;
-        let payload = self.prepare(&mut link.ports[self.side].session, frame, channel, ticket)?;
+        let (payload, request) =
+            match self.prepare(&mut link.ports[self.side].session, frame, channel, ticket) {
+                Ok(prepared) => prepared,
+                Err(e @ (PhyError::NotReady | PhyError::Transport(_))) => {
+                    link.stop(self.side);
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
         let host_us = link.clock_us;
         link.clock_us = host_us.saturating_add(1);
         let rssi_dbm = if link.ports[peer].rssi { -40 } else { 0 };
         let port = &mut link.ports[self.side];
         port.tx.push_back(Pending {
             ticket,
+            request,
             #[cfg(test)]
             raw: self.raw,
             frame: RxFrame {

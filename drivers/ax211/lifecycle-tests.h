@@ -133,12 +133,40 @@ static const unsigned char lifeSender[6] = {2,1,2,3,4,5};
 static WF_TX_RING testTx;
 static WF_RX_RING testRx;
 
+// Build independent complete RX records for the existing payload tests.
+static int TestConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int accepted,
+                         const unsigned char *body, size_t n)
+{
+    unsigned char wire[17] = {0,0,0,0,0x17,5};
+    if (n > 9) return 0;
+    wire[0] = (unsigned char)(n + 4);
+    wire[6] = (unsigned char)epoch;
+    memcpy(wire + 8, body, n < 8 ? n : 8);
+    return WfLifeConfigure(l, epoch, accepted, wire, n + 8);
+}
+
+static WF_TX_RESULT TestComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
+                                 const unsigned char *body, size_t n)
+{
+    unsigned char wire[57] = {0,0,0,0,0x1c};
+    if (n > 49) return WfTxRejected;
+    wire[0] = (unsigned char)(n + 4);
+    wire[6] = body[42];
+    wire[7] = body[43];
+    memcpy(wire + 8, body, n < 48 ? n : 48);
+    WF_PACKET_ID resolved;
+    WF_TX_RESULT result = WfLifeComplete(l, epoch, ticket >> 16, wire, n + 8, &resolved);
+    if (resolved != (result == WfTxRejected ? ~0ULL : ticket))
+        ++((LIFE_TEST *)l->owner)->error;
+    return result;
+}
+
 static WF_PACKET_ID TestOpen(WF_LIFE *l, const unsigned char *sender)
 {
     const unsigned char reply[8] = {7,0,0,0,0xf0,0xff};
     WF_QUEUE_PLAN plan;
     WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, 6, 20, &plan);
-    return epoch && WfLifeConfigure(l, epoch, 1, reply, sizeof(reply)) ? epoch : 0;
+    return epoch && TestConfigure(l, epoch, 1, reply, sizeof(reply)) ? epoch : 0;
 }
 
 static int TestRetire(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket)
@@ -151,7 +179,7 @@ static int TestRetire(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket)
     reply[43] = 7;
     reply[44] = (unsigned char)(pos + 1);
     reply[45] = (unsigned char)((pos + 1) >> 8);
-    return WfLifeComplete(l, epoch, ticket, reply, sizeof(reply)) == WfTxSent;
+    return TestComplete(l, epoch, ticket, reply, sizeof(reply)) == WfTxSent;
 }
 
 // Exercise the packet gate on the real startup fixture. Always leave one

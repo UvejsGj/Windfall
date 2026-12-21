@@ -16,6 +16,19 @@ typedef struct {
     unsigned char payload[WF_MPDU_MAX];
 } WF_PACKET;
 
+// One isolated queue-zero record. Size includes the four-byte short
+// command header, excludes the transport word and any external alignment.
+// The driver supplies the first four bytes in little endian order.
+#define WF_FW_PREFIX 8u
+static inline int WfFwRecord(const unsigned char *p, size_t bytes)
+{
+    if (!p || bytes < WF_FW_PREFIX || bytes > 4096) return 0;
+    unsigned flags = WfDword(p);
+    // Reserved size bits 14-15, wrong RX queue, reserved bits 27-28,
+    // and reserved sequence bits 13-14 are outside this model.
+    return (flags & 0x3fffu) == bytes - 4 && !(flags & 0x183fc000u) && !(p[7] & 0x60u);
+}
+
 // Common admission check for plain MAC frames and padded receive records.
 // The protocol engine is still responsible for TLVs and IPv6 contents.
 static inline WF_PACKET_KIND WfClassifyAwdl(const unsigned char *mac, unsigned length,
@@ -50,10 +63,8 @@ static inline WF_PACKET_KIND WfDecodeAwdlRx(const unsigned char *p, size_t bytes
 {
     if (!out) return WfPacketInvalid;
     memset(out, 0, sizeof(*out));
-    if (!p || bytes < 72 || bytes > 4096) return WfPacketInvalid;
-    unsigned wire = WfDword(p);
-    if ((wire & 0x3fffu) != bytes - 4) return WfPacketInvalid;
-    if ((wire & 0x003f0000u) || p[4] != 0xc1 || p[5] != 0 || !(p[7] & 0x80))
+    if (bytes < 72 || !WfFwRecord(p, bytes)) return WfPacketInvalid;
+    if (p[4] != 0xc1 || p[5] != 0 || !(p[7] & 0x80))
         return WfPacketFiltered;
     const unsigned char *d = p + 8;
     unsigned length = WfDword(d) & 0xffffu;

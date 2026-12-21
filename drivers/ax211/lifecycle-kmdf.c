@@ -244,13 +244,13 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
-WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
-                                 const unsigned char *reply, size_t bytes)
+WF_TX_RESULT WfLifecycleComplete(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID generation,
+                                 const unsigned char *reply, size_t bytes, WF_PACKET_ID *resolved)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_TX_RESULT retired = WfLifeComplete(o->packetAccess ? &o->life : NULL, epoch, ticket,
-                                         reply, bytes);
+    WF_TX_RESULT retired = WfLifeComplete(o->packetAccess ? &o->life : NULL, epoch, generation,
+                                         reply, bytes, resolved);
     WdfWaitLockRelease(o->packetLock);
     return retired;
 }

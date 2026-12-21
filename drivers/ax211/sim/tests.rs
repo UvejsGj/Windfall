@@ -246,19 +246,54 @@ fn lost_completion_expires_and_cannot_cross_a_new_session() {
         let mut link = a.active().unwrap();
         let port = &mut link.ports[0];
         // Admit the command but deliberately lose the simulated reply.
-        transmit::prepare(&mut port.session, &good, 6, 0).unwrap();
+        let (_, lost) = transmit::prepare(&mut port.session, &good, 6, 0).unwrap();
         port.submitted = 1;
         link.poll(0).unwrap();
         link.poll(4999).unwrap();
         assert!(matches!(link.poll(5000), Err(PhyError::NotReady)));
-        assert!(!link.ports[0].session.complete(0, true));
+        assert_eq!(link.ports[0].session.complete(lost, true), None);
         link.ports[0].firmware.boot().unwrap();
         link.open_sessions().unwrap();
-        assert!(!link.ports[0].session.complete(0, true));
+        assert_eq!(link.ports[0].session.complete(lost, true), None);
     }
     assert!(b.rx().unwrap().is_none());
     a.tx(&good, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}
+
+#[test]
+fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
+    let mut session = Session::new().unwrap();
+    session.start(&LOCAL, 0).unwrap();
+    let good = awdl_data();
+    let (_, first) = transmit::prepare(&mut session, &good, 6, 0).unwrap();
+    let (_, second) = transmit::prepare(&mut session, &good, 6, 1).unwrap();
+    assert_eq!(session.complete(second, true), None);
+    assert_eq!(session.complete(first, false), Some(0));
+    assert_eq!(session.complete(first, true), None);
+    assert_eq!(session.complete(second, true), Some(1));
+    for ticket in 2..=65536 {
+        let (_, request) = transmit::prepare(&mut session, &good, 6, ticket).unwrap();
+        if ticket == 128 || ticket == 256 || ticket == 65536 {
+            assert_eq!(session.complete(first, true), None);
+        }
+        if ticket == 65536 {
+            assert_eq!(request.header, first.header);
+            assert_eq!(request.next, first.next);
+            assert_ne!(request.generation, first.generation);
+        }
+        assert_eq!(session.complete(request, true), Some(ticket));
+    }
+    session.stop();
+    session.start(&LOCAL, 65537).unwrap();
+    let (_, fresh) = transmit::prepare(&mut session, &good, 6, 65537).unwrap();
+    // Even identical on-wire replies and generation cannot cross a restart.
+    let old = TxRequest {
+        epoch: first.epoch,
+        ..fresh
+    };
+    assert_eq!(session.complete(old, true), None);
+    assert_eq!(session.complete(fresh, true), Some(65537));
 }
 
 #[test]

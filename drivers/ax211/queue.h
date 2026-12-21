@@ -1,4 +1,4 @@
-// Offline API 89 channel and scheduler fixtures. Payloads only. There is
+// Offline API 89 channel and scheduler fixtures. There is
 // deliberately no station provisioning, command submission or DMA address.
 #pragma once
 #include "transmit.h"
@@ -11,11 +11,13 @@ typedef enum { WfTxRejected, WfTxSent, WfTxDropped } WF_TX_RESULT;
 
 typedef struct {
     unsigned char phy[32]; // PHY_CONTEXT_CMD v4
+    unsigned char request[8]; // wide scheduler request header
     unsigned char add[36]; // DATA_PATH SCD_QUEUE_CONFIG_CMD v3
 } WF_QUEUE_PLAN;
 
 typedef struct {
     WF_QUEUE_PHASE phase;
+    unsigned char requestIndex;
     unsigned id, initial;
     WF_PACKET_ID first;
     WF_PACKET_ID waitingSince, lastPoll;
@@ -32,6 +34,12 @@ static inline int WfQueuePlan(unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN
     plan->phy[4] = 1;
     plan->phy[8] = (unsigned char)channel;
     plan->phy[12] = 1;
+    // Reserved software command queue zero. The lifecycle assigns the
+    // eight-bit command index once the opening request owns an epoch.
+    plan->request[0] = 0x17;
+    plan->request[1] = 5;
+    plan->request[4] = sizeof(plan->add);
+    plan->request[7] = 3;
     // Single synthetic station 0, TID 0, ADD. 2^(4+3) = 128 entries.
     // The two 64-bit address fields remain empty, even in kernel builds.
     plan->add[4] = 1;

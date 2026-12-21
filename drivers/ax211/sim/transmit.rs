@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Validate the host C command layout before delivering a frame in memory.
 //! The virtual link has no firmware queue, physical addresses or radio.
-use super::{MAX_FRAME, Session};
+use super::{MAX_FRAME, Session, TxRequest};
 use radio_phy::PhyError;
 
 #[repr(C)]
@@ -19,7 +19,7 @@ unsafe extern "C" {
         frame: *const u8,
         length: usize,
         channel: u32,
-        ticket: u64,
+        issued: *mut u64,
         out: *mut TxPlan,
         record: *mut u8,
     ) -> u32;
@@ -30,7 +30,7 @@ pub(super) fn prepare(
     frame: &[u8],
     channel: u8,
     ticket: u64,
-) -> Result<Vec<u8>, PhyError> {
+) -> Result<(Vec<u8>, TxRequest), PhyError> {
     let index = session.position(ticket) as u8;
     let len = frame.len();
     if !(24..=MAX_FRAME).contains(&len) {
@@ -38,7 +38,8 @@ pub(super) fn prepare(
     }
     let mut storage = std::mem::MaybeUninit::<TxPlan>::uninit();
     let mut record = [0u8; 260];
-    // SAFETY: both inputs are live for this call and disjoint from the output.
+    let mut issued = u64::MAX;
+    // SAFETY: all buffers are live and the three outputs are disjoint.
     // The host shim checks the same layout and retains no references.
     let kind = unsafe {
         WfSimPrepareTx(
@@ -47,7 +48,7 @@ pub(super) fn prepare(
             frame.as_ptr(),
             len,
             channel.into(),
-            ticket,
+            &mut issued,
             storage.as_mut_ptr(),
             record.as_mut_ptr(),
         )
@@ -71,7 +72,7 @@ pub(super) fn prepare(
         tb[2..].copy_from_slice(&offset.to_le_bytes());
         offset += u64::from(size);
     }
-    if record != expected || offset > ((slot + 1) * 4096) as u64 {
+    if issued != ticket || record != expected || offset > ((slot + 1) * 4096) as u64 {
         return Err(PhyError::Transport("AX211 ring descriptor mismatch".into()));
     }
     let bytes = &plan.bytes;
@@ -101,5 +102,11 @@ pub(super) fn prepare(
     if payload != frame {
         return Err(PhyError::Transport("AX211 transmit mismatch".into()));
     }
-    Ok(payload)
+    let request = TxRequest {
+        epoch: session.epoch,
+        generation: issued >> 16,
+        header: [bytes[0], bytes[1], bytes[2], bytes[3]],
+        next: session.position(issued).wrapping_add(1),
+    };
+    Ok((payload, request))
 }

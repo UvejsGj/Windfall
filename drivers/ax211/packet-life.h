@@ -144,6 +144,8 @@ static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sen
     memcpy(l->sender, sender, 6);
     ++l->epoch;
     l->queue.phase = WfQueueOpening;
+    l->queue.requestIndex = (unsigned char)l->epoch;
+    plan->request[2] = l->queue.requestIndex;
     l->queue.first = l->nextTx;
     if (WfLifePacketReady(l)) return l->epoch;
     memset(plan, 0, sizeof(*plan));
@@ -154,7 +156,12 @@ static inline int WfLifeConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int phyAccepte
                                   const unsigned char *reply, size_t bytes)
 {
     if (!WfLifePacketReady(l) || l->queue.phase != WfQueueOpening || epoch != l->epoch) return 0;
-    if (phyAccepted != 1 || !WfQueueAccept(&l->queue, reply, bytes)) {
+    // Unrelated, malformed and late records never acknowledge the request
+    // or restart its watchdog. A matching refusal cancels the opening.
+    if (!WfFwRecord(reply, bytes) || bytes != WF_FW_PREFIX + 8 ||
+        reply[4] != 0x17 || reply[5] != 5 || reply[6] != l->queue.requestIndex || reply[7])
+        return 0;
+    if (phyAccepted != 1 || !WfQueueAccept(&l->queue, reply + WF_FW_PREFIX, bytes - WF_FW_PREFIX)) {
         WfLifeDrain(l);
         return 0;
     }
@@ -217,12 +224,27 @@ static inline WF_PACKET_KIND WfLifeTx(WF_LIFE *l, WF_PACKET_ID epoch,
     return kind;
 }
 
-static inline WF_TX_RESULT WfLifeComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ticket,
-                                          const unsigned char *reply, size_t bytes)
+// The transport preserves the session and the 64K submission generation
+// at issue time. The device's short sequence alone repeats after 256 TXs,
+// and even the scheduler SSN repeats after 65536. Resolve the full ticket
+// from the owned slot, never from a caller-supplied completion number.
+static inline WF_TX_RESULT WfLifeComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID generation,
+                                          const unsigned char *reply, size_t bytes,
+                                          WF_PACKET_ID *resolved)
 {
-    if (!WfLifeCurrent(l, epoch) || !l->pending || ticket != l->nextTx - l->pending)
+    if (!resolved) return WfTxRejected;
+    *resolved = ~0ULL;
+    if (!WfLifeCurrent(l, epoch) || !l->pending || !WfFwRecord(reply, bytes) ||
+        bytes != WF_FW_PREFIX + WF_TX_RESPONSE_BYTES || reply[4] != 0x1c ||
+        reply[5] || reply[7] != l->queue.id)
         return WfTxRejected;
-    WF_TX_RESULT result = WfQueueResult(&l->queue, ticket, reply, bytes);
+    unsigned slot = WfTxSlot(reply[6]);
+    WF_PACKET_ID ticket = l->tx->owner[slot];
+    if (!l->tx->used[slot] || ticket != l->nextTx - l->pending ||
+        (ticket >> 16) != generation || ticket < l->queue.first ||
+        (WfQueuePosition(&l->queue, ticket) & 255u) != reply[6])
+        return WfTxRejected;
+    WF_TX_RESULT result = WfQueueResult(&l->queue, ticket, reply + WF_FW_PREFIX, bytes - WF_FW_PREFIX);
     if (result == WfTxRejected) return WfTxRejected;
     if (!WfTxInspect(l->tx, &l->queue, ticket, NULL, NULL) || !WfLifeCurrent(l, epoch)) {
         WfLifeDrain(l);
@@ -231,6 +253,7 @@ static inline WF_TX_RESULT WfLifeComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PAC
     WfTxClear(l->tx, WfTxSlot(WfQueuePosition(&l->queue, ticket)));
     --l->pending;
     l->queue.waiting = 0;
+    *resolved = ticket;
     return result;
 }
 

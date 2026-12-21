@@ -60,7 +60,9 @@ static inline WF_PACKET_KIND WfRxConsume(WF_RX_RING *ring, WF_PACKET_ID ticket,
     WF_PACKET_KIND kind = WfPacketInvalid;
     if (wire && bytes >= 8 && bytes <= WF_RX_COPY_BYTES) {
         memcpy(page, wire, bytes);
-        if (page[4] == 1 && page[5] == 0) kind = WfPacketClosed; // unexpected ALIVE
+        if (!WfFwRecord(page, bytes)) kind = WfPacketInvalid;
+        else if (page[4] == 1 && page[5] == 0 && (page[7] & 0x80u))
+            kind = WfPacketClosed; // unexpected unsolicited ALIVE
         else kind = WfDecodeAwdlRx(page, bytes, out);
     }
     memset(page, 0, WF_RX_COPY_BYTES);

@@ -7,6 +7,16 @@ use std::{ffi::c_void, ptr::NonNull};
 pub(super) const QUEUE: u8 = 7;
 const START: u16 = 0xfff0;
 
+// Capture the exact short header at issue time. The two software counters
+// never enter the Intel record. They survive delivery delays and restart.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TxRequest {
+    pub epoch: u64,
+    pub generation: u64,
+    pub header: [u8; 4],
+    pub next: u16,
+}
+
 unsafe extern "C" {
     fn WfSimCreate() -> *mut c_void;
     fn WfSimBoot(state: *mut c_void, sender: *const u8, plan: *mut u8) -> u64;
@@ -14,9 +24,10 @@ unsafe extern "C" {
     fn WfSimComplete(
         state: *mut c_void,
         epoch: u64,
-        ticket: u64,
+        generation: u64,
         reply: *const u8,
         bytes: usize,
+        resolved: *mut u64,
     ) -> u32;
     fn WfSimStop(state: *mut c_void);
     fn WfSimPoll(state: *mut c_void, epoch: u64, now_ms: u64) -> i32;
@@ -45,21 +56,25 @@ impl Session {
     }
 
     pub(super) fn start(&mut self, sender: &[u8; 6], first: u64) -> Result<(), String> {
-        let mut plan = [0u8; 68];
-        // SAFETY: the shim copies the six bytes and fills a disjoint 68-byte plan.
+        let mut plan = [0u8; 76];
+        // SAFETY: the shim copies the six bytes and fills a disjoint 76-byte plan.
         let epoch = unsafe { WfSimBoot(self.ptr.as_ptr(), sender.as_ptr(), plan.as_mut_ptr()) };
         if epoch == 0 {
             return Err("AX211 packet session refused".into());
         }
-        let mut expected = [0u8; 68];
+        let mut expected = [0u8; 76];
         expected[4] = 1; // ADD context 0
         expected[8] = 6;
         expected[12] = 1; // 2.4 GHz
-        expected[36] = 1; // station mask
-        expected[48] = (super::DEPTH.ilog2() - 3) as u8;
-        let mut reply = [QUEUE, 0, 0, 0, 0, 0, 0, 0];
-        reply[4..6].copy_from_slice(&START.to_le_bytes());
-        // SAFETY: only the eight bytes of this local response are read.
+        expected[32..40].copy_from_slice(&[0x17, 5, epoch as u8, 0, 36, 0, 0, 3]);
+        expected[44] = 1; // station mask
+        expected[56] = (super::DEPTH.ilog2() - 3) as u8;
+        let mut reply = [0u8; 16];
+        reply[0] = 12;
+        reply[4..8].copy_from_slice(&plan[32..36]);
+        reply[8] = QUEUE;
+        reply[12..14].copy_from_slice(&START.to_le_bytes());
+        // SAFETY: only the sixteen bytes of this local response are read.
         if plan != expected
             || unsafe { WfSimConfigure(self.ptr.as_ptr(), epoch, reply.as_ptr(), reply.len()) } != 1
         {
@@ -75,26 +90,30 @@ impl Session {
         START.wrapping_add(ticket.wrapping_sub(self.first) as u16)
     }
 
-    pub(super) fn complete(&mut self, ticket: u64, delivered: bool) -> bool {
-        let pos = self.position(ticket);
-        let mut reply = [0u8; 48];
-        reply[0] = 1;
-        reply[36] = QUEUE;
-        reply[40] = if delivered { 1 } else { 0x82 };
-        reply[42] = pos as u8;
-        reply[43] = QUEUE;
-        reply[44..46].copy_from_slice(&pos.wrapping_add(1).to_le_bytes());
-        // SAFETY: the response remains live for this synchronous call.
+    pub(super) fn complete(&mut self, request: TxRequest, delivered: bool) -> Option<u64> {
+        let mut reply = [0u8; 56];
+        reply[0] = 52;
+        reply[4..8].copy_from_slice(&request.header);
+        let body = &mut reply[8..];
+        body[0] = 1;
+        body[36] = QUEUE;
+        body[40] = if delivered { 1 } else { 0x82 };
+        body[42..44].copy_from_slice(&request.header[2..]);
+        body[44..46].copy_from_slice(&request.next.to_le_bytes());
+        let mut resolved = u64::MAX;
+        // SAFETY: the response and disjoint output live for this synchronous call.
         let result = unsafe {
             WfSimComplete(
                 self.ptr.as_ptr(),
-                self.epoch,
-                ticket,
+                request.epoch,
+                request.generation,
                 reply.as_ptr(),
                 reply.len(),
+                &mut resolved,
             )
         };
-        result == if delivered { 1 } else { 2 }
+        let expected = if delivered { 1 } else { 2 };
+        (result == expected && resolved != u64::MAX).then_some(resolved)
     }
 
     pub(super) fn stop(&mut self) {
