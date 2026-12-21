@@ -419,20 +419,46 @@ static inline WF_TX_RESULT WfLifeComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PAC
     return result;
 }
 
+// A refill request identifies the first unused full ticket. Return at
+// most the available space. A repeated request must not claim more slots.
+static inline WF_PACKET_KIND WfLifeRefill(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                          WF_RX_POST *posts, unsigned capacity, unsigned *written)
+{
+    if (written) *written = 0;
+    if (!posts || !written || !capacity || capacity > WF_REFILL_LIMIT) return WfPacketInvalid;
+    memset(posts, 0, sizeof(*posts) * capacity);
+    if (!WfLifeCurrent(l, epoch)) return WfPacketClosed;
+    WF_RX_RING *ring = l->rx;
+    if (first != ring->next) return WfPacketStale;
+    if (ring->pending > WF_PACKET_WINDOW || ring->pending > ring->next) goto fault;
+    if (ring->pending == WF_PACKET_WINDOW) return WfPacketFull;
+    unsigned count = WF_PACKET_WINDOW - ring->pending;
+    if (count > capacity) count = capacity;
+    if (first > ~0ULL - count) goto fault;
+    for (unsigned i = 0; i < count; ++i) {
+        WF_PACKET_ID ticket;
+        if (WfRxReserve(ring, &ticket, &posts[i]) != WfPacketPosted || ticket != first + i)
+            goto fault;
+    }
+    if (!WfLifeCurrent(l, epoch)) goto fault;
+    *written = count;
+    return WfPacketPosted;
+fault:
+    memset(posts, 0, sizeof(*posts) * capacity);
+    WfLifeDrain(l);
+    return WfPacketClosed;
+}
+
 static inline WF_PACKET_KIND WfLifePostRx(WF_LIFE *l, WF_PACKET_ID epoch,
                                           WF_PACKET_ID *ticket, WF_RX_POST *post)
 {
     if (ticket) *ticket = ~0ULL;
     if (post) memset(post, 0, sizeof(*post));
     if (!ticket || !post) return WfPacketInvalid;
-    if (!WfLifeCurrent(l, epoch)) return WfPacketClosed;
-    WF_PACKET_KIND kind = WfRxReserve(l->rx, ticket, post);
-    if (kind == WfPacketClosed || !WfLifeCurrent(l, epoch)) {
-        WfLifeDrain(l);
-        *ticket = ~0ULL;
-        memset(post, 0, sizeof(*post));
-        return WfPacketClosed;
-    }
+    WF_PACKET_ID first = l && l->rx ? l->rx->next : 0;
+    unsigned written;
+    WF_PACKET_KIND kind = WfLifeRefill(l, epoch, first, post, 1, &written);
+    if (kind == WfPacketPosted) *ticket = first;
     return kind;
 }
 

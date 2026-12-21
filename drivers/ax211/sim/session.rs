@@ -42,6 +42,7 @@ pub(super) const FILTERED: u32 = 11;
 pub(super) const BAD_FRAME: u32 = 12;
 
 const BUDGET: usize = 16;
+const REFILL: usize = 16;
 #[repr(C)]
 struct Event {
     kind: u32,
@@ -86,6 +87,14 @@ unsafe extern "C" {
         plan: *mut u8,
     ) -> u64;
     fn WfSimRevoke(state: *mut c_void, epoch: u64) -> i32;
+    fn WfSimRefill(
+        state: *mut c_void,
+        epoch: u64,
+        first: u64,
+        posts: *mut [u8; 16],
+        capacity: u32,
+        written: *mut u32,
+    ) -> u32;
     fn WfSimEnqueue(
         state: *mut c_void,
         origin: *const Origin,
@@ -104,6 +113,8 @@ pub(super) struct Session {
     pub(super) ptr: NonNull<c_void>,
     pub(super) epoch: u64,
     first: u64,
+    rx_taken: u64,
+    rx_posted: u64,
     // Decoded frames that preceded a reply and still await RadioPhy::rx.
     received: VecDeque<Event>,
     // One passive service pass, reversed once for FIFO pop without shifting.
@@ -122,6 +133,8 @@ impl Session {
             ptr,
             epoch: 0,
             first: 0,
+            rx_taken: 0,
+            rx_posted: 0,
             received: VecDeque::new(),
             ready: Vec::with_capacity(BUDGET),
         })
@@ -173,12 +186,64 @@ impl Session {
         if plan != expected
             || !self.enqueue(&origin, &reply)
             || self.next().map(|e| e.kind) != Some(CONFIGURED)
+            || !self.refill()
         {
             self.stop();
             return Err("AX211 simulated channel or queue configuration refused".into());
         }
         self.first = first;
         Ok(())
+    }
+
+    fn refill(&mut self) -> bool {
+        if self.epoch == 0 || self.rx_taken != self.rx_posted {
+            return false;
+        }
+        let mut posts = [[0u8; 16]; REFILL];
+        let mut written = 0;
+        // SAFETY: C receives the exact capacity of a disjoint array of
+        // 16-byte transfer records and a separate count output.
+        let kind = unsafe {
+            WfSimRefill(
+                self.ptr.as_ptr(),
+                self.epoch,
+                self.rx_posted,
+                posts.as_mut_ptr(),
+                REFILL as u32,
+                &mut written,
+            )
+        };
+        if kind != 6 || written == 0 || written as usize > REFILL {
+            return false;
+        }
+        let Some(end) = self.rx_posted.checked_add(u64::from(written)) else {
+            return false;
+        };
+        for (ticket, post) in (self.rx_posted..end).zip(posts) {
+            let slot = ticket % super::DEPTH as u64;
+            let mut expected = [0u8; 16];
+            expected[0] = (slot + 1) as u8;
+            expected[8..].copy_from_slice(&(slot * 4096).to_le_bytes());
+            if post != expected {
+                return false;
+            }
+        }
+        self.rx_posted = end;
+        true
+    }
+
+    pub(super) fn take_rx(&mut self) -> Option<u64> {
+        if self.rx_taken == self.rx_posted && !self.refill() {
+            return None;
+        }
+        let ticket = self.rx_taken;
+        self.rx_taken += 1;
+        Some(ticket)
+    }
+
+    #[cfg(test)]
+    pub(super) fn credits(&self) -> (u64, u64) {
+        (self.rx_taken, self.rx_posted)
     }
 
     pub(super) fn enqueue(&mut self, origin: &Origin, wire: &[u8]) -> bool {
@@ -289,18 +354,22 @@ impl Session {
         if unsafe { WfSimRevoke(self.ptr.as_ptr(), epoch) } != 1 {
             return false;
         }
+        self.clear_session();
+        true
+    }
+
+    fn clear_session(&mut self) {
         self.ready.clear();
         self.received.clear();
+        self.rx_taken = 0;
+        self.rx_posted = 0;
         self.epoch = 0;
-        true
     }
 
     pub(super) fn stop(&mut self) {
         // SAFETY: stopping is idempotent and retains the allocation.
         unsafe { WfSimStop(self.ptr.as_ptr()) };
-        self.received.clear();
-        self.ready.clear();
-        self.epoch = 0;
+        self.clear_session();
     }
 
     pub(super) fn poll(&mut self, now_ms: u64) -> bool {

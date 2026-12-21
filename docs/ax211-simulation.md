@@ -134,7 +134,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 28 Rust tests passed, including malformed sender and payload checks,
+All 29 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -147,7 +147,9 @@ Every record goes through [simulated completion interrupts](ax211.md#replaying-c
 before it can reach the protocol engine.
 The simulator uses the same [deferred publication policy](ax211.md#deferred-publication-on-windows)
 as the driver library, with synchronous calls under the link lock.
-The C host suite passed 400,156 checks in both the regular
+The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
+in groups of 16. The restart test checks partially consumed groups.
+The C host suite passed 407,283 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies
@@ -157,8 +159,8 @@ sessions and reject the old completion before sending a fresh frame.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 26.94 seconds and the longest round took
-0.65 seconds. The separate 10, 50 and 100 MiB
+The per-round timers totaled 26.98 seconds and the longest round took
+0.74 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.

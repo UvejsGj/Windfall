@@ -132,7 +132,8 @@ _Static_assert(sizeof(WF_PACKET) == 2368 && offsetof(WF_PACKET, payload) == 20,
 
 _Static_assert(sizeof(WF_RX_POST) == 16, "Check Rust receive descriptor layout");
 
-unsigned WfSimPostRx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID *ticket, WF_RX_POST *post)
+unsigned WfSimRefill(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                     WF_RX_POST *posts, unsigned capacity, unsigned *written)
 {
-    return (unsigned)WfLifePostRx(l, epoch, ticket, post);
+    return (unsigned)WfLifeRefill(l, epoch, first, posts, capacity, written);
 }

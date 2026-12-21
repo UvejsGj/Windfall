@@ -400,6 +400,18 @@ WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
+WF_PACKET_KIND WfLifecycleRefill(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                WF_RX_POST *posts, unsigned capacity, unsigned *written)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_PACKET_KIND kind = WfLifeRefill(o->packetAccess ? &o->life : NULL, epoch, first,
+                                      posts, capacity, written);
+    WdfWaitLockRelease(o->packetLock);
+    return kind;
+}
+
+_Use_decl_annotations_
 WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
                                 WF_PACKET_ID *ticket, WF_RX_POST *post)
 {

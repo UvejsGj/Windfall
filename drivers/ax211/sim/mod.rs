@@ -164,7 +164,7 @@ impl Link {
             };
             let token = if raw {
                 0
-            } else if let Some(id) = decoder::post(&mut self.ports[receiver].session) {
+            } else if let Some(id) = self.ports[receiver].session.take_rx() {
                 if !decoder::enqueue(&mut self.ports[receiver].session, id, &frame) {
                     self.stop(receiver);
                     return false;

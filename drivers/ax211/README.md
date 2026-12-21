@@ -41,6 +41,11 @@ We stopped a two-file transfer while the second file was being saved.
 Windfall removed both unfinished copies. A new transfer asked for
 permission again and both files matched the originals.
 
+We also checked what happens when the simulated card falls behind.
+Windfall keeps outgoing packets in order and prepares space for up to
+16 incoming packets at a time. A reply that arrives before the card
+gets a packet cannot mark that packet as sent.
+
 If a reply goes missing, a timeout clears both queues.
 Windfall leaves the choice to retry with the sender. This still runs
 entirely in memory.

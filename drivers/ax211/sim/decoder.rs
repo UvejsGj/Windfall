@@ -19,34 +19,6 @@ pub(super) struct Packet {
 
 const _: () = assert!(size_of::<Packet>() == 2368 && std::mem::offset_of!(Packet, payload) == 20);
 
-unsafe extern "C" {
-    fn WfSimPostRx(
-        state: *mut std::ffi::c_void,
-        epoch: u64,
-        ticket: *mut u64,
-        post: *mut u8,
-    ) -> u32;
-}
-
-pub(super) fn post(session: &mut Session) -> Option<u64> {
-    let mut ticket = u64::MAX;
-    let mut td = [0u8; 16];
-    // SAFETY: both outputs are disjoint and match the C record sizes.
-    let kind = unsafe {
-        WfSimPostRx(
-            session.ptr.as_ptr(),
-            session.epoch,
-            &mut ticket,
-            td.as_mut_ptr(),
-        )
-    };
-    let slot = ticket % super::DEPTH as u64;
-    let mut expected = [0u8; 16];
-    expected[0] = (slot + 1) as u8;
-    expected[8..].copy_from_slice(&(slot * 4096).to_le_bytes());
-    (kind == 6 && td == expected && ticket != u64::MAX).then_some(ticket)
-}
-
 pub(super) fn enqueue(session: &mut Session, ticket: u64, frame: &RxFrame) -> bool {
     let len = frame.payload.len();
     // Align the body of QoS data to a dword and simulate an included FCS.

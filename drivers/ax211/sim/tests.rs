@@ -397,6 +397,29 @@ fn full_receiver_defers_the_watchdog_until_capacity_returns() {
 }
 
 #[test]
+fn receive_credits_refill_in_groups_and_do_not_survive_reboot() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let state = a.link.clone();
+    let credits = || state.lock().unwrap().ports[1].session.credits();
+    assert_eq!(credits(), (0, 16));
+    let good = awdl_data();
+    for i in 1..=273u64 {
+        a.tx(&good, RATE).unwrap();
+        assert_eq!(credits(), (i, i.div_ceil(16) * 16));
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    }
+    a.withdrawal().unwrap().revoke().unwrap();
+    assert_eq!(credits(), (0, 0));
+    {
+        let mut link = a.link.lock().unwrap();
+        link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+    }
+    assert_eq!(credits(), (0, 16));
+    assert!(b.rx().unwrap().is_none());
+}
+
+#[test]
 fn withdrawal_cancels_full_queues_and_cannot_follow_a_restart() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let revoke = a.withdrawal().unwrap();

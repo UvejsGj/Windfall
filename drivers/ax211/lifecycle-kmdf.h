@@ -62,5 +62,8 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,
                             WF_PACKET_ID *ticket, WF_TX_PLAN *plan);
 _IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_KIND WfLifecycleRefill(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                WF_RX_POST *posts, unsigned capacity, unsigned *written);
+_IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
                                 WF_PACKET_ID *ticket, WF_RX_POST *post);

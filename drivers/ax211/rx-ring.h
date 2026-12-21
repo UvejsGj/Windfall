@@ -5,6 +5,7 @@
 #include "queue.h"
 
 #define WF_RX_COPY_BYTES 4096u
+#define WF_REFILL_LIMIT 16u
 typedef struct {
     unsigned char bytes[16];
 } WF_RX_POST;
@@ -36,7 +37,8 @@ static inline WF_PACKET_KIND WfRxReserve(WF_RX_RING *ring, WF_PACKET_ID *ticket,
     if (ring->pending == WF_PACKET_WINDOW) return WfPacketFull;
     if (ring->next == ~0ULL || ring->pending > WF_PACKET_WINDOW) return WfPacketClosed;
     unsigned slot = WfRxCopySlot(ring->next);
-    if (ring->posted[slot].bytes[0]) return WfPacketClosed;
+    static const WF_RX_POST empty = {0};
+    if (memcmp(&ring->posted[slot], &empty, sizeof(empty))) return WfPacketClosed;
     *ticket = ring->next++;
     *post = WfRxTransfer(slot);
     ring->posted[slot] = *post;
