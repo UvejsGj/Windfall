@@ -248,6 +248,16 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
+int WfLifecycleRevokeChannel(WDFDEVICE device, WF_PACKET_ID epoch)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    int revoked = WfLifeRevokeChannel(o->packetAccess ? &o->life : NULL, epoch);
+    WdfWaitLockRelease(o->packetLock);
+    return revoked;
+}
+
+_Use_decl_annotations_
 WF_STREAM_RESULT WfLifecycleCapture(WDFDEVICE device, const WF_CAPTURE_OWNER *owner,
                                     const WF_STREAM_CONTEXT *origins, unsigned records,
                                     const unsigned char *wire, size_t bytes)

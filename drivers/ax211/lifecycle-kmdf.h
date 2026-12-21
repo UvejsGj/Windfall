@@ -18,6 +18,8 @@ WF_STREAM_RESULT WfLifecycleEnqueue(WDFDEVICE device, const WF_STREAM_CONTEXT *o
                                     const unsigned char *wire, size_t bytes);
 // Frozen software inputs only. None of these functions are ISR callbacks.
 _IRQL_requires_(PASSIVE_LEVEL)
+int WfLifecycleRevokeChannel(WDFDEVICE device, WF_PACKET_ID epoch);
+_IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleCapture(WDFDEVICE device, const WF_CAPTURE_OWNER *owner,
                                     const WF_STREAM_CONTEXT *origins, unsigned records,
                                     const unsigned char *wire, size_t bytes);

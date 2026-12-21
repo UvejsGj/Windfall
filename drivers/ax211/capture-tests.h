@@ -83,7 +83,29 @@ static int CaptureTests(void)
     CHECK(WfLifePublish(l, epoch, 1, &more, &wake) == WfServiceMore && !more);
     CHECK(WfLifeService(l, wake, events, 1, &n, &next) == WfServiceIdle && n == 1);
     CHECK(events[0].kind == WfStreamIgnored && l->rx->pending == 1);
-    WfLifeDrain(l);
+    // Withdraw while TX, RX, unread records and an unpublished completion
+    // are all outstanding. Even the reserved control slot is occupied.
+    WF_TX_PLAN command;
+    wire[76] = 2;
+    memcpy(wire + 82, lifeSender, 6);
+    CHECK(WfLifeTx(l, epoch, wire + 72, bytes - 72, 6, &ticket, &command) == WfPacketData);
+    for (unsigned i = 0; i < WF_PACKET_WINDOW; ++i)
+        CHECK(WfLifeEnqueue(l, origins, page, 8) == WfStreamQueued);
+    unsigned char reply[8] = {4,0,0,0,0x1c,0,0,7};
+    c = WfCaptureOwner(epoch, ring->submitted);
+    CHECK(WfLifeCapture(l, &c, origins, 1, reply, 8) == WfStreamQueued);
+    CHECK(WfLifeSignal(l, WfCaptureHead(epoch, ring->submitted), 0) == WfNoticeSchedule);
+    CHECK(WfLifeWake(l, epoch, &wake) == WfServiceMore);
+    CHECK(!WfLifeRevokeChannel(l, epoch + 1) && testStream.count == WF_STREAM_DEPTH);
+    CHECK(WfLifeRevokeChannel(l, epoch) && !WfLifeRevokeChannel(l, epoch));
+    CHECK(!l->pending && !l->rx->pending && !l->queue.phase);
+    CHECK(RxZero((const unsigned char *)l->stream, sizeof(*l->stream)));
+    CHECK(WfLifeService(l, wake, events, 16, &n, &next) == WfServiceClosed && !n);
+    CHECK(WfLifeTx(l, epoch, wire + 72, bytes - 72, 6, &ticket, &command) == WfPacketClosed);
+    CHECK(WfLifePostRx(l, epoch, &ticket, &post) == WfPacketClosed);
+    WF_PACKET_ID fresh = TestOpen(l, lifeSender);
+    CHECK(fresh && fresh != epoch && !WfLifeRevokeChannel(l, epoch));
+    CHECK(WfLifeRevokeChannel(l, fresh));
     for (unsigned fault = 0; fault < 10; ++fault) {
         epoch = TestOpen(l, lifeSender);
         origins[0].epoch = epoch;

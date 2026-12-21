@@ -133,7 +133,7 @@ A 40-frame test reads across the 16-result boundary and interrupts the
 second burst. No prefetched or unread frames survive a restart.
 Every record goes through [simulated completion interrupts](ax211.md#replaying-completion-interrupts)
 before it can reach the protocol engine.
-The C host suite passed 396,834 checks in both the regular
+The C host suite passed 396,975 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies

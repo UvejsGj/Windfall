@@ -10,6 +10,16 @@ static inline int WfStreamCurrent(WF_LIFE *l, WF_PACKET_ID epoch)
            l->queue.phase != WfQueueOff;
 }
 
+// A withdrawal is an out-of-band stop, never a queued control record.
+// A stale withdrawal cannot close a replacement session. There is no
+// matching grant operation. A new simulated session must start from zero.
+static inline int WfLifeRevokeChannel(WF_LIFE *l, WF_PACKET_ID epoch)
+{
+    if (!WfStreamCurrent(l, epoch)) return 0;
+    WfLifeDrain(l);
+    return 1;
+}
+
 typedef enum { WfRecordUnknown, WfRecordQueue, WfRecordTx, WfRecordRx, WfRecordAlive } WF_RECORD_KIND;
 
 // Only inspect a header after WfFwRecord has validated the complete record.
