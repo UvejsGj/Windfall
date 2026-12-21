@@ -41,7 +41,7 @@ if ((Test-Path -LiteralPath $helper) -or (Test-Path -LiteralPath "$bin/sim")) {
 $patch = Join-Path $root 'bridge.patch'
 [IO.File]::WriteAllText($patch, [IO.File]::ReadAllText("$PSScriptRoot/sim/bridge.patch").Replace("`r`n","`n"))
 git -C $bin -c core.autocrlf=false apply --no-index $patch
-if ($LASTEXITCODE -or (Get-NormalizedHash $helper) -ne 'A2E451A267890701146A48383E20D4FE6DA85DEAB667D8A424F726B7A0F9A535') {
+if ($LASTEXITCODE -or (Get-NormalizedHash $helper) -ne '76CAD35B40D0600020C4D4D5C500C6EBC0ABA7F788F1EFB8CBF6CD1D9AF61DC3') {
     throw 'Unexpected simulation entry point. Stopping before compilation.'
 }
 $modules = (New-Item -ItemType Directory -Path "$bin/sim").FullName

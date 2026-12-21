@@ -76,7 +76,7 @@ typedef struct {
     void *owner;
     WF_LIFE_PHASE phase;
     unsigned binding, session;
-    WF_PACKET_ID epoch, nextTx;
+    WF_PACKET_ID epoch, nextTx, expiredTxEpoch;
     unsigned pending;
     WF_QUEUE queue;
     WF_TX_RING *tx;
@@ -89,6 +89,7 @@ typedef struct {
 
 static inline void WfLifeDrain(WF_LIFE *l)
 {
+    l->expiredTxEpoch = 0;
     if (l->stream) memset(l->stream, 0, sizeof(*l->stream));
     if (l->tx && l->queue.phase != WfQueueOff) memset(l->tx, 0, sizeof(*l->tx));
     if (l->rx && l->queue.phase != WfQueueOff) memset(l->rx, 0, sizeof(*l->rx));
@@ -203,6 +204,7 @@ static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sen
     memcpy(l->sender, sender, 6);
     memcpy(l->peer, peer, 6);
     ++l->epoch;
+    l->expiredTxEpoch = 0;
     l->queue.phase = WfQueueOpening;
     l->queue.requestIndex = (unsigned char)l->epoch;
     plan->request[2] = l->queue.requestIndex;
@@ -262,7 +264,11 @@ static inline int WfLifePoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
         q->waiting = 1;
         q->waitingSince = nowMs;
     } else if (nowMs - q->waitingSince >= WF_PACKET_WAIT_MS) {
+        // Preserve only a confirmed timeout on a handed-off command.
+        // Both periodic polling and timed delivery use this same decision.
+        int missingReply = q->phase == WfQueueReady && l->pending > q->staged;
         WfLifeDrain(l);
+        if (missingReply) l->expiredTxEpoch = epoch;
         return 0;
     }
     return 1;

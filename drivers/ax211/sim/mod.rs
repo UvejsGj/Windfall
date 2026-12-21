@@ -15,6 +15,7 @@ use radio_phy::{
 };
 use session::{Session, TxRequest};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const DEPTH: usize = 128;
@@ -38,6 +39,7 @@ struct Incoming {
 
 struct Port {
     firmware: Firmware,
+    lose_reply: bool,
     #[cfg(test)]
     replace_next_payload: Option<Vec<u8>>,
     session: Session,
@@ -62,6 +64,7 @@ impl Port {
             replace_next_payload: None,
             session: Session::new()?,
             firmware: Firmware::default(),
+            lose_reply: false,
             tx: VecDeque::with_capacity(DEPTH),
             rx: VecDeque::with_capacity(DEPTH),
             channel: AWDL_CHANNEL,
@@ -80,6 +83,7 @@ impl Port {
 
 struct Link {
     ports: [Port; 2],
+    reply_timeout: Arc<AtomicBool>,
     clock_us: u64,
     started: std::time::Instant,
     sampled_ms: u64,
@@ -133,6 +137,7 @@ impl Link {
     }
 
     fn open_sessions(&mut self) -> Result<(), String> {
+        self.reply_timeout = Arc::default();
         self.sampled_ms = self.started.elapsed().as_millis() as u64;
         for (port, sender) in self.ports.iter_mut().zip([LOCAL, PEER]) {
             port.session.start(&sender, port.submitted)?;
@@ -141,11 +146,13 @@ impl Link {
     }
 
     fn stop(&mut self, side: usize) {
+        let expired = self.ports[side].session.reply_expired();
         self.ports[side].firmware.stop();
         // Both directions belong to the same session. Nothing queued before
         // a disconnect may surface in a later transfer.
         for port in &mut self.ports {
             port.session.stop();
+            port.lose_reply = false;
             #[cfg(test)]
             {
                 port.replace_next_payload = None;
@@ -153,6 +160,9 @@ impl Link {
             port.cancelled += port.tx.len() as u64;
             port.tx.clear();
             port.rx.clear();
+        }
+        if expired {
+            self.reply_timeout.store(true, Ordering::Release);
         }
     }
 
@@ -167,8 +177,18 @@ impl Link {
         let raw = self.ports[sender].tx.front().unwrap().raw;
         #[cfg(not(test))]
         let raw = false;
-        let request = self.ports[sender].tx.front().unwrap().request;
-        if !raw && self.ports[sender].session.complete(request, delivered) != Some(ticket) {
+        let front = self.ports[sender].tx.front().unwrap();
+        let request = front.request;
+        // Inject only on a substantial data frame, never a sync or ACK.
+        // Leave room for the peer so flow control cannot pause the clock.
+        let lose = self.ports[sender].lose_reply
+            && delivered
+            && !raw
+            && self.ports[receiver].rx.len() + 1 < DEPTH
+            && front.frame.payload.len() >= 1024
+            && matches!(front.frame.payload[0], 0x08 | 0x88);
+        if !raw && !lose && self.ports[sender].session.complete(request, delivered) != Some(ticket)
+        {
             // All ordering and capacity checks already passed. The shared
             // ring disagrees with our ownership, so don't try this slot again.
             self.stop(sender);
@@ -198,6 +218,16 @@ impl Link {
                 return false;
             };
             self.ports[receiver].rx.push_back(Incoming { token, frame });
+            if lose {
+                // The real frame reached the receive queue. Withhold only
+                // its firmware reply. The C watchdog must close the link.
+                self.ports[sender].lose_reply = false;
+                if self.poll().is_ok() && self.advance(5000).is_ok() && self.poll().is_ok() {
+                    // No confirmed timeout. Fail closed without signalling recovery.
+                    self.stop(sender);
+                }
+                return false;
+            }
         } else {
             self.ports[sender].failed += 1;
         }
@@ -223,13 +253,29 @@ pub struct SimRadio {
 
 // A simulation control handle is valid only for the session that issued
 // it. It cannot keep the link alive or affect a new session after restart.
-pub struct Withdrawal {
+pub struct SimulationControl {
     link: std::sync::Weak<Mutex<Link>>,
     side: usize,
     epoch: u64,
+    reply_timeout: Arc<AtomicBool>,
 }
 
-impl Withdrawal {
+impl SimulationControl {
+    pub fn lose_reply(&self) -> Result<(), String> {
+        let link = self.link.upgrade().ok_or("Simulated link dropped")?;
+        let mut link = link.lock().map_err(|_| "Simulated link unavailable")?;
+        let port = &mut link.ports[self.side];
+        if port.session.epoch != self.epoch || port.lose_reply {
+            return Err("Stale or repeated AX211 reply loss".into());
+        }
+        port.lose_reply = true;
+        Ok(())
+    }
+
+    pub fn reply_timed_out(&self) -> bool {
+        self.reply_timeout.load(Ordering::Acquire)
+    }
+
     pub fn revoke(&self) -> Result<(), String> {
         let link = self.link.upgrade().ok_or("Simulated link dropped")?;
         let mut link = link.lock().map_err(|_| "Simulated link unavailable")?;
@@ -242,10 +288,11 @@ impl Withdrawal {
 }
 
 impl SimRadio {
-    pub fn withdrawal(&self) -> Result<Withdrawal, String> {
+    pub fn control(&self) -> Result<SimulationControl, String> {
         let link = self.active().map_err(|_| "Simulated link unavailable")?;
-        Ok(Withdrawal {
+        Ok(SimulationControl {
             link: Arc::downgrade(&self.link),
+            reply_timeout: link.reply_timeout.clone(),
             side: self.side,
             epoch: link.ports[self.side].session.epoch,
         })
@@ -254,6 +301,7 @@ impl SimRadio {
     pub fn pair() -> Result<(Self, Self), String> {
         let mut link = Link {
             ports: [Port::new()?, Port::new()?],
+            reply_timeout: Arc::default(),
             clock_us: 0,
             started: std::time::Instant::now(),
             sampled_ms: 0,

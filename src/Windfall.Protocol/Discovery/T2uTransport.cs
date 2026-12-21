@@ -33,7 +33,8 @@ public sealed class T2uTransport : IAirDropTransport
     private long _id;
     private bool _started;
     private Task? _pump;
-    private TaskCompletionSource? _withdrawal;
+    private TaskCompletionSource<string>? _simulationFault;
+    private volatile bool _replyExpired;
     private AwdlLink _link = null!;
     private volatile ServiceAssembler _assembler = null!;
 
@@ -125,19 +126,34 @@ public sealed class T2uTransport : IAirDropTransport
         finally { _send.Release(); }
     }
 
-    // The isolated AX211 checker can withdraw the synthetic channel once.
-    // Never send this operation to a physical radio or an interop peer.
-    internal async Task RevokeSimulatedChannelAsync(CancellationToken ct)
+    // At most one fault per isolated helper. No radio or interop commands.
+    internal Task RevokeSimulatedChannelAsync(CancellationToken ct)
+        => InjectAsync("revoke-channel", "channel-revoked", ct);
+
+    internal Task LoseSimulatedReplyAsync(CancellationToken ct)
+        => InjectAsync("lose-reply", "reply-loss-armed", ct);
+
+    private async Task InjectAsync(string op, string expected, CancellationToken ct)
     {
         if (_mode != "--simulate" || _pump is null || RadioStopped)
             throw new InvalidOperationException("Expected a running loopback simulator.");
-        var ack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Interlocked.CompareExchange(ref _withdrawal, ack, null) is not null)
-            throw new InvalidOperationException("Channel withdrawal already requested.");
-        await WriteAsync(new { op = "revoke-channel" }, ct);
+        ct.ThrowIfCancellationRequested();
+        var ack = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _simulationFault, ack, null) is not null)
+            throw new InvalidOperationException("A simulator fault was already requested.");
+        await WriteAsync(new { op }, ct);
         await Task.WhenAny(ack.Task, _pump).WaitAsync(TimeSpan.FromSeconds(5), ct);
-        if (!ack.Task.IsCompletedSuccessfully)
-            throw new IOException("Simulator stopped without confirming channel withdrawal.");
+        if (!ack.Task.IsCompletedSuccessfully || await ack.Task != expected)
+            throw new IOException("Simulator did not confirm the requested fault.");
+    }
+
+    internal async Task<bool> ConfirmReplyExpiryAsync(CancellationToken ct)
+    {
+        if (_mode != "--simulate" || _pump is null) return false;
+        // The data pipe may close before the final control event is read.
+        try { await _pump.WaitAsync(TimeSpan.FromSeconds(2), ct); }
+        catch (TimeoutException) { return false; }
+        return _replyExpired;
     }
 
     private async Task PumpAsync()
@@ -150,8 +166,13 @@ public sealed class T2uTransport : IAirDropTransport
             {
                 var e = await NextAsync(ct);
                 string? kind = e.GetProperty("event").GetString();
-                if (kind == "channel-revoked" && _mode == "--simulate" &&
-                    Volatile.Read(ref _withdrawal)?.TrySetResult() == true) continue;
+                if (_mode == "--simulate" && kind is ("channel-revoked" or "reply-loss-armed") &&
+                    Volatile.Read(ref _simulationFault)?.TrySetResult(kind) == true) continue;
+                if (_mode == "--simulate" && kind == "reply-expired")
+                {
+                    _replyExpired = true;
+                    throw new IOException("Simulated AX211 transmit reply expired.");
+                }
                 if (kind == "synced")
                 {
                     RefreshBrowse();

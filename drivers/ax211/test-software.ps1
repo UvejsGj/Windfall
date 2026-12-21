@@ -92,7 +92,12 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             $results.transfers[$Name] = $measurements
             $results.counts[$Name] = $Expected
         } else {
-            $null = Assert-SoftwareLog $Name '^PASS: Confirmed channel withdrawal during upload\. No files retained\.$'
+            if ($Name -eq 'reply-loss') {
+                $null = Assert-SoftwareLog $Name '^PASS: TX reply expired during upload\. Clean inbox, automatic rediscovery and no replay\.$'
+                $null = Assert-SoftwareLog $Name '^PASS: New offer declined on the recovered link\. No files retained\.$'
+            } else {
+                $null = Assert-SoftwareLog $Name '^PASS: Confirmed channel withdrawal during upload\. No files retained\.$'
+            }
             $null = Assert-SoftwareLog $Name '^PASS: Fresh discovery and consent\. Both original names and hashes matched\.$'
         }
     }
@@ -180,6 +185,7 @@ try {
         $results.sha256.harness = (Get-FileHash -LiteralPath $test).Hash
     }
     Invoke-SimulatedTransfers 'withdrawal' @('--revoke') 0
+    Invoke-SimulatedTransfers 'reply-loss' @('--lose-reply') 0
     Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds
     Invoke-SimulatedTransfers 'large' @('--large') 3
     if ($Stress) { Invoke-SimulatedTransfers 'stress' @('--stress') 3 }

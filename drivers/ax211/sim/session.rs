@@ -43,6 +43,7 @@ pub(super) const BAD_FRAME: u32 = 12;
 
 const BUDGET: usize = 16;
 const REFILL: usize = 16;
+
 #[repr(C)]
 struct Event {
     kind: u32,
@@ -112,6 +113,7 @@ unsafe extern "C" {
     fn WfSimPages(state: *mut c_void) -> u32;
     fn WfSimStop(state: *mut c_void);
     fn WfSimPoll(state: *mut c_void, epoch: u64, now_ms: u64) -> i32;
+    fn WfSimReplyExpired(state: *const c_void, epoch: u64) -> i32;
     fn WfSimDestroy(state: *mut c_void);
 }
 
@@ -393,6 +395,11 @@ impl Session {
     pub(super) fn poll(&mut self) -> bool {
         // SAFETY: the allocation remains live under the link mutex.
         unsafe { WfSimPoll(self.ptr.as_ptr(), self.epoch, self.active_ms) == 1 }
+    }
+
+    pub(super) fn reply_expired(&self) -> bool {
+        // SAFETY: read the same live allocation before stop clears the epoch.
+        unsafe { WfSimReplyExpired(self.ptr.as_ptr(), self.epoch) == 1 }
     }
 }
 

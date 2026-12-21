@@ -40,6 +40,7 @@ static int DeadlineBoundary(WF_LIFE *l)
                                        : TestOpen(l, lifeSender);
             WF_PACKET_ID ticket = ~0ULL;
             CHECK(epoch && (setup || DeadlineSend(l, &ticket)));
+            CHECK(!l->expiredTxEpoch);
             CHECK(WfLifePoll(l, epoch, 20));
             if (setup) {
                 WF_STREAM_CONTEXT origin = {epoch, ~0ULL, ~0ULL, {0}, 1, 0};
@@ -56,6 +57,7 @@ static int DeadlineBoundary(WF_LIFE *l)
             memset(out, 0x7f, sizeof(out));
             WF_PACKET_ID now = i == 3 ? 19 : 20 + WF_PACKET_WAIT_MS - 1 + i;
             WF_SERVICE_RESULT result = WfLifeServiceAt(l, wake, now, out, 2, &n, &next);
+            CHECK(l->expiredTxEpoch == (!setup && (i == 1 || i == 2) ? epoch : 0));
             CHECK(!next.epoch && !next.cursor);
             if (!i) {
                 CHECK(result == WfServiceIdle && n == 1 && !l->queue.waiting);

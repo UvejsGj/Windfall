@@ -16,11 +16,31 @@ public sealed class WindowsAwdlTests
     [InlineData(false, false)]
     [InlineData(true, true)]
     [InlineData(true, false)]
-    public async Task Withdrawal_cannot_start_a_radio_or_target_a_non_loopback_transport(bool simulate, bool interop)
+    public async Task Faults_cannot_start_a_radio_or_target_a_non_loopback_transport(bool simulate, bool interop)
     {
         await using var transport = new T2uTransport("unused-test-helper.exe", simulate, interop);
         await Assert.ThrowsAsync<InvalidOperationException>(() => transport.RevokeSimulatedChannelAsync(default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.LoseSimulatedReplyAsync(default));
+        Assert.False(await transport.ConfirmReplyExpiryAsync(default));
         Assert.False(transport.RadioStopped);
+    }
+
+    [Fact]
+    public async Task Cancelled_or_closed_simulation_never_starts_a_helper_or_runs_an_offer()
+    {
+        var simulation = new Ax211Simulation("unused-test-helper.exe", Service);
+        int calls = 0;
+        Task Offer(T2uTransport _, AirDropPeer peer, CancellationToken ct)
+        {
+            calls++;
+            return Task.CompletedTask;
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            simulation.RunAsync(Offer, new CancellationToken(canceled: true)));
+        await simulation.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => simulation.RunAsync(Offer, default));
+        Assert.Null(simulation.InstanceId);
+        Assert.Equal(0, calls);
     }
 
     [Fact]

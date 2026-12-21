@@ -81,6 +81,11 @@ int WfSimPoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
     return WfLifePoll(l, epoch, nowMs);
 }
 
+int WfSimReplyExpired(const WF_LIFE *l, WF_PACKET_ID epoch)
+{
+    return epoch && l->epoch == epoch && l->expiredTxEpoch == epoch;
+}
+
 void WfSimStop(WF_LIFE *l)
 {
     if (!l->session) return;

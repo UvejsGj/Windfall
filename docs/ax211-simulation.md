@@ -39,6 +39,8 @@ dotnet $test --ax211 $sim --rounds 10
 if ($LASTEXITCODE) { throw 'Repeated transfers failed' }
 dotnet $test --ax211 $sim --revoke
 if ($LASTEXITCODE) { throw 'Channel withdrawal failed' }
+dotnet $test --ax211 $sim --lose-reply
+if ($LASTEXITCODE) { throw 'Lost reply recovery failed' }
 dotnet $test --ax211 $sim --large
 if ($LASTEXITCODE) { throw 'Large transfers failed' }
 ```
@@ -48,15 +50,32 @@ For a longer run with at least 6 GiB of free temporary space, use
 temporary directories. The simulated peer accepts only inside the isolated
 test harness. The Windows app's normal consent behavior is unchanged.
 
-The [withdrawal check](../tests/Windfall.UsbCheck/ChannelWithdrawal.cs)
+### Interrupted uploads
+
+Each [interruption check](../tests/Windfall.UsbCheck/InterruptedUpload.cs)
 pauses an accepted two-file upload after the sender writes 1 MiB.
 It verifies the first staged member and waits for the second to open.
-Only the loopback simulator accepts the withdrawal command. It calls
-the C channel stop function for the original session, clears both
-directions and acknowledges the stop. A pipe error alone cannot pass
-the test. The sender must report failure and the inbox must be empty.
-A new process then discovers the peer and obtains consent again.
-Both original filenames and SHA-256 digests must match on that attempt.
+Only the loopback simulator accepts the fault commands. In both cases
+the sender must report failure, the receiver must finish cleanup and
+the inbox must be empty.
+
+* `--revoke` withdraws channel permission. The simulator acknowledges
+  the stop and clears both directions. Windfall must leave that link
+  closed. The test starts a separate session for the next offer.
+* `--lose-reply` lets a data frame reach the other radio's receive queue
+  and withholds its transmit completion. It advances the virtual clock
+  by five seconds to exercise the shared watchdog. The
+  [simulation owner](../src/Windfall.Protocol/Discovery/Ax211Simulation.cs)
+  requires an explicit expiry event. A pipe error alone cannot restart it.
+  It closes the old helper, launches a fresh pair and rediscovers the
+  peer once. The interrupted transfer is never reported as successful.
+
+Recovery restores discovery. It never replays the files or carries
+consent into a new session. The test declines a fresh offer on the
+recovered link before accepting another. Both original filenames and
+SHA-256 digests must match after the accepted transfer. All ten repeated
+lost reply tests passed on Windows x64. This exercise does not start a
+physical adapter or enable retries in the Windows app.
 
 ## What runs
 
@@ -138,7 +157,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 31 Rust tests passed, including malformed sender and payload checks,
+All 33 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -153,7 +172,7 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite passed 409,458 checks in both the regular
+The C host suite passed 409,474 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. Health checks and deferred dispatch
@@ -166,7 +185,7 @@ expires. A restart rejects the old completion before accepting a fresh one.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 26.43 seconds and the longest round took
+The per-round timers totaled 29.49 seconds and the longest round took
 0.74 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.

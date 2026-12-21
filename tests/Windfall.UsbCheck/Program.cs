@@ -7,10 +7,10 @@ using Windfall.Protocol.Tls;
 // No real adapters. Two virtual radios and two TCP streams carry Windfall TLS traffic.
 bool ax211 = args is ["--ax211", ..];
 if (ax211) args = args[1..];
-if (ax211 && args is [var helper, "--revoke"])
+if (ax211 && args is [var helper, "--revoke" or "--lose-reply"])
 {
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-    await ChannelWithdrawal.RunAsync(helper, timeout.Token);
+    await InterruptedUpload.RunAsync(helper, args[1] == "--lose-reply", timeout.Token);
     return 0;
 }
 int rounds = 1;
@@ -25,7 +25,7 @@ else if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
     || !int.TryParse(args[2], out rounds) || rounds is < 1 or > 50))
 {
     Console.Error.WriteLine("Usage: Windfall.UsbCheck [--ax211] <helper.exe> [--rounds 1..50 | --large | --stress]");
-    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --revoke");
+    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --revoke | --lose-reply");
     return 2;
 }
 if (sizesMiB is not null)

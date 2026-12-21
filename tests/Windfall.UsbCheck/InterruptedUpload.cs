@@ -6,12 +6,16 @@ using Windfall.Protocol.Http;
 using Windfall.Protocol.Tls;
 
 // Uses the real .NET sender, archive writer, consent handler and extraction
-// code over two isolated radios. Only the simulator can revoke a channel.
-internal static class ChannelWithdrawal
+// code over two isolated radios. Only the simulator accepts these faults.
+internal static class InterruptedUpload
 {
-    public static async Task RunAsync(string helper, CancellationToken ct)
+    private enum Step { Withdraw, LoseReply, Decline, Deliver }
+    private const AirDropReceiverFlags Flags =
+        AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
+
+    public static async Task RunAsync(string helper, bool loseReply, CancellationToken ct)
     {
-        var folder = Directory.CreateTempSubdirectory("windfall-channel-check-");
+        var folder = Directory.CreateTempSubdirectory("windfall-interruption-");
         try
         {
             var inbox = folder.CreateSubdirectory("inbox");
@@ -20,12 +24,47 @@ internal static class ChannelWithdrawal
                 .ToArray();
             await File.WriteAllBytesAsync(files[0].LocalPath, RandomNumberGenerator.GetBytes(65537), ct);
             await File.WriteAllBytesAsync(files[1].LocalPath, RandomNumberGenerator.GetBytes(4 << 20), ct);
-            await TransferAsync(helper, files, inbox, true, ct);
-            if (inbox.EnumerateFileSystemInfos().Any())
-                throw new IOException("A partial file or staging folder survived withdrawal.");
-            Console.WriteLine("PASS: Confirmed channel withdrawal during upload. No files retained.");
-            // A separate simulator process must discover and ask again.
-            await TransferAsync(helper, files, inbox, false, ct);
+            var ad = new AirDropServiceRecord("Test-PC", 8770, Flags);
+            await using var session = new Ax211Simulation(helper, ad);
+            int attempts = 0;
+            bool verifiedInterruption = false;
+            string? original = null;
+            Task<Ax211Simulation.Outcome> OfferAsync(Ax211Simulation owner, Step step) =>
+                owner.RunAsync((radio, peer, token) =>
+                {
+                    attempts++;
+                    original ??= radio.InstanceId;
+                    return TransferAsync(radio, peer, files, inbox, step, () => verifiedInterruption = true, token);
+                }, ct);
+
+            if (loseReply)
+            {
+                var outcome = await OfferAsync(session, Step.LoseReply);
+                if (!verifiedInterruption || outcome != Ax211Simulation.Outcome.InterruptedAndRediscovered || attempts != 1 ||
+                    session.InstanceId is not { } fresh || fresh == original || inbox.EnumerateFileSystemInfos().Any())
+                    throw new IOException("Expected one interrupted offer, clean inbox and fresh discovery.");
+                Console.WriteLine("PASS: TX reply expired during upload. Clean inbox, automatic rediscovery and no replay.");
+                if (await OfferAsync(session, Step.Decline) != Ax211Simulation.Outcome.Completed ||
+                    attempts != 2 || session.InstanceId != fresh || inbox.EnumerateFileSystemInfos().Any())
+                    throw new IOException("Recovered session ignored a decline or reused stale consent.");
+                Console.WriteLine("PASS: New offer declined on the recovered link. No files retained.");
+            }
+            else
+            {
+                // Channel withdrawal must never cause an automatic restart.
+                await using var revoked = new Ax211Simulation(helper, ad);
+                try
+                {
+                    await OfferAsync(revoked, Step.Withdraw);
+                    throw new InvalidOperationException("Channel withdrawal was treated as recoverable.");
+                }
+                catch (Exception ex) when (verifiedInterruption && ex is IOException or AirDropHttpException) { }
+                if (attempts != 1 || revoked.InstanceId != original || inbox.EnumerateFileSystemInfos().Any())
+                    throw new IOException("Unexpected files or automatic restart after withdrawal.");
+                Console.WriteLine("PASS: Confirmed channel withdrawal during upload. No files retained.");
+            }
+            if (await OfferAsync(session, Step.Deliver) != Ax211Simulation.Outcome.Completed ||
+                attempts != (loseReply ? 3 : 2)) throw new IOException("Fresh transfer did not finish.");
             if (inbox.EnumerateFileSystemInfos().Count() != files.Length)
                 throw new IOException("Unexpected retry output.");
             foreach (var file in files)
@@ -40,26 +79,20 @@ internal static class ChannelWithdrawal
         finally { folder.Delete(recursive: true); }
     }
 
-    private static async Task TransferAsync(string helper, AirDropOutgoingFile[] files,
-        DirectoryInfo inbox, bool withdraw, CancellationToken ct)
+    private static async Task TransferAsync(T2uTransport radio, AirDropPeer peer, AirDropOutgoingFile[] files,
+        DirectoryInfo inbox, Step step, Action verifiedInterruption, CancellationToken ct)
     {
-        await using var radio = new T2uTransport(helper, simulate: true);
+        bool interrupt = step is Step.LoseReply or Step.Withdraw;
         if (radio.CanReachAppleDevices) throw new InvalidOperationException("Expected isolation.");
         using var client = AirDropCertificate.CreateSelfSigned("Test-Sender");
         using var server = AirDropCertificate.CreateSelfSigned("Test-Receiver");
-        var flags = AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
-        await using var ad = await radio.AdvertiseAsync(new("Test-PC", 8770, flags), ct);
-        await using var browser = radio.BrowseAsync(ct).GetAsyncEnumerator();
-        if (!await browser.MoveNextAsync() || browser.Current.InstanceName != "Simulated-AX211")
-            throw new IOException("Missing simulated AX211 peer.");
-        var peer = browser.Current;
         int asks = 0;
         var receiver = new AirDropReceiver(new AirDropReceiverOptions
         {
             DownloadDirectory = inbox.FullName,
-            Flags = flags,
+            Flags = Flags,
             EarlyAskReply = false,
-            ConsentHandler = (ask, _) => Task.FromResult(++asks == 1 &&
+            ConsentHandler = (ask, _) => Task.FromResult(++asks == 1 && step != Step.Decline &&
                 ask.Files.Select(f => f.FileName).SequenceEqual(files.Select(f => f.FileName)))
         });
         async Task<AirDropTransferResult?> ReceiveAsync()
@@ -69,7 +102,7 @@ internal static class ChannelWithdrawal
             await using var raw = listener.Current;
             await using var tls = await AirDropTls.AuthenticateAsServerAsync(raw, server, ct);
             try { return await receiver.HandleConnectionAsync(tls, ct); }
-            catch (Exception e) when (withdraw && e is IOException or AirDropHttpException
+            catch (Exception e) when (interrupt && e is IOException or AirDropHttpException
                                       or CpioFormatException or InvalidDataException)
             {
                 return null;
@@ -78,10 +111,8 @@ internal static class ChannelWithdrawal
 
         await using var prepared = await AwdlUpload.PrepareAsync(files, peer, ct);
         var receiving = ReceiveAsync();
-        await using var connection = await radio.ConnectAsync(peer, ct);
-        await using var stream = await AirDropTls.AuthenticateAsClientAsync(connection, client, ct);
         bool confirmed = false;
-        async Task WithdrawAsync()
+        async Task InterruptAsync()
         {
             // Pause the next write until one member has been staged and
             // extraction of the other has started. Never fake an I/O error.
@@ -103,31 +134,46 @@ internal static class ChannelWithdrawal
                 if (receiving.IsCompleted)
                 {
                     await receiving;
-                    throw new InvalidOperationException("Receiver exited before withdrawal.");
+                    throw new InvalidOperationException("Receiver exited before interruption.");
                 }
                 await Task.Delay(10, wait.Token);
             }
-            await radio.RevokeSimulatedChannelAsync(ct);
+            if (step == Step.LoseReply) await radio.LoseSimulatedReplyAsync(ct);
+            else await radio.RevokeSimulatedChannelAsync(ct);
             confirmed = true;
         }
-        Stream transport = withdraw ? new PausedStream(stream, prepared, WithdrawAsync) : stream;
-        await using var session = new AirDropSenderSession(transport, flags, prepared: prepared);
-        if (!await session.AskAsync(new("Test", "Windows", "1234", AirDropAskRequest.FinderBundleId,
-            files.Select(f => f.ToEntry()).ToArray()), ct)) throw new IOException("Offer declined.");
+        // A receiver can wait for another offer after a decline. Release
+        // the sender's stream before waiting for the receiver to finish.
+        async Task SendAsync()
+        {
+            await using var connection = await radio.ConnectAsync(peer, ct);
+            await using var stream = await AirDropTls.AuthenticateAsClientAsync(connection, client, ct);
+            Stream transport = interrupt ? new PausedStream(stream, prepared, InterruptAsync) : stream;
+            await using var session = new AirDropSenderSession(transport, Flags, prepared: prepared);
+            bool accepted = await session.AskAsync(new("Test", "Windows", "1234", AirDropAskRequest.FinderBundleId,
+                files.Select(f => f.ToEntry()).ToArray()), ct);
+            if (accepted == (step == Step.Decline)) throw new InvalidOperationException("Unexpected consent.");
+            if (accepted) await session.UploadAsync(files, null, ct);
+        }
         try
         {
-            await session.UploadAsync(files, null, ct);
-            if (withdraw) throw new InvalidOperationException("Revoked transfer reported success.");
+            await SendAsync();
+            if (interrupt) throw new InvalidOperationException("Interrupted transfer reported success.");
         }
-        catch (Exception ex) when (withdraw && confirmed && ex is IOException or AirDropHttpException)
+        catch (Exception ex) when (interrupt && confirmed && ex is IOException or AirDropHttpException)
         {
             if (prepared.RequestWritten || prepared.BodyBytesWritten is 0 ||
                 prepared.BodyBytesWritten >= prepared.Length)
-                throw new IOException("Expected a partially written upload.", ex);
+                throw new InvalidOperationException("Expected a partially written upload.", ex);
+            if (await receiving.WaitAsync(ct) is not null || asks != 1 || inbox.EnumerateFileSystemInfos().Any())
+                throw new InvalidOperationException("Receiver kept an interrupted transfer.");
+            verifiedInterruption();
+            throw;
         }
         var result = await receiving.WaitAsync(ct);
-        if (asks != 1 || withdraw != confirmed || (result is null) != withdraw)
-            throw new IOException("Unexpected consent, withdrawal or delivery status.");
+        if (asks != 1 || (result is null) != (step == Step.Decline) ||
+            (step == Step.Decline && prepared.BodyBytesWritten != 0))
+            throw new InvalidOperationException("Unexpected consent or delivery status.");
     }
 
     // The caller owns the underlying TLS stream. Pause once at the next

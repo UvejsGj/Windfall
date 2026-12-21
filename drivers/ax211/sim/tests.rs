@@ -155,12 +155,16 @@ fn interrupted_boot_and_sleep_clear_both_directions() {
 }
 
 fn awdl_data() -> Vec<u8> {
-    let mut ethernet = [0u8; 62];
+    awdl_payload(b"Windfall")
+}
+
+fn awdl_payload(payload: &[u8]) -> Vec<u8> {
+    let mut ethernet = vec![0u8; 54 + payload.len()];
     ethernet[..6].copy_from_slice(&PEER);
     ethernet[6..12].copy_from_slice(&LOCAL);
     ethernet[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
-    ethernet[19] = 8;
-    ethernet[54..].copy_from_slice(b"Windfall");
+    ethernet[18..20].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    ethernet[54..].copy_from_slice(payload);
     awdl_core::frame::encapsulate_ethernet(&ethernet, 1, 42).unwrap()
 }
 
@@ -346,6 +350,48 @@ fn lost_completion_expires_and_cannot_cross_a_new_session() {
 }
 
 #[test]
+fn lost_data_reply_clears_both_directions_and_leaves_old_control_stale() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let control = a.control().unwrap();
+    control.lose_reply().unwrap();
+    assert!(control.lose_reply().is_err());
+    let mut back = awdl_data();
+    back[4..10].copy_from_slice(&LOCAL);
+    back[10..16].copy_from_slice(&PEER);
+    b.tx(&back, RATE).unwrap();
+    a.tx(&awdl_data(), RATE).unwrap();
+    assert!(!control.reply_timed_out());
+    let data = awdl_payload(&[0x5a; 1100]);
+    assert!(matches!(a.tx(&data, RATE), Err(PhyError::NotReady)));
+    assert!(control.reply_timed_out());
+    assert!(a.health_check().is_err() && b.rx().is_err());
+    {
+        let mut link = a.link.lock().unwrap();
+        for port in &link.ports {
+            assert!(port.rx.is_empty() && port.tx.is_empty());
+            assert_eq!(port.session.credits(), (0, 0));
+            assert_eq!(port.session.pending(), (0, 0));
+        }
+        link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+    }
+    assert!(control.lose_reply().is_err());
+    assert!(!a.control().unwrap().reply_timed_out());
+    assert!(a.rx().unwrap().is_none() && b.rx().unwrap().is_none());
+    a.tx(&data, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, data);
+}
+
+#[test]
+fn channel_withdrawal_does_not_report_a_missing_reply() {
+    let (a, _b) = SimRadio::pair().unwrap();
+    let control = a.control().unwrap();
+    control.lose_reply().unwrap();
+    control.revoke().unwrap();
+    assert!(!control.reply_timed_out());
+}
+
+#[test]
 fn deferred_reply_observes_deadline_without_another_health_poll() {
     let good = awdl_data();
     for delay in [4999, 5000, 5001] {
@@ -356,7 +402,9 @@ fn deferred_reply_observes_deadline_without_another_health_poll() {
         assert!(session.advance(delay));
         assert_eq!(session.complete(request, true), (delay < 5000).then_some(0));
         assert_eq!(session.poll(), delay < 5000);
+        assert_eq!(session.reply_expired(), delay >= 5000);
         session.stop();
+        assert!(!session.reply_expired());
         session.start(&LOCAL, 1).unwrap();
         let (_, fresh) = transmit::prepare(&mut session, &good, 6, 1).unwrap();
         assert_eq!(fresh.header, request.header);
@@ -457,7 +505,7 @@ fn receive_credits_refill_in_groups_and_do_not_survive_reboot() {
         assert_eq!(credits(), (i, i.div_ceil(16) * 16));
         assert_eq!(b.rx().unwrap().unwrap().payload, good);
     }
-    a.withdrawal().unwrap().revoke().unwrap();
+    a.control().unwrap().revoke().unwrap();
     assert_eq!(credits(), (0, 0));
     {
         let mut link = a.link.lock().unwrap();
@@ -471,7 +519,7 @@ fn receive_credits_refill_in_groups_and_do_not_survive_reboot() {
 #[test]
 fn withdrawal_cancels_full_queues_and_cannot_follow_a_restart() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
-    let revoke = a.withdrawal().unwrap();
+    let revoke = a.control().unwrap();
     let good = awdl_data();
     for _ in 0..=DEPTH {
         a.tx(&good, RATE).unwrap();
