@@ -248,6 +248,36 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
+WF_STREAM_RESULT WfLifecycleSubmitPage(WDFDEVICE device, const WF_STREAM_CONTEXT *origins,
+                                       unsigned records, const unsigned char *wire, size_t bytes,
+                                       WF_STREAM_WAKE *wake)
+{
+    if (!wake) return WfStreamInvalid;
+    RtlZeroMemory(wake, sizeof(*wake));
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_LIFE *l = o->packetAccess ? &o->life : NULL;
+    WF_STREAM_RESULT result = WfLifeSubmitPage(l, origins, records, wire, bytes);
+    if ((result == WfStreamQueued || result == WfStreamFull) &&
+        WfLifeWake(l, origins[0].epoch, wake) != WfServiceMore)
+        result = WfStreamClosed;
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
+WF_SERVICE_RESULT WfLifecycleService(WDFDEVICE device, WF_STREAM_WAKE wake, WF_DELIVERY *out,
+                                     unsigned budget, unsigned *written, WF_STREAM_WAKE *next)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_SERVICE_RESULT result = WfLifeService(o->packetAccess ? &o->life : NULL, wake, out,
+                                            budget, written, next);
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
 WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
                                  WF_PACKET_ID *resolved, WF_PACKET *packet)
 {

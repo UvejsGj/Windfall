@@ -26,34 +26,96 @@ static inline WF_RECORD_KIND WfStreamClass(const unsigned char *wire)
     return WfRecordUnknown;
 }
 
+// A CPU-owned snapshot ends at the last record, excluding any tail padding.
+// The transport supplies one ownership context per record. Alignment bytes
+// between records carry no data and are never copied into the stream.
+#define WF_STREAM_ALIGN 64u
+#define WF_PAGE_RECORDS (WF_RX_COPY_BYTES / WF_STREAM_ALIGN)
+static inline unsigned WfStreamAlign(unsigned offset)
+{
+    return (offset + WF_STREAM_ALIGN - 1u) & ~(WF_STREAM_ALIGN - 1u);
+}
+
+// Validate before publishing anything, including valid prefixes. Input must
+// be stable and disjoint from the stream until the call returns.
+static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT *origins,
+                                            unsigned records, const unsigned char *wire, size_t bytes,
+                                            int pack)
+{
+    if (!origins || !records || records > WF_PAGE_RECORDS || !wire ||
+        bytes < WF_FW_PREFIX || bytes > WF_RX_COPY_BYTES) return WfStreamInvalid;
+    WF_PACKET_ID epoch = origins[0].epoch;
+    if (!WfStreamCurrent(l, epoch)) return WfStreamClosed;
+    WF_STREAM *s = l->stream;
+    unsigned offset = 0;
+    WF_RECORD_KIND kind = WfRecordUnknown;
+    for (unsigned i = 0; i < records; ++i) {
+        if (origins[i].reserved || origins[i].epoch != epoch || offset + WF_FW_PREFIX > bytes)
+            return WfStreamInvalid;
+        unsigned length = (WfDword(wire + offset) & 0x3fffu) + 4u;
+        if (offset + length > bytes || !WfFwRecord(wire + offset, length)) return WfStreamInvalid;
+        kind = WfStreamClass(wire + offset);
+        offset += length;
+        if (i + 1 < records) offset = WfStreamAlign(offset);
+    }
+    if (offset != bytes) return WfStreamInvalid;
+    // Only a control record can occupy the extra slot. A full result
+    // means the producer keeps the entire page and may retry unchanged.
+    if (records > WF_STREAM_DEPTH - s->count ||
+        (records + s->count == WF_STREAM_DEPTH && (kind == WfRecordRx || kind == WfRecordUnknown)))
+        return WfStreamFull;
+    if (s->consumed > ~0ULL - (s->count + records)) {
+        WfLifeDrain(l);
+        return WfStreamClosed;
+    }
+    unsigned page = (s->pageHead + s->pages) % WF_STREAM_DEPTH;
+    unsigned base = 0;
+    // The single-record simulator producer can pack a free suffix. Already
+    // queued bytes and ownership cutoffs remain immutable, even mid-service.
+    if (pack && s->count) {
+        WF_STREAM_ITEM *tail = &s->items[(s->head + s->count - 1) % WF_STREAM_DEPTH];
+        unsigned start = WfStreamAlign(tail->offset + tail->length);
+        if (start + bytes <= WF_RX_COPY_BYTES) {
+            base = start;
+            tail->last = 0;
+            page = (s->pageHead + s->pages - 1) % WF_STREAM_DEPTH;
+        }
+    }
+    offset = 0;
+    for (unsigned i = 0; i < records; ++i) {
+        WF_STREAM_ITEM *item = &s->items[(s->head + s->count + i) % WF_STREAM_DEPTH];
+        item->origin = origins[i];
+        // A delayed record may never match a request made after its arrival.
+        item->issuedTx = l->nextTx;
+        item->issuedRx = l->rx->next;
+        item->length = (WfDword(wire + offset) & 0x3fffu) + 4u;
+        item->offset = base + offset;
+        item->last = i + 1 == records;
+        memcpy(s->wire[page] + item->offset, wire + offset, item->length);
+        offset = WfStreamAlign(offset + item->length);
+    }
+    if (!base) ++s->pages;
+    s->count += records;
+    return WfStreamCurrent(l, epoch) ? WfStreamQueued : WfStreamClosed;
+}
+
+static inline WF_STREAM_RESULT WfLifeSubmitPage(WF_LIFE *l, const WF_STREAM_CONTEXT *origins,
+                                               unsigned records, const unsigned char *wire, size_t bytes)
+{
+    return WfStreamAdmit(l, origins, records, wire, bytes, 0);
+}
+
 static inline WF_STREAM_RESULT WfLifeEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
                                             const unsigned char *wire, size_t bytes)
 {
-    if (!origin || origin->reserved) return WfStreamInvalid;
-    if (!WfStreamCurrent(l, origin->epoch)) return WfStreamClosed;
-    if (!WfFwRecord(wire, bytes)) return WfStreamInvalid;
-    WF_STREAM *s = l->stream;
-    WF_RECORD_KIND kind = WfStreamClass(wire);
-    if (s->count >= WF_STREAM_DEPTH ||
-        (s->count >= WF_PACKET_WINDOW && (kind == WfRecordRx || kind == WfRecordUnknown)))
-        return WfStreamFull;
-    unsigned tail = (s->head + s->count) % WF_STREAM_DEPTH;
-    WF_STREAM_ITEM *item = &s->items[tail];
-    item->origin = *origin;
-    // A delayed record may never match a request made after its arrival.
-    item->issuedTx = l->nextTx;
-    item->issuedRx = l->rx->next;
-    item->length = (unsigned)bytes;
-    memcpy(item->wire, wire, bytes);
-    ++s->count;
-    return WfStreamCurrent(l, origin->epoch) ? WfStreamQueued : WfStreamClosed;
+    return WfStreamAdmit(l, origin, 1, wire, bytes, 1);
 }
 
 static inline WF_STREAM_RESULT WfStreamDispatch(WF_LIFE *l, const WF_STREAM_ITEM *item,
                                                 WF_PACKET_ID *resolved, WF_PACKET *out)
 {
     const WF_STREAM_CONTEXT *o = &item->origin;
-    const unsigned char *p = item->wire;
+    const unsigned char *p = l->stream->wire[l->stream->pageHead] + item->offset;
     size_t n = item->length;
     if (o->epoch != l->epoch || !WfFwRecord(p, n)) return WfStreamIgnored;
     switch (WfStreamClass(p)) {
@@ -101,12 +163,23 @@ static inline WF_STREAM_RESULT WfLifeNext(WF_LIFE *l, WF_PACKET_ID epoch,
     WF_STREAM *s = l->stream;
     if (!s->count) return WfStreamEmpty;
     WF_STREAM_ITEM *item = &s->items[s->head];
+    if (!s->pages || item->offset >= WF_RX_COPY_BYTES ||
+        item->length > WF_RX_COPY_BYTES - item->offset) {
+        WfLifeDrain(l);
+        return WfStreamClosed;
+    }
     WF_STREAM_RESULT result = WfStreamDispatch(l, item, resolved, out);
     if (!WfStreamCurrent(l, epoch)) {
         *resolved = ~0ULL;
         memset(out, 0, sizeof(*out));
         return WfStreamClosed;
     }
+    memset(s->wire[s->pageHead] + item->offset, 0, item->length);
+    if (item->last) {
+        s->pageHead = (s->pageHead + 1) % WF_STREAM_DEPTH;
+        --s->pages;
+    }
+    ++s->consumed;
     memset(item, 0, sizeof(*item));
     s->head = (s->head + 1) % WF_STREAM_DEPTH;
     --s->count;

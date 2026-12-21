@@ -2,7 +2,7 @@
 // DeviceAdd supplies immutable kernel-owned firmware for the device lifetime.
 // No file path, user pointer, IOCTL, radio interface or automatic restart.
 #pragma once
-#include "stream.h"
+#include "service.h"
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
                            size_t bytes, WDFDEVICE *device);
@@ -16,6 +16,13 @@ WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleEnqueue(WDFDEVICE device, const WF_STREAM_CONTEXT *origin,
                                     const unsigned char *wire, size_t bytes);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_STREAM_RESULT WfLifecycleSubmitPage(WDFDEVICE device, const WF_STREAM_CONTEXT *origins,
+                                       unsigned records, const unsigned char *wire, size_t bytes,
+                                       WF_STREAM_WAKE *wake);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_SERVICE_RESULT WfLifecycleService(WDFDEVICE device, WF_STREAM_WAKE wake, WF_DELIVERY *out,
+                                     unsigned budget, unsigned *written, WF_STREAM_WAKE *next);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
                                  WF_PACKET_ID *resolved, WF_PACKET *packet);

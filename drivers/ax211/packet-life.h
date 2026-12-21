@@ -16,13 +16,16 @@ typedef struct {
 typedef struct {
     WF_STREAM_CONTEXT origin;
     WF_PACKET_ID issuedTx, issuedRx;
-    unsigned length;
-    unsigned char wire[WF_RX_COPY_BYTES];
+    unsigned offset, length, last;
 } WF_STREAM_ITEM;
 
 typedef struct {
-    unsigned head, count;
+    unsigned head, count, pageHead, pages;
+    WF_PACKET_ID consumed;
     WF_STREAM_ITEM items[WF_STREAM_DEPTH];
+    // A separate cursor prevents reuse of a partially consumed page
+    // when the metadata ring wraps. At worst each item owns one page.
+    unsigned char wire[WF_STREAM_DEPTH][WF_RX_COPY_BYTES];
 } WF_STREAM;
 
 typedef enum {

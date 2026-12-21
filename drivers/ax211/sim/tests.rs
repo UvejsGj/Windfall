@@ -480,3 +480,34 @@ fn command_wrap_and_full_queue_retry_preserve_frame_order() {
         assert!(b.rx().unwrap().is_none());
     }
 }
+
+#[test]
+fn one_wake_prefetches_a_bounded_burst_and_stop_discards_it() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let mut good = awdl_data();
+    for i in 0..40 {
+        *good.last_mut().unwrap() = i;
+        a.tx(&good, RATE).unwrap();
+    }
+    {
+        let link = b.active().unwrap();
+        let (pages, ready) = link.ports[1].session.pending();
+        assert!((2..40).contains(&pages));
+        assert_eq!(ready, 0);
+    }
+    for i in 0..17 {
+        assert_eq!(b.rx().unwrap().unwrap().payload.last(), Some(&i));
+        let link = b.active().unwrap();
+        assert_eq!(link.ports[1].session.pending().1, 15 - (i as usize % 16));
+    }
+    {
+        let mut link = b.active().unwrap();
+        link.stop(1);
+        assert_eq!(link.ports[1].session.pending(), (0, 0));
+        link.ports[1].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+    }
+    assert!(b.rx().unwrap().is_none());
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}

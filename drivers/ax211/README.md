@@ -31,6 +31,8 @@ Windfall now handles incoming packets and replies from the simulated
 card in the same order they arrive. If a send finishes while incoming
 packets are waiting, Windfall keeps those packets for the app to read.
 We tested sending and receiving at the same time with a full queue.
+The simulator also processes packets in small batches. We checked that
+pausing halfway through a batch keeps the remaining packets in order.
 
 If a reply goes missing, a timeout clears both queues.
 Windfall leaves the choice to retry with the sender. This still runs

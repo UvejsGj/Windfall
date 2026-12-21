@@ -41,11 +41,19 @@ pub(super) const DATA: u32 = 10;
 pub(super) const FILTERED: u32 = 11;
 pub(super) const BAD_FRAME: u32 = 12;
 
+const BUDGET: usize = 16;
+#[repr(C)]
 struct Event {
     kind: u32,
     ticket: u64,
     packet: Packet,
 }
+
+const _: () = assert!(
+    size_of::<Event>() == 2384
+        && std::mem::offset_of!(Event, ticket) == 8
+        && std::mem::offset_of!(Event, packet) == 16
+);
 
 impl Event {
     fn is_receive(&self) -> bool {
@@ -77,7 +85,9 @@ unsafe extern "C" {
         wire: *const u8,
         bytes: usize,
     ) -> u32;
-    fn WfSimNext(state: *mut c_void, epoch: u64, resolved: *mut u64, packet: *mut Packet) -> u32;
+    fn WfSimService(state: *mut c_void, epoch: u64, out: *mut Event, budget: u32) -> u32;
+    #[cfg(test)]
+    fn WfSimPages(state: *mut c_void) -> u32;
     fn WfSimStop(state: *mut c_void);
     fn WfSimPoll(state: *mut c_void, epoch: u64, now_ms: u64) -> i32;
     fn WfSimDestroy(state: *mut c_void);
@@ -89,6 +99,8 @@ pub(super) struct Session {
     first: u64,
     // Decoded frames that preceded a reply and still await RadioPhy::rx.
     received: VecDeque<Event>,
+    // One passive service pass, reversed once for FIFO pop without shifting.
+    ready: Vec<Event>,
 }
 
 // SAFETY: the allocation is exclusively owned, has no thread-affine resources,
@@ -104,6 +116,7 @@ impl Session {
             epoch: 0,
             first: 0,
             received: VecDeque::new(),
+            ready: Vec::with_capacity(BUDGET),
         })
     }
 
@@ -129,7 +142,10 @@ impl Session {
         self.epoch = epoch;
         let mut origin = Origin::new(epoch);
         origin.phy_accepted = 1;
-        if plan != expected || !self.enqueue(&origin, &reply) || self.next().kind != CONFIGURED {
+        if plan != expected
+            || !self.enqueue(&origin, &reply)
+            || self.next().map(|e| e.kind) != Some(CONFIGURED)
+        {
             self.stop();
             return Err("AX211 simulated channel or queue configuration refused".into());
         }
@@ -140,14 +156,17 @@ impl Session {
     pub(super) fn enqueue(&mut self, origin: &Origin, wire: &[u8]) -> bool {
         // A full queue hasn't consumed the record. Make room without
         // dropping an earlier frame or attempting another transmission.
-        for _ in 0..3 {
+        // Up to one prefetched budget can precede the full stream.
+        for _ in 0..BUDGET + 3 {
             // SAFETY: C copies both inputs synchronously and retains no pointers.
             let result =
                 unsafe { WfSimEnqueue(self.ptr.as_ptr(), origin, wire.as_ptr(), wire.len()) };
             if result != FULL {
                 return result == QUEUED;
             }
-            let event = self.next();
+            let Some(event) = self.next() else {
+                return false;
+            };
             if !self.defer(event) {
                 return false;
             }
@@ -166,29 +185,35 @@ impl Session {
         true
     }
 
-    fn next(&mut self) -> Event {
-        let mut ticket = u64::MAX;
-        let mut packet = std::mem::MaybeUninit::<Packet>::uninit();
-        // SAFETY: WfLifeNext clears the entire disjoint packet output on every
-        // path, including an empty or closed stream. Both layouts are checked.
-        unsafe {
-            let kind = WfSimNext(
-                self.ptr.as_ptr(),
-                self.epoch,
-                &mut ticket,
-                packet.as_mut_ptr(),
-            );
-            Event {
-                kind,
-                ticket,
-                packet: packet.assume_init(),
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> (u32, usize) {
+        // SAFETY: the test holds the same exclusive link lock as the producer.
+        (unsafe { WfSimPages(self.ptr.as_ptr()) }, self.ready.len())
+    }
+
+    fn next(&mut self) -> Option<Event> {
+        if self.ready.is_empty() {
+            // SAFETY: the allocation holds BUDGET disjoint Event slots. The
+            // shim initializes exactly the returned prefix. Both sides check
+            // offsets and sizes. All field bit patterns are valid integers.
+            unsafe {
+                let n = WfSimService(
+                    self.ptr.as_ptr(),
+                    self.epoch,
+                    self.ready.as_mut_ptr(),
+                    BUDGET as u32,
+                ) as usize;
+                assert!(n <= BUDGET);
+                self.ready.set_len(n);
             }
+            self.ready.reverse();
         }
+        self.ready.pop()
     }
 
     pub(super) fn receive(&mut self, ticket: u64) -> Option<(u32, Packet)> {
         for _ in 0..=super::DEPTH {
-            let event = self.received.pop_front().unwrap_or_else(|| self.next());
+            let event = self.received.pop_front().or_else(|| self.next())?;
             if event.kind != IGNORED {
                 return (event.is_receive() && event.ticket == ticket)
                     .then_some((event.kind, event.packet));
@@ -220,7 +245,7 @@ impl Session {
         // The peer may have sent frames before our local TX completed.
         // Route them in FIFO order, without consuming them on behalf of the app.
         for _ in 0..=super::DEPTH {
-            let event = self.next();
+            let event = self.next()?;
             if event.kind == expected {
                 return (event.ticket != u64::MAX).then_some(event.ticket);
             }
@@ -235,6 +260,7 @@ impl Session {
         // SAFETY: stopping is idempotent and retains the allocation.
         unsafe { WfSimStop(self.ptr.as_ptr()) };
         self.received.clear();
+        self.ready.clear();
         self.epoch = 0;
     }
 

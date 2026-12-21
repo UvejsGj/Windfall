@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <stdlib.h>
-#include "stream.h"
+#include "service.h"
 
 // The Rust firmware model checks startup first. These callbacks only model
 // transitions, without opening any device or running the KMDF backend.
@@ -91,9 +91,21 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *fra
     return (unsigned)kind;
 }
 
-unsigned WfSimNext(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID *resolved, WF_PACKET *packet)
+_Static_assert(sizeof(WF_DELIVERY) == 2384 && offsetof(WF_DELIVERY, resolved) == 8 &&
+               offsetof(WF_DELIVERY, packet) == 16, "Check Rust event layout");
+
+unsigned WfSimService(WF_LIFE *l, WF_PACKET_ID epoch, WF_DELIVERY *out, unsigned budget)
 {
-    return (unsigned)WfLifeNext(l, epoch, resolved, packet);
+    WF_STREAM_WAKE wake, next;
+    unsigned written = 0;
+    if (WfLifeWake(l, epoch, &wake) == WfServiceMore)
+        WfLifeService(l, wake, out, budget, &written, &next);
+    return written;
+}
+
+unsigned WfSimPages(WF_LIFE *l)
+{
+    return l->stream->pages;
 }
 
 _Static_assert(sizeof(WF_PACKET) == 2368 && offsetof(WF_PACKET, payload) == 20,
