@@ -118,12 +118,17 @@ function Test-IntelArchive([IO.Stream] $Stream) {
         (Get-FileHash -LiteralPath $installed).Hash -ne $hash) {
         throw 'Installed driver changed during verification.'
     }
+    # Bind the receipt to the exact bytes we verified through the same
+    # open handle. Never generate a receipt from an unverified copy.
+    $Stream.Position = 0
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream))
 }
 
 if ($VerifyOnly) {
     $stream = [IO.File]::OpenRead($zip)
-    try { Test-IntelArchive $stream } finally { $stream.Dispose() }
+    try { $receipt = Test-IntelArchive $stream } finally { $stream.Dispose() }
     Write-Output "PASS: $($files.Count) signed package files match the installed Intel $version package. Recovery ZIP unchanged."
+    Write-Output "Verified ZIP SHA-256 (keep separately) $receipt"
     return
 }
 
@@ -143,10 +148,11 @@ try {
             }
         } finally { $archive.Dispose() }
 
-        Test-IntelArchive $stream
+        $receipt = Test-IntelArchive $stream
     } finally { $stream.Dispose() }
     [IO.File]::Move($partial, $zip)
     Write-Output "Verified $($files.Count) package files in $zip"
+    Write-Output "Verified ZIP SHA-256 (keep separately) $receipt"
 } finally {
     if ([IO.File]::Exists($partial)) { [IO.File]::Delete($partial) }
 }

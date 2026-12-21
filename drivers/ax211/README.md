@@ -83,6 +83,11 @@ It checks the files without extracting them or changing your backup.
 If the driver version changed, make a new backup and keep the old one.
 Keep both local. They contain no Wi-Fi passwords.
 
+Save the printed checksum separately from the ZIP. If the original driver
+is no longer available, you can [check a backup copy](../../docs/ax211.md#verify-an-offline-recovery-copy)
+without installing anything. An exact match tells you the copy is intact.
+Restoring the driver has not been tested.
+
 ## What the offline check tells you
 
 Developers can use `--inspect-pair` to verify two local files without
