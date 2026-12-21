@@ -113,12 +113,13 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *fra
 _Static_assert(sizeof(WF_DELIVERY) == 2384 && offsetof(WF_DELIVERY, resolved) == 8 &&
                offsetof(WF_DELIVERY, packet) == 16, "Check Rust event layout");
 
-unsigned WfSimService(WF_LIFE *l, WF_PACKET_ID epoch, WF_DELIVERY *out, unsigned budget)
+unsigned WfSimService(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs,
+                      WF_DELIVERY *out, unsigned budget)
 {
     WF_STREAM_WAKE wake, next;
     unsigned written = 0;
     if (SimFlush(l, epoch, &wake) == WfServiceMore)
-        WfLifeService(l, wake, out, budget, &written, &next);
+        WfLifeServiceAt(l, wake, nowMs, out, budget, &written, &next);
     return written;
 }
 

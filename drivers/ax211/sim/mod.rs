@@ -82,15 +82,37 @@ struct Link {
     ports: [Port; 2],
     clock_us: u64,
     started: std::time::Instant,
+    sampled_ms: u64,
 }
 
 impl Link {
-    fn poll(&mut self, now_ms: u64) -> Result<(), PhyError> {
+    // Sample once per locked operation, before either RX queue can change.
+    // Use the same clock for the periodic watchdog and deferred dispatch.
+    fn sample_clock(&mut self) -> Result<(), PhyError> {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let elapsed_ms = now_ms - self.sampled_ms;
+        self.sampled_ms = now_ms;
+        self.advance(elapsed_ms)
+    }
+
+    fn advance(&mut self, elapsed_ms: u64) -> Result<(), PhyError> {
+        for side in 0..2 {
+            // A full peer withholds completions. Pause only this direction
+            // and exclude the blocked interval even after capacity returns.
+            if self.ports[1 - side].rx.len() < DEPTH
+                && !self.ports[side].session.advance(elapsed_ms)
+            {
+                self.stop(side);
+                return Err(PhyError::NotReady);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<(), PhyError> {
         self.check()?;
         for side in 0..2 {
-            // A deliberately full peer is normal flow control. The simulation
-            // withholds completions until that peer consumes a receive page.
-            if self.ports[1 - side].rx.len() < DEPTH && !self.ports[side].session.poll(now_ms) {
+            if self.ports[1 - side].rx.len() < DEPTH && !self.ports[side].session.poll() {
                 self.stop(side);
                 return Err(PhyError::NotReady);
             }
@@ -111,6 +133,7 @@ impl Link {
     }
 
     fn open_sessions(&mut self) -> Result<(), String> {
+        self.sampled_ms = self.started.elapsed().as_millis() as u64;
         for (port, sender) in self.ports.iter_mut().zip([LOCAL, PEER]) {
             port.session.start(&sender, port.submitted)?;
         }
@@ -233,6 +256,7 @@ impl SimRadio {
             ports: [Port::new()?, Port::new()?],
             clock_us: 0,
             started: std::time::Instant::now(),
+            sampled_ms: 0,
         };
         for port in &mut link.ports {
             port.firmware.boot()?;
@@ -312,8 +336,8 @@ impl RadioPhy for SimRadio {
 
     fn health_check(&mut self) -> Result<(), PhyError> {
         let mut link = self.active()?;
-        let now_ms = link.started.elapsed().as_millis() as u64;
-        link.poll(now_ms)
+        link.sample_clock()?;
+        link.poll()
     }
 
     fn mac_addr(&self) -> [u8; 6] {
@@ -364,6 +388,7 @@ impl RadioPhy for SimRadio {
             return Err(PhyError::InvalidFrame(frame.len()));
         }
         let mut link = self.active()?;
+        link.sample_clock()?;
         let peer = 1 - self.side;
         let channel = link.ports[self.side].channel;
         // Legacy and 20 MHz traffic uses the primary even on a wider tuning.
@@ -421,6 +446,7 @@ impl RadioPhy for SimRadio {
 
     fn rx(&mut self) -> Result<Option<RxFrame>, PhyError> {
         let mut link = self.active()?;
+        link.sample_clock()?;
         let Some(incoming) = link.ports[self.side].rx.pop_front() else {
             return Ok(None);
         };

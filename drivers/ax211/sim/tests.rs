@@ -330,9 +330,11 @@ fn lost_completion_expires_and_cannot_cross_a_new_session() {
         // Admit the command but deliberately lose the simulated reply.
         let (_, lost) = transmit::prepare(&mut port.session, &good, 6, 0).unwrap();
         port.submitted = 1;
-        link.poll(0).unwrap();
-        link.poll(4999).unwrap();
-        assert!(matches!(link.poll(5000), Err(PhyError::NotReady)));
+        link.poll().unwrap();
+        link.advance(4999).unwrap();
+        link.poll().unwrap();
+        link.advance(1).unwrap();
+        assert!(matches!(link.poll(), Err(PhyError::NotReady)));
         assert_eq!(link.ports[0].session.complete(lost, true), None);
         link.ports[0].firmware.boot().unwrap();
         link.open_sessions().unwrap();
@@ -341,6 +343,26 @@ fn lost_completion_expires_and_cannot_cross_a_new_session() {
     assert!(b.rx().unwrap().is_none());
     a.tx(&good, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}
+
+#[test]
+fn deferred_reply_observes_deadline_without_another_health_poll() {
+    let good = awdl_data();
+    for delay in [4999, 5000, 5001] {
+        let mut session = Session::new().unwrap();
+        session.start(&LOCAL, 0).unwrap();
+        let (_, request) = transmit::prepare(&mut session, &good, 6, 0).unwrap();
+        assert!(session.poll());
+        assert!(session.advance(delay));
+        assert_eq!(session.complete(request, true), (delay < 5000).then_some(0));
+        assert_eq!(session.poll(), delay < 5000);
+        session.stop();
+        session.start(&LOCAL, 1).unwrap();
+        let (_, fresh) = transmit::prepare(&mut session, &good, 6, 1).unwrap();
+        assert_eq!(fresh.header, request.header);
+        assert_eq!(session.complete(request, true), None);
+        assert_eq!(session.complete(fresh, true), Some(1));
+    }
 }
 
 #[test]
@@ -382,18 +404,45 @@ fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
 fn full_receiver_defers_the_watchdog_until_capacity_returns() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let good = awdl_data();
-    for _ in 0..=DEPTH {
+    for _ in 0..DEPTH + 2 {
         a.tx(&good, RATE).unwrap();
     }
+    // Free one slot. The first queued send completes and the second
+    // inherits a fresh deadline, but the receiver is full again.
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
     {
         let mut link = a.active().unwrap();
-        link.poll(0).unwrap();
-        link.poll(60000).unwrap();
+        assert_eq!(link.ports[0].tx.len(), 1);
+        assert_eq!(link.ports[1].rx.len(), DEPTH);
+        link.poll().unwrap();
+        link.advance(60000).unwrap();
+        link.poll().unwrap();
     }
     for _ in 0..=DEPTH {
         assert_eq!(b.rx().unwrap().unwrap().payload, good);
     }
-    a.active().unwrap().poll(60001).unwrap();
+    a.health_check().unwrap();
+}
+
+#[test]
+fn backpressure_does_not_pause_a_lost_reply_in_the_other_direction() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let mut frame = awdl_data();
+    for _ in 0..DEPTH {
+        a.tx(&frame, RATE).unwrap();
+    }
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[10..16].copy_from_slice(&PEER);
+    {
+        let mut link = b.active().unwrap();
+        let port = &mut link.ports[1];
+        transmit::prepare(&mut port.session, &frame, 6, 0).unwrap();
+        port.submitted = 1;
+        link.poll().unwrap();
+        link.advance(5000).unwrap();
+        assert!(matches!(link.poll(), Err(PhyError::NotReady)));
+    }
+    assert!(a.health_check().is_err() && b.rx().is_err());
 }
 
 #[test]

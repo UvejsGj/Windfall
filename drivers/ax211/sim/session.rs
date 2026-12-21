@@ -101,7 +101,13 @@ unsafe extern "C" {
         wire: *const u8,
         bytes: usize,
     ) -> u32;
-    fn WfSimService(state: *mut c_void, epoch: u64, out: *mut Event, budget: u32) -> u32;
+    fn WfSimService(
+        state: *mut c_void,
+        epoch: u64,
+        now_ms: u64,
+        out: *mut Event,
+        budget: u32,
+    ) -> u32;
     #[cfg(test)]
     fn WfSimPages(state: *mut c_void) -> u32;
     fn WfSimStop(state: *mut c_void);
@@ -112,6 +118,7 @@ unsafe extern "C" {
 pub(super) struct Session {
     pub(super) ptr: NonNull<c_void>,
     pub(super) epoch: u64,
+    active_ms: u64,
     first: u64,
     rx_taken: u64,
     rx_posted: u64,
@@ -132,6 +139,7 @@ impl Session {
         Ok(Self {
             ptr,
             epoch: 0,
+            active_ms: 0,
             first: 0,
             rx_taken: 0,
             rx_posted: 0,
@@ -293,6 +301,7 @@ impl Session {
                 let n = WfSimService(
                     self.ptr.as_ptr(),
                     self.epoch,
+                    self.active_ms,
                     self.ready.as_mut_ptr(),
                     BUDGET as u32,
                 ) as usize;
@@ -363,6 +372,7 @@ impl Session {
         self.received.clear();
         self.rx_taken = 0;
         self.rx_posted = 0;
+        self.active_ms = 0;
         self.epoch = 0;
     }
 
@@ -372,9 +382,17 @@ impl Session {
         self.clear_session();
     }
 
-    pub(super) fn poll(&mut self, now_ms: u64) -> bool {
+    pub(super) fn advance(&mut self, elapsed_ms: u64) -> bool {
+        let Some(now) = self.active_ms.checked_add(elapsed_ms) else {
+            return false;
+        };
+        self.active_ms = now;
+        true
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
         // SAFETY: the allocation remains live under the link mutex.
-        unsafe { WfSimPoll(self.ptr.as_ptr(), self.epoch, now_ms) == 1 }
+        unsafe { WfSimPoll(self.ptr.as_ptr(), self.epoch, self.active_ms) == 1 }
     }
 }
 

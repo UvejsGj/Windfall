@@ -389,6 +389,19 @@ WF_SERVICE_RESULT WfLifecycleService(WDFDEVICE device, WF_STREAM_WAKE wake, WF_D
 }
 
 _Use_decl_annotations_
+WF_SERVICE_RESULT WfLifecycleServiceAt(WDFDEVICE device, WF_STREAM_WAKE wake, WF_PACKET_ID nowMs,
+                                       WF_DELIVERY *out, unsigned budget, unsigned *written,
+                                       WF_STREAM_WAKE *next)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_SERVICE_RESULT result = WfLifeServiceAt(o->packetAccess ? &o->life : NULL, wake, nowMs,
+                                              out, budget, written, next);
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
 WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
                                  WF_PACKET_ID *resolved, WF_PACKET *packet)
 {

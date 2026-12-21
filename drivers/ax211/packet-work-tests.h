@@ -19,7 +19,7 @@ typedef struct {
     SRWLOCK lock;
     WF_PACKET_WORK pending;
     WF_LIFE *life;
-    unsigned calls, active, failed, last;
+    unsigned calls, active, failed, last, stale;
 } WF_POOL_FIXTURE;
 
 static VOID CALLBACK WorkPoolCallback(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work)
@@ -28,8 +28,13 @@ static VOID CALLBACK WorkPoolCallback(PTP_CALLBACK_INSTANCE instance, PVOID cont
     WF_POOL_FIXTURE *f = context;
     AcquireSRWLockExclusive(&f->lock);
     ++f->calls;
+    int stale = f->active && f->pending.queued != f->life->epoch;
     if (WfWorkRun(&f->pending, f->active ? f->life : NULL)) SubmitThreadpoolWork(work);
     unsigned visible = f->life->stream->visible;
+    if (stale) {
+        ++f->stale;
+        if (visible != f->last) f->failed = 1;
+    }
     if ((!f->active && visible) || visible < f->last || visible - f->last > WF_WORK_BUDGET)
         f->failed = 1;
     f->last = visible;

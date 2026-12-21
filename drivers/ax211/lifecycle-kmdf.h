@@ -40,6 +40,12 @@ WF_STREAM_RESULT WfLifecycleSubmitPage(WDFDEVICE device, const WF_STREAM_CONTEXT
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_SERVICE_RESULT WfLifecycleService(WDFDEVICE device, WF_STREAM_WAKE wake, WF_DELIVERY *out,
                                      unsigned budget, unsigned *written, WF_STREAM_WAKE *next);
+// For deferred delivery, supply the current monotonic poll clock, not the
+// timestamp of the original notification. Keep polling during quiet periods.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_SERVICE_RESULT WfLifecycleServiceAt(WDFDEVICE device, WF_STREAM_WAKE wake, WF_PACKET_ID nowMs,
+                                       WF_DELIVERY *out, unsigned budget, unsigned *written,
+                                       WF_STREAM_WAKE *next);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
                                  WF_PACKET_ID *resolved, WF_PACKET *packet);

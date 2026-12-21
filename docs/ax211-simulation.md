@@ -138,7 +138,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 29 Rust tests passed, including malformed sender and payload checks,
+All 31 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -153,23 +153,26 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite passed 409,343 checks in both the regular
+The C host suite passed 409,458 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
-The two SYS files exclude them. A health check polls for missing replies
-unless the simulator is deliberately holding completions for a full peer.
-Tests advance a virtual clock through a missing reply, then restart both
-sessions and reject the old completion before sending a fresh frame.
+The two SYS files exclude them. Health checks and deferred dispatch
+share a clock for each direction. Tests deliver a reply at 4,999, 5,000
+and 5,001 ms without an intervening poll. Only the first succeeds.
+A full receive queue pauses the clock for sends to that receiver.
+Tests hold it full for 60 simulated seconds, resume the queued transfer
+and separately verify that a lost reply in the reverse direction still
+expires. A restart rejects the old completion before accepting a fresh one.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 26.98 seconds and the longest round took
+The per-round timers totaled 26.43 seconds and the longest round took
 0.74 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
 
-The simulator also passed the stress run with the shared notification
+An earlier build passed the stress run with the shared notification
 stream, request matching, staged sends and receive refills enabled. Each
 round included a 200,001-byte companion file. Both hashes matched after
 each return. The timer includes test data generation and local processing.
