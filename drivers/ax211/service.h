@@ -24,7 +24,7 @@ static inline WF_SERVICE_RESULT WfLifeWake(WF_LIFE *l, WF_PACKET_ID epoch, WF_ST
     if (!wake) return WfServiceInvalid;
     memset(wake, 0, sizeof(*wake));
     if (!WfStreamCurrent(l, epoch)) return WfServiceClosed;
-    if (!l->stream->count) return WfServiceIdle;
+    if (!l->stream->visible) return WfServiceIdle;
     wake->epoch = epoch;
     wake->cursor = l->stream->consumed;
     return WfServiceMore;
@@ -45,7 +45,7 @@ static inline WF_SERVICE_RESULT WfLifeService(WF_LIFE *l, WF_STREAM_WAKE wake, W
     WF_SERVICE_RESULT state = WfLifeWake(l, wake.epoch, next);
     if (state != WfServiceMore) return state;
     if (wake.cursor != next->cursor) return WfServiceStale;
-    while (*written < budget && l->stream->count) {
+    while (*written < budget && l->stream->visible) {
         WF_DELIVERY *entry = &out[*written];
         entry->kind = WfLifeNext(l, wake.epoch, &entry->resolved, &entry->packet);
         if (entry->kind == WfStreamClosed) break;

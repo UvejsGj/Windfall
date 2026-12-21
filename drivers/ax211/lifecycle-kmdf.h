@@ -2,7 +2,7 @@
 // DeviceAdd supplies immutable kernel-owned firmware for the device lifetime.
 // No file path, user pointer, IOCTL, radio interface or automatic restart.
 #pragma once
-#include "service.h"
+#include "capture.h"
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
                            size_t bytes, WDFDEVICE *device);
@@ -16,6 +16,16 @@ WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleEnqueue(WDFDEVICE device, const WF_STREAM_CONTEXT *origin,
                                     const unsigned char *wire, size_t bytes);
+// Frozen software inputs only. None of these functions are ISR callbacks.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_STREAM_RESULT WfLifecycleCapture(WDFDEVICE device, const WF_CAPTURE_OWNER *owner,
+                                    const WF_STREAM_CONTEXT *origins, unsigned records,
+                                    const unsigned char *wire, size_t bytes);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_CAPTURE_NOTICE WfLifecycleSignal(WDFDEVICE device, WF_CAPTURE_HEAD head, int fatal);
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_SERVICE_RESULT WfLifecyclePublish(WDFDEVICE device, WF_PACKET_ID epoch, unsigned budget,
+                                     unsigned *more, WF_STREAM_WAKE *wake);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleSubmitPage(WDFDEVICE device, const WF_STREAM_CONTEXT *origins,
                                        unsigned records, const unsigned char *wire, size_t bytes,

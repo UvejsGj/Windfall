@@ -36,17 +36,48 @@ static inline unsigned WfStreamAlign(unsigned offset)
     return (offset + WF_STREAM_ALIGN - 1u) & ~(WF_STREAM_ALIGN - 1u);
 }
 
+// Software tag and address are deterministic offsets into a simulated pool.
+// A caller must keep the full epoch and serial alongside the short tag.
+static inline WF_CAPTURE_OWNER WfCaptureOwner(WF_PACKET_ID epoch, WF_PACKET_ID serial)
+{
+    WF_CAPTURE_OWNER owner = {0};
+    owner.epoch = epoch;
+    owner.serial = serial;
+    owner.td = WfRxTransfer((unsigned)(serial % WF_CAPTURE_DEPTH));
+    owner.cd[4] = owner.td.bytes[0];
+    return owner;
+}
+
+static inline int WfCaptureMatches(const WF_CAPTURE_OWNER *owner, WF_PACKET_ID epoch, WF_PACKET_ID serial)
+{
+    WF_CAPTURE_OWNER expected = WfCaptureOwner(epoch, serial);
+    return owner->epoch == epoch && owner->serial == serial &&
+           !memcmp(&owner->td, &expected.td, sizeof(expected.td)) &&
+           !memcmp(owner->cd, expected.cd, sizeof(expected.cd));
+}
+
 // Validate before publishing anything, including valid prefixes. Input must
 // be stable and disjoint from the stream until the call returns.
 static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT *origins,
                                             unsigned records, const unsigned char *wire, size_t bytes,
-                                            int pack)
+                                            int pack, const WF_CAPTURE_OWNER *capture)
 {
     if (!origins || !records || records > WF_PAGE_RECORDS || !wire ||
         bytes < WF_FW_PREFIX || bytes > WF_RX_COPY_BYTES) return WfStreamInvalid;
     WF_PACKET_ID epoch = origins[0].epoch;
     if (!WfStreamCurrent(l, epoch)) return WfStreamClosed;
     WF_STREAM *s = l->stream;
+    WF_CAPTURE_RING *ring = &s->capture;
+    // Direct submissions must never make an unsignalled suffix visible.
+    if (!capture && ring->taken != ring->submitted) return WfStreamFull;
+    if (capture) {
+        if (capture->epoch != epoch || capture->serial != ring->submitted) return WfStreamIgnored;
+        if (ring->submitted == ~0ULL || !WfCaptureMatches(capture, epoch, ring->submitted)) {
+            WfLifeDrain(l);
+            return WfStreamClosed;
+        }
+        if (ring->submitted - ring->taken >= WF_CAPTURE_DEPTH) return WfStreamFull;
+    }
     unsigned offset = 0;
     WF_RECORD_KIND kind = WfRecordUnknown;
     for (unsigned i = 0; i < records; ++i) {
@@ -96,19 +127,28 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
     }
     if (!base) ++s->pages;
     s->count += records;
+    if (capture) {
+        WF_CAPTURE_ENTRY *entry = &ring->entries[ring->submitted % WF_CAPTURE_DEPTH];
+        entry->owner = *capture;
+        entry->records = records;
+        entry->end = s->consumed + s->count;
+        ++ring->submitted;
+    } else {
+        s->visible = s->count;
+    }
     return WfStreamCurrent(l, epoch) ? WfStreamQueued : WfStreamClosed;
 }
 
 static inline WF_STREAM_RESULT WfLifeSubmitPage(WF_LIFE *l, const WF_STREAM_CONTEXT *origins,
                                                unsigned records, const unsigned char *wire, size_t bytes)
 {
-    return WfStreamAdmit(l, origins, records, wire, bytes, 0);
+    return WfStreamAdmit(l, origins, records, wire, bytes, 0, NULL);
 }
 
 static inline WF_STREAM_RESULT WfLifeEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
                                             const unsigned char *wire, size_t bytes)
 {
-    return WfStreamAdmit(l, origin, 1, wire, bytes, 1);
+    return WfStreamAdmit(l, origin, 1, wire, bytes, 1, NULL);
 }
 
 static inline WF_STREAM_RESULT WfStreamDispatch(WF_LIFE *l, const WF_STREAM_ITEM *item,
@@ -161,7 +201,7 @@ static inline WF_STREAM_RESULT WfLifeNext(WF_LIFE *l, WF_PACKET_ID epoch,
     if (!out || !resolved) return WfStreamInvalid;
     if (!WfStreamCurrent(l, epoch)) return WfStreamClosed;
     WF_STREAM *s = l->stream;
-    if (!s->count) return WfStreamEmpty;
+    if (!s->visible) return WfStreamEmpty;
     WF_STREAM_ITEM *item = &s->items[s->head];
     if (!s->pages || item->offset >= WF_RX_COPY_BYTES ||
         item->length > WF_RX_COPY_BYTES - item->offset) {
@@ -183,5 +223,6 @@ static inline WF_STREAM_RESULT WfLifeNext(WF_LIFE *l, WF_PACKET_ID epoch,
     memset(item, 0, sizeof(*item));
     s->head = (s->head + 1) % WF_STREAM_DEPTH;
     --s->count;
+    --s->visible;
     return result;
 }

@@ -131,7 +131,9 @@ window, unrelated records and sleep with frames awaiting delivery.
 The simulator also packs incoming records into [shared pages](ax211.md#packed-pages-and-deferred-delivery).
 A 40-frame test reads across the 16-result boundary and interrupts the
 second burst. No prefetched or unread frames survive a restart.
-The C host suite passed 353,198 checks in both the regular
+Every record goes through [simulated completion interrupts](ax211.md#replaying-completion-interrupts)
+before it can reach the protocol engine.
+The C host suite passed 395,589 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies
@@ -141,8 +143,8 @@ sessions and reject the old completion before sending a fresh frame.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 26.33 seconds and the longest round took
-0.69 seconds. The separate 10, 50 and 100 MiB
+The per-round timers totaled 27.01 seconds and the longest round took
+0.68 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
@@ -154,9 +156,9 @@ each return. The timer includes test data generation and local processing.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 13.55 s |
-| 500 MiB | 69.29 s |
-| 1 GiB | 137.89 s |
+| 100 MiB | 15.94 s |
+| 500 MiB | 69.30 s |
+| 1 GiB | 143.80 s |
 
 ### Receive decoder verification on Windows x64
 

@@ -247,6 +247,7 @@ static int FirmwareTests(const unsigned char *pci)
 #include "notification-tests.h"
 #include "stream-tests.h"
 #include "service-tests.h"
+#include "capture-tests.h"
 #include "recovery-tests.h"
 
 static int LinkTests(void)
@@ -333,6 +334,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(NotificationTests() == 0);
     CHECK(StreamTests() == 0);
     CHECK(ServiceTests() == 0);
+    CHECK(CaptureTests() == 0);
     CHECK(SnapshotTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
     CHECK(ControllerTests(pci) == 0);

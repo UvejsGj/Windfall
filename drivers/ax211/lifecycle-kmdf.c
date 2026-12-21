@@ -248,6 +248,41 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 }
 
 _Use_decl_annotations_
+WF_STREAM_RESULT WfLifecycleCapture(WDFDEVICE device, const WF_CAPTURE_OWNER *owner,
+                                    const WF_STREAM_CONTEXT *origins, unsigned records,
+                                    const unsigned char *wire, size_t bytes)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_STREAM_RESULT result = WfLifeCapture(o->packetAccess ? &o->life : NULL, owner,
+                                           origins, records, wire, bytes);
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
+WF_CAPTURE_NOTICE WfLifecycleSignal(WDFDEVICE device, WF_CAPTURE_HEAD head, int fatal)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_CAPTURE_NOTICE result = WfLifeSignal(o->packetAccess ? &o->life : NULL, head, fatal);
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
+WF_SERVICE_RESULT WfLifecyclePublish(WDFDEVICE device, WF_PACKET_ID epoch, unsigned budget,
+                                     unsigned *more, WF_STREAM_WAKE *wake)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    WF_SERVICE_RESULT result = WfLifePublish(o->packetAccess ? &o->life : NULL, epoch,
+                                            budget, more, wake);
+    WdfWaitLockRelease(o->packetLock);
+    return result;
+}
+
+_Use_decl_annotations_
 WF_STREAM_RESULT WfLifecycleSubmitPage(WDFDEVICE device, const WF_STREAM_CONTEXT *origins,
                                        unsigned records, const unsigned char *wire, size_t bytes,
                                        WF_STREAM_WAKE *wake)
@@ -259,7 +294,7 @@ WF_STREAM_RESULT WfLifecycleSubmitPage(WDFDEVICE device, const WF_STREAM_CONTEXT
     WF_LIFE *l = o->packetAccess ? &o->life : NULL;
     WF_STREAM_RESULT result = WfLifeSubmitPage(l, origins, records, wire, bytes);
     if ((result == WfStreamQueued || result == WfStreamFull) &&
-        WfLifeWake(l, origins[0].epoch, wake) != WfServiceMore)
+        WfLifeWake(l, origins[0].epoch, wake) == WfServiceClosed)
         result = WfStreamClosed;
     WdfWaitLockRelease(o->packetLock);
     return result;

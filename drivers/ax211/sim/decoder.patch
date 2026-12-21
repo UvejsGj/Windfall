@@ -22,7 +22,7 @@ diff --git a/crates/app/build.rs b/crates/app/build.rs
 @@ -4,3 +4,12 @@
  fn main() {
 +    let path = "src/bin/sim";
-+    for name in ["packet-host.c", "packet.h", "probe.h", "transmit.h", "queue.h", "tx-ring.h", "rx-ring.h", "packet-life.h", "stream.h", "service.h"] {
++    for name in ["packet-host.c", "packet.h", "probe.h", "transmit.h", "queue.h", "tx-ring.h", "rx-ring.h", "packet-life.h", "stream.h", "service.h", "capture.h"] {
 +        println!("cargo:rerun-if-changed={path}/{name}");
 +    }
 +    cc::Build::new()

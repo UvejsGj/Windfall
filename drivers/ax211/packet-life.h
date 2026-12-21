@@ -19,9 +19,31 @@ typedef struct {
     unsigned offset, length, last;
 } WF_STREAM_ITEM;
 
+// Private completion descriptors for CPU snapshots. The 16 pending
+// copies are independent of receive tickets consumed by decoded MPDUs.
+#define WF_CAPTURE_DEPTH 16u
+#define WF_CAPTURE_SLOTS 4096u
 typedef struct {
-    unsigned head, count, pageHead, pages;
+    WF_PACKET_ID epoch, serial;
+    WF_RX_POST td;
+    unsigned char cd[32];
+} WF_CAPTURE_OWNER;
+
+typedef struct {
+    WF_CAPTURE_OWNER owner;
+    WF_PACKET_ID end;
+    unsigned records;
+} WF_CAPTURE_ENTRY;
+
+typedef struct {
+    WF_PACKET_ID taken, signalled, submitted;
+    WF_CAPTURE_ENTRY entries[WF_CAPTURE_DEPTH];
+} WF_CAPTURE_RING;
+
+typedef struct {
+    unsigned head, count, visible, pageHead, pages;
     WF_PACKET_ID consumed;
+    WF_CAPTURE_RING capture;
     WF_STREAM_ITEM items[WF_STREAM_DEPTH];
     // A separate cursor prevents reuse of a partially consumed page
     // when the metadata ring wraps. At worst each item owns one page.

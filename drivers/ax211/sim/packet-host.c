@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <stdlib.h>
-#include "service.h"
+#include "capture.h"
 
 // The Rust firmware model checks startup first. These callbacks only model
 // transitions, without opening any device or running the KMDF backend.
@@ -43,10 +43,31 @@ WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], WF_QUEUE_PLAN 
 _Static_assert(sizeof(WF_STREAM_CONTEXT) == 64 && offsetof(WF_STREAM_CONTEXT, cd) == 24 &&
                offsetof(WF_STREAM_CONTEXT, phyAccepted) == 56, "Check Rust origin layout");
 
+// The producer injects a completion interrupt for each full burst. A
+// consumer also flushes a partial burst before reading the stream.
+static WF_SERVICE_RESULT SimFlush(WF_LIFE *l, WF_PACKET_ID epoch, WF_STREAM_WAKE *wake)
+{
+    WF_CAPTURE_HEAD head = WfCaptureHead(epoch, l->stream->capture.submitted);
+    if (WfLifeSignal(l, head, 0) == WfNoticeClosed) return WfServiceClosed;
+    unsigned more;
+    WF_SERVICE_RESULT result;
+    do {
+        result = WfLifePublish(l, epoch, 8, &more, wake);
+    } while (more);
+    return result;
+}
+
 unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
                       const unsigned char *wire, size_t bytes)
 {
-    return (unsigned)WfLifeEnqueue(l, origin, wire, bytes);
+    WF_CAPTURE_RING *ring = &l->stream->capture;
+    WF_CAPTURE_OWNER owner = WfCaptureOwner(origin->epoch, ring->submitted);
+    WF_STREAM_RESULT result = WfLifeCapture(l, &owner, origin, 1, wire, bytes);
+    if (result == WfStreamQueued && ring->submitted - ring->taken == WF_CAPTURE_DEPTH) {
+        WF_STREAM_WAKE wake;
+        if (SimFlush(l, origin->epoch, &wake) != WfServiceMore) return WfStreamClosed;
+    }
+    return (unsigned)result;
 }
 
 int WfSimPoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
@@ -98,7 +119,7 @@ unsigned WfSimService(WF_LIFE *l, WF_PACKET_ID epoch, WF_DELIVERY *out, unsigned
 {
     WF_STREAM_WAKE wake, next;
     unsigned written = 0;
-    if (WfLifeWake(l, epoch, &wake) == WfServiceMore)
+    if (SimFlush(l, epoch, &wake) == WfServiceMore)
         WfLifeService(l, wake, out, budget, &written, &next);
     return written;
 }
