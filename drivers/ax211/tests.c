@@ -249,6 +249,7 @@ static int FirmwareTests(const unsigned char *pci)
 #include "service-tests.h"
 #include "capture-tests.h"
 #include "channel-tests.h"
+#include "station-tests.h"
 #include "recovery-tests.h"
 
 static int LinkTests(void)
@@ -337,6 +338,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(ServiceTests() == 0);
     CHECK(CaptureTests() == 0);
     CHECK(ChannelTests() == 0);
+    CHECK(StationTests() == 0);
     CHECK(SnapshotTests(pci) == 0);
     CHECK(StartupTests(pci) == 0);
     CHECK(ControllerTests(pci) == 0);

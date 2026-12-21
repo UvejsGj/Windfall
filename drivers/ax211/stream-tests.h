@@ -18,7 +18,7 @@ static int StreamTests(void)
     l->rx = &testRx;
     l->stream = &testStream;
     WF_QUEUE_PLAN plan;
-    WF_PACKET_ID epoch = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    WF_PACKET_ID epoch = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     CHECK(epoch == 1);
     WF_STREAM_CONTEXT control = {epoch, ~0ULL, ~0ULL, {0}, 1, 0};
     WF_STREAM_CONTEXT tx = {epoch, 0, ~0ULL, {0}, 0, 0};
@@ -59,6 +59,7 @@ static int StreamTests(void)
     }
 
     // Unrelated headers, crossed ownership and duplicates consume no credits.
+    TestDirection(wire, 1);
     CHECK(WfLifeEnqueue(l, &tx, wire, bytes) == WfStreamQueued);
     CHECK(WfLifeEnqueue(l, &rx, done, 56) == WfStreamQueued);
     CHECK(WfLifeEnqueue(l, &control, unknown, 8) == WfStreamQueued);
@@ -82,7 +83,9 @@ static int StreamTests(void)
 
     // Fill and wrap the FIFO repeatedly. The final slot is reserved for control.
     for (unsigned round = 0; round < 4; ++round) {
+        TestDirection(wire, 0);
         CHECK(WfLifeTx(l, epoch, wire + 72, bytes - 72, 6, &issued, &command) == WfPacketData);
+        TestDirection(wire, 1);
         done[6] = done[50] = (unsigned char)issued;
         done[52] = (unsigned char)(issued + 1);
         done[48] = 0x82;
@@ -111,13 +114,13 @@ static int StreamTests(void)
     CHECK(WfLifeEnqueue(l, &control, unknown, 8) == WfStreamQueued);
     CHECK(WfLifeNext(l, epoch, &resolved, &out) == WfStreamClosed && !out.length);
     CHECK(!memcmp(&testStream, &empty, sizeof(empty)) && !l->queue.phase);
-    epoch = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    epoch = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     CHECK(WfLifeEnqueue(l, &control, ack, 16) == WfStreamClosed);
     control.epoch = epoch;
     ack[6] = (unsigned char)epoch;
     CHECK(WfLifeEnqueue(l, &control, ack, 16) == WfStreamQueued);
     CHECK(WfLifeNext(l, epoch, &resolved, &out) == WfStreamClosed);
-    epoch = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    epoch = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     control.epoch = epoch;
     CHECK(WfLifeEnqueue(l, &control, unknown, 8) == WfStreamQueued);
     CHECK(WfLifePoll(l, epoch, 0) && !WfLifePoll(l, epoch, 5000));

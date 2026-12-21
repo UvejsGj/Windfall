@@ -34,10 +34,17 @@ _Static_assert(sizeof(WF_QUEUE_PLAN) == 76 && offsetof(WF_QUEUE_PLAN, request) =
                offsetof(WF_QUEUE_PLAN, add) == 40,
                "Check Rust queue plan layout");
 
-WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], WF_QUEUE_PLAN *plan)
+WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], const unsigned char peer[6],
+                       const unsigned char station[WF_STATION_V1_BYTES], WF_QUEUE_PLAN *plan)
 {
     if (!WfLifeEnter(l) || !WfLifeIdentify(l)) return 0;
-    return WfLifeOpenPackets(l, sender, 6, 20, plan);
+    WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, peer, 6, 20, plan);
+    return epoch && WfLifeBindStation(l, epoch, station, WF_STATION_V1_BYTES, plan) ? epoch : 0;
+}
+
+int WfSimRevoke(WF_LIFE *l, WF_PACKET_ID epoch)
+{
+    return WfLifeRevokeChannel(l, epoch);
 }
 
 _Static_assert(sizeof(WF_STREAM_CONTEXT) == 64 && offsetof(WF_STREAM_CONTEXT, cd) == 24 &&

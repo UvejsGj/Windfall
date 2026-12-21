@@ -33,6 +33,7 @@ public sealed class T2uTransport : IAirDropTransport
     private long _id;
     private bool _started;
     private Task? _pump;
+    private TaskCompletionSource? _withdrawal;
     private AwdlLink _link = null!;
     private volatile ServiceAssembler _assembler = null!;
 
@@ -124,6 +125,21 @@ public sealed class T2uTransport : IAirDropTransport
         finally { _send.Release(); }
     }
 
+    // The isolated AX211 checker can withdraw the synthetic channel once.
+    // Never send this operation to a physical radio or an interop peer.
+    internal async Task RevokeSimulatedChannelAsync(CancellationToken ct)
+    {
+        if (_mode != "--simulate" || _pump is null || RadioStopped)
+            throw new InvalidOperationException("Expected a running loopback simulator.");
+        var ack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _withdrawal, ack, null) is not null)
+            throw new InvalidOperationException("Channel withdrawal already requested.");
+        await WriteAsync(new { op = "revoke-channel" }, ct);
+        await Task.WhenAny(ack.Task, _pump).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        if (!ack.Task.IsCompletedSuccessfully)
+            throw new IOException("Simulator stopped without confirming channel withdrawal.");
+    }
+
     private async Task PumpAsync()
     {
         var ct = _stop.Token;
@@ -134,6 +150,8 @@ public sealed class T2uTransport : IAirDropTransport
             {
                 var e = await NextAsync(ct);
                 string? kind = e.GetProperty("event").GetString();
+                if (kind == "channel-revoked" && _mode == "--simulate" &&
+                    Volatile.Read(ref _withdrawal)?.TrySetResult() == true) continue;
                 if (kind == "synced")
                 {
                     RefreshBrowse();

@@ -12,6 +12,17 @@ public sealed class WindowsAwdlTests
         [IPAddress.Parse("fe80::12:34ff:fe56:7890")]);
     private static readonly AirDropServiceRecord Service = new("Windfall-test", 8770, AirDropReceiverFlags.SupportsDvZip);
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task Withdrawal_cannot_start_a_radio_or_target_a_non_loopback_transport(bool simulate, bool interop)
+    {
+        await using var transport = new T2uTransport("unused-test-helper.exe", simulate, interop);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.RevokeSimulatedChannelAsync(default));
+        Assert.False(transport.RadioStopped);
+    }
+
     [Fact]
     public void Radio_failure_messages_distinguish_capacity_from_timeouts_and_ignore_unknown_codes()
     {

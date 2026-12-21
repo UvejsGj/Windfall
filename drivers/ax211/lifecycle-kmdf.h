@@ -12,7 +12,11 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
 // call. The epoch is scoped to this device lifetime. No live queue access.
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6],
+                                    const unsigned char peer[6],
                                     unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan);
+_IRQL_requires_(PASSIVE_LEVEL)
+int WfLifecycleBindStation(WDFDEVICE device, WF_PACKET_ID epoch, const unsigned char *body,
+                           size_t bytes, const WF_QUEUE_PLAN *plan);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_STREAM_RESULT WfLifecycleEnqueue(WDFDEVICE device, const WF_STREAM_CONTEXT *origin,
                                     const unsigned char *wire, size_t bytes);

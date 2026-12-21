@@ -17,7 +17,7 @@ static int NotificationTests(void)
     WF_QUEUE_PLAN plan;
     // An assignment for epoch 1 with a non-default initial position.
     unsigned char ack[17] = {12,0,0,0,0x17,5,1,0, 13,0,0,0,0xff,0xff};
-    WF_PACKET_ID epoch = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    WF_PACKET_ID epoch = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     CHECK(epoch == 1 && !memcmp(ack + 4, plan.request, 4));
     CHECK(!WfLifeConfigure(l, epoch, 1, NULL, 16));
     for (size_t n = 0; n < 16; ++n) CHECK(!WfLifeConfigure(l, epoch, 1, ack, n));
@@ -43,11 +43,11 @@ static int NotificationTests(void)
     // The short request index repeats after 256 opens. Time out each
     // intervening request without resetting the owner's session counter.
     for (unsigned i = 2; i <= 256; ++i) {
-        CHECK(WfLifeOpenPackets(l, lifeSender, 6, 20, &plan) == i);
+        CHECK(TestBeginPackets(l, lifeSender, 6, 20, &plan) == i);
         CHECK(plan.request[2] == (unsigned char)i);
         CHECK(WfLifePoll(l, i, 0) && !WfLifePoll(l, i, 5000));
     }
-    epoch = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    epoch = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     CHECK(epoch == 257 && !memcmp(ack + 4, plan.request, 4));
     CHECK(!WfLifeConfigure(l, 1, 1, ack, 16));
     CHECK(WfLifeConfigure(l, epoch, 1, ack, 16));

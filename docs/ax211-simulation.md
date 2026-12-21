@@ -33,6 +33,8 @@ if ($LASTEXITCODE) { throw 'Test harness build failed' }
 $test = 'tests/Windfall.UsbCheck/bin/Release/net8.0/Windfall.UsbCheck.dll'
 dotnet $test --ax211 $sim --rounds 10
 if ($LASTEXITCODE) { throw 'Repeated transfers failed' }
+dotnet $test --ax211 $sim --revoke
+if ($LASTEXITCODE) { throw 'Channel withdrawal failed' }
 dotnet $test --ax211 $sim --large
 if ($LASTEXITCODE) { throw 'Large transfers failed' }
 ```
@@ -41,6 +43,16 @@ For a longer run with at least 6 GiB of free temporary space, use
 `dotnet $test --ax211 $sim --stress`. The test creates random data in
 temporary directories. The simulated peer accepts only inside the isolated
 test harness. The Windows app's normal consent behavior is unchanged.
+
+The [withdrawal check](../tests/Windfall.UsbCheck/ChannelWithdrawal.cs)
+pauses an accepted two-file upload after the sender writes 1 MiB.
+It verifies the first staged member and waits for the second to open.
+Only the loopback simulator accepts the withdrawal command. It calls
+the C channel stop function for the original session, clears both
+directions and acknowledges the stop. A pipe error alone cannot pass
+the test. The sender must report failure and the inbox must be empty.
+A new process then discovers the peer and obtains consent again.
+Both original filenames and SHA-256 digests must match on that attempt.
 
 ## What runs
 
@@ -122,7 +134,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 27 Rust tests passed, including malformed sender and payload checks,
+All 28 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -133,7 +145,7 @@ A 40-frame test reads across the 16-result boundary and interrupts the
 second burst. No prefetched or unread frames survive a restart.
 Every record goes through [simulated completion interrupts](ax211.md#replaying-completion-interrupts)
 before it can reach the protocol engine.
-The C host suite passed 396,975 checks in both the regular
+The C host suite passed 397,280 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. A health check polls for missing replies
@@ -143,8 +155,8 @@ sessions and reject the old completion before sending a fresh frame.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 27.01 seconds and the longest round took
-0.68 seconds. The separate 10, 50 and 100 MiB
+The per-round timers totaled 26.94 seconds and the longest round took
+0.65 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.

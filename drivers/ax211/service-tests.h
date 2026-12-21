@@ -100,6 +100,7 @@ static int ServiceTests(void)
         done[52] = (unsigned char)(pos + 1);
         done[53] = (unsigned char)((pos + 1) >> 8);
         memcpy(page, wire, bytes);
+        TestDirection(page, 1);
         memcpy(page + end, done, 56);
         CHECK(WfLifeSubmitPage(l, origins, 2, page, end + 56) == WfStreamQueued);
         memset(page, 0, sizeof(page));

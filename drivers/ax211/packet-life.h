@@ -16,7 +16,7 @@ typedef struct {
 typedef struct {
     WF_STREAM_CONTEXT origin;
     WF_PACKET_ID issuedTx, issuedRx;
-    unsigned offset, length, last;
+    unsigned offset, length, last, bound;
 } WF_STREAM_ITEM;
 
 // Private completion descriptors for CPU snapshots. The 16 pending
@@ -82,7 +82,9 @@ typedef struct {
     WF_TX_RING *tx;
     WF_RX_RING *rx;
     WF_STREAM *stream;
-    unsigned char sender[6];
+    unsigned char sender[6], peer[6];
+    WF_PACKET_ID stationEpoch;
+    unsigned stationQueue;
 } WF_LIFE;
 
 static inline void WfLifeDrain(WF_LIFE *l)
@@ -93,6 +95,9 @@ static inline void WfLifeDrain(WF_LIFE *l)
     memset(&l->queue, 0, sizeof(l->queue));
     l->pending = 0;
     memset(l->sender, 0, sizeof(l->sender));
+    memset(l->peer, 0, sizeof(l->peer));
+    l->stationEpoch = 0;
+    l->stationQueue = 0;
     // Never rewind epoch or nextTx across a restart of this owner.
 }
 
@@ -185,6 +190,7 @@ static inline int WfLifePacketReady(WF_LIFE *l)
 }
 
 static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sender[6],
+                                             const unsigned char peer[6],
                                              unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan)
 {
     static const unsigned char zero[6] = {0};
@@ -192,8 +198,10 @@ static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sen
     memset(plan, 0, sizeof(*plan));
     if (!WfLifePacketReady(l) || !l->tx || !l->rx || l->queue.phase != WfQueueOff || l->epoch == ~0ULL ||
         !sender || (sender[0] & 1u) || !memcmp(sender, zero, 6) ||
+        !peer || (peer[0] & 1u) || !memcmp(peer, zero, 6) || !memcmp(peer, sender, 6) ||
         !WfQueuePlan(channel, widthMHz, plan)) return 0;
     memcpy(l->sender, sender, 6);
+    memcpy(l->peer, peer, 6);
     ++l->epoch;
     l->queue.phase = WfQueueOpening;
     l->queue.requestIndex = (unsigned char)l->epoch;
@@ -202,6 +210,19 @@ static inline WF_PACKET_ID WfLifeOpenPackets(WF_LIFE *l, const unsigned char sen
     if (WfLifePacketReady(l)) return l->epoch;
     memset(plan, 0, sizeof(*plan));
     return 0;
+}
+
+static inline int WfLifeBindStation(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *body,
+                                    size_t bytes, const WF_QUEUE_PLAN *plan)
+{
+    if (!WfLifePacketReady(l) || !epoch || l->epoch != epoch ||
+        l->queue.phase != WfQueueOpening || l->stationEpoch) return 0;
+    if (!WfStationMatches(l->peer, body, bytes, plan, l->queue.requestIndex)) {
+        WfLifeDrain(l);
+        return 0;
+    }
+    l->stationEpoch = epoch;
+    return WfLifePacketReady(l);
 }
 
 static inline int WfLifeConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int phyAccepted,
@@ -213,10 +234,12 @@ static inline int WfLifeConfigure(WF_LIFE *l, WF_PACKET_ID epoch, int phyAccepte
     if (!WfFwRecord(reply, bytes) || bytes != WF_FW_PREFIX + 8 ||
         reply[4] != 0x17 || reply[5] != 5 || reply[6] != l->queue.requestIndex || reply[7])
         return 0;
-    if (phyAccepted != 1 || !WfQueueAccept(&l->queue, reply + WF_FW_PREFIX, bytes - WF_FW_PREFIX)) {
+    if (l->stationEpoch != epoch || phyAccepted != 1 ||
+        !WfQueueAccept(&l->queue, reply + WF_FW_PREFIX, bytes - WF_FW_PREFIX)) {
         WfLifeDrain(l);
         return 0;
     }
+    l->stationQueue = l->queue.id;
     l->queue.waiting = 0;
     return WfLifePacketReady(l);
 }
@@ -247,7 +270,11 @@ static inline int WfLifePoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
 
 static inline int WfLifeCurrent(WF_LIFE *l, WF_PACKET_ID epoch)
 {
-    return WfLifePacketReady(l) && l->queue.phase == WfQueueReady && epoch && epoch == l->epoch;
+    if (!WfLifePacketReady(l) || l->queue.phase != WfQueueReady || !epoch || epoch != l->epoch)
+        return 0;
+    if (l->stationEpoch == epoch && l->stationQueue && l->stationQueue == l->queue.id) return 1;
+    WfLifeDrain(l);
+    return 0;
 }
 
 static inline WF_PACKET_KIND WfLifeTx(WF_LIFE *l, WF_PACKET_ID epoch,
@@ -262,6 +289,12 @@ static inline WF_PACKET_KIND WfLifeTx(WF_LIFE *l, WF_PACKET_ID epoch,
     unsigned pos = WfQueuePosition(&l->queue, l->nextTx);
     WF_PACKET_KIND kind = WfPrepareAwdlTx(frame, length, l->sender, channel, pos & 255u, plan);
     if (kind == WfPacketData || kind == WfPacketAction) {
+        // Multicast discovery still shares the simulated link. Unicast
+        // traffic belongs only to the peer selected before queue setup.
+        if (!(frame[4] & 1u) && memcmp(frame + 4, l->peer, 6)) {
+            memset(plan, 0, sizeof(*plan));
+            return WfPacketFiltered;
+        }
         plan->bytes[3] = (unsigned char)l->queue.id;
         if (!WfTxStage(l->tx, &l->queue, l->nextTx, plan) || !WfLifeCurrent(l, epoch)) {
             WfLifeDrain(l);
@@ -338,6 +371,14 @@ static inline WF_PACKET_KIND WfLifeRx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_
         WfLifeDrain(l);
         memset(out, 0, sizeof(*out));
         return WfPacketClosed;
+    }
+    if ((kind == WfPacketData || kind == WfPacketAction) &&
+        (memcmp(out->payload + 10, l->peer, 6) ||
+         (!(out->payload[4] & 1u) && memcmp(out->payload + 4, l->sender, 6)))) {
+        // A valid completion already returned the receive credit. Discard
+        // unrelated traffic without closing the session or exposing bytes.
+        memset(out, 0, sizeof(*out));
+        return WfPacketFiltered;
     }
     return kind;
 }

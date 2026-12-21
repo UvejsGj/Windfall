@@ -204,7 +204,7 @@ fn engine_frames_survive_c_decoder_padding_fcs_and_clock_wrap() {
 fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let good = awdl_data();
-    for (offset, bit) in [(1, 0x40), (16, 1), (24, 1)] {
+    for (offset, bit) in [(1, 0x40), (4, 4), (10, 2), (16, 1), (24, 1)] {
         // Simulate damage in transit, after the TX command was checked.
         let mut damaged = good.clone();
         damaged[offset] ^= bit;
@@ -218,7 +218,7 @@ fn receiver_does_not_bypass_filters_or_replay_a_rejected_frame() {
     a.tx(&good, RATE).unwrap();
     assert_eq!(b.rx().unwrap().unwrap().payload, good);
     assert!(b.rx().unwrap().is_none());
-    assert_eq!(b.active().unwrap().ports[1].filtered, 3);
+    assert_eq!(b.active().unwrap().ports[1].filtered, 5);
 }
 
 #[test]
@@ -397,9 +397,35 @@ fn full_receiver_defers_the_watchdog_until_capacity_returns() {
 }
 
 #[test]
+fn withdrawal_cancels_full_queues_and_cannot_follow_a_restart() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let revoke = a.withdrawal().unwrap();
+    let good = awdl_data();
+    for _ in 0..=DEPTH {
+        a.tx(&good, RATE).unwrap();
+    }
+    revoke.revoke().unwrap();
+    assert!(a.health_check().is_err() && b.rx().is_err());
+    {
+        let mut link = a.link.lock().unwrap();
+        assert_eq!(link.ports[0].cancelled, 1);
+        for port in &link.ports {
+            assert!(port.tx.is_empty() && port.rx.is_empty());
+            assert_eq!(port.session.pending(), (0, 0));
+        }
+        link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+    }
+    assert!(revoke.revoke().is_err());
+    assert!(b.rx().unwrap().is_none());
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}
+
+#[test]
 fn invalid_transmit_never_claims_a_slot_or_reaches_the_peer() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
-    for (offset, bit) in [(1, 0x40), (10, 2), (16, 1), (24, 1), (44, 1)] {
+    for (offset, bit) in [(1, 0x40), (4, 4), (10, 2), (16, 1), (24, 1), (44, 1)] {
         let mut invalid = awdl_data();
         invalid[offset] ^= bit;
         assert!(matches!(

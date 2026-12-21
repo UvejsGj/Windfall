@@ -89,7 +89,7 @@ index b9c8d95..bab1043 100644
          cfg.ble_wakeup = false;
          cfg.ble_advertising = false;
          cfg.ask_mode = AskMode::AutoAccept;
-@@ -309,60 +279,21 @@ impl Interop {
+@@ -309,60 +279,22 @@ impl Interop {
  }
 
  fn run() -> Result<(), String> {
@@ -125,6 +125,7 @@ index b9c8d95..bab1043 100644
 -        }
 -        (radio, events)
 +    let (a, b) = SimRadio::pair()?;
++    let withdrawal = a.withdrawal()?;
 +    let (radio, events) = launch(Box::new(a), LOCAL, folder.path())?;
 +    let mut interop = if mode == "--interop" {
 +        Some(Interop::start(b, folder.path())?)
@@ -162,3 +163,15 @@ index b9c8d95..bab1043 100644
      };
      emit(
          json!({"event":"ready","protocol":2,"address":radio.link_local().to_string(),"mode":mode}),
+@@ -391,6 +323,11 @@
+                 Err(mpsc::TryRecvError::Disconnected) => break 'main,
+             };
+             match cmd["op"].as_str() {
++                Some("revoke-channel") if mode == "--simulate" => {
++                    withdrawal.revoke()?;
++                    emit(json!({"event":"channel-revoked"}));
++                    break 'main;
++                }
+                 Some("advertise") => {
+                     let name = cmd["name"]
+                         .as_str()

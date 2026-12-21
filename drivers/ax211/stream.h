@@ -129,6 +129,7 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
         // A delayed record may never match a request made after its arrival.
         item->issuedTx = l->nextTx;
         item->issuedRx = l->rx->next;
+        item->bound = l->stationEpoch == epoch;
         item->length = (WfDword(wire + offset) & 0x3fffu) + 4u;
         item->offset = base + offset;
         item->last = i + 1 == records;
@@ -170,7 +171,7 @@ static inline WF_STREAM_RESULT WfStreamDispatch(WF_LIFE *l, const WF_STREAM_ITEM
     if (o->epoch != l->epoch || !WfFwRecord(p, n)) return WfStreamIgnored;
     switch (WfStreamClass(p)) {
     case WfRecordQueue:
-        if (o->rxTicket != ~0ULL || o->generation != ~0ULL || o->phyAccepted > 1)
+        if (!item->bound || o->rxTicket != ~0ULL || o->generation != ~0ULL || o->phyAccepted > 1)
             return WfStreamIgnored;
         return WfLifeConfigure(l, o->epoch, (int)o->phyAccepted, p, n) ?
                WfStreamConfigured : WfStreamIgnored;

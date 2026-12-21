@@ -163,11 +163,27 @@ static WF_TX_RESULT TestComplete(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID ti
     return result;
 }
 
+static const unsigned char lifePeer[6] = {2,0,0,0,0,0};
+static const unsigned char testStation[96] = {3,0,0,0, 2,0,0,0, 2,0,0,0,0,0,0,0, 2};
+
+static void TestDirection(unsigned char *wire, int incoming)
+{
+    memcpy(wire + 76, incoming ? lifeSender : lifePeer, 6);
+    memcpy(wire + 82, incoming ? lifePeer : lifeSender, 6);
+}
+
+static WF_PACKET_ID TestBeginPackets(WF_LIFE *l, const unsigned char *sender,
+                                     unsigned channel, unsigned width, WF_QUEUE_PLAN *plan)
+{
+    WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, lifePeer, channel, width, plan);
+    return epoch && WfLifeBindStation(l, epoch, testStation, sizeof(testStation), plan) ? epoch : 0;
+}
+
 static WF_PACKET_ID TestOpen(WF_LIFE *l, const unsigned char *sender)
 {
     const unsigned char reply[8] = {7,0,0,0,0xf0,0xff};
     WF_QUEUE_PLAN plan;
-    WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, 6, 20, &plan);
+    WF_PACKET_ID epoch = TestBeginPackets(l, sender, 6, 20, &plan);
     return epoch && TestConfigure(l, epoch, 1, reply, sizeof(reply)) ? epoch : 0;
 }
 
@@ -217,6 +233,7 @@ static int LifeTraffic(LIFE_TEST *s)
     CHECK(!plan.span[0] && ticket == ~0ULL);
     CHECK(WfLifePostRx(l, epoch, &token, &post) == WfPacketPosted && !token);
     cd[4] = post.bytes[0];
+    TestDirection(wire, 1);
     CHECK(WfLifeRx(l, epoch, token, cd, 32, wire, bytes, &rx) == WfPacketData);
     CHECK(rx.length == len && !memcmp(rx.payload, mac, len));
     CHECK(WfLifePostRx(l, epoch, &token, &post) == WfPacketPosted && token == 1);
@@ -236,6 +253,7 @@ static int LifeTraffic(LIFE_TEST *s)
         CHECK(WfLifeRx(l, epoch, token, cd, 32, wire, bytes, &rx) == WfPacketClosed && !rx.length);
         CHECK(!l->pending && !l->queue.phase && s->lost);
     } else if (s->scenario == LifeTxLost) {
+        TestDirection(wire, 0);
         s->loseAfter = 2;
         CHECK(WfLifeTx(l, epoch, mac, len, 6, &ticket, &plan) == WfPacketClosed);
         CHECK(!plan.span[0] && ticket == ~0ULL && l->nextTx == first + WF_PACKET_WINDOW);

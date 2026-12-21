@@ -31,12 +31,12 @@ static int QueueTests(void)
     l->rx = &testRx;
     unsigned char reply[8] = {9,0,0,0,0xff,0xff};
     for (unsigned ch = 0; ch < 256; ++ch) {
-        CHECK(!WfLifeOpenPackets(l, lifeSender, ch, 40, &plan));
-        if (ch != 6) CHECK(!WfLifeOpenPackets(l, lifeSender, ch, 20, &plan));
+        CHECK(!TestBeginPackets(l, lifeSender, ch, 40, &plan));
+        if (ch != 6) CHECK(!TestBeginPackets(l, lifeSender, ch, 20, &plan));
         CHECK(!l->epoch && !l->queue.phase);
     }
     for (unsigned i = 0; i < 18; ++i) {
-        WF_PACKET_ID id = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+        WF_PACKET_ID id = TestBeginPackets(l, lifeSender, 6, 20, &plan);
         CHECK(id && !WfLifeCurrent(l, id));
         CHECK(!TestConfigure(l, id - 1, 1, reply, 8));
         CHECK(l->queue.phase == WfQueueOpening);
@@ -52,10 +52,10 @@ static int QueueTests(void)
         }
         CHECK(!l->queue.phase && !TestConfigure(l, id, 1, reply, 8));
     }
-    WF_PACKET_ID id = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    WF_PACKET_ID id = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     const WF_QUEUE_PLAN expected = {{0,0,0,0,1,0,0,0,6,0,0,0,1},
                                     {0x17,5,(unsigned char)id,0,36,0,0,3},
-                                    {0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,4}};
+                                    {0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,4}};
     CHECK(!memcmp(&plan, &expected, sizeof(plan)));
     CHECK(TestConfigure(l, id, 1, reply, 8) && WfLifeCurrent(l, id));
     CHECK(!TestConfigure(l, id, 1, reply, 8));
@@ -117,7 +117,7 @@ static int QueueTests(void)
     CHECK(TestComplete(l, id, 65536, status, 48) == WfTxRejected && !l->queue.phase);
     CHECK(!memcmp(l->tx, &empty, sizeof(empty)));
     s.lost = 0;
-    id = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    id = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     CHECK(TestConfigure(l, id, 1, reply, 8));
     CHECK(WfLifeTx(l, id, wire + 72, bytes - 72, 6, &ticket, &tx) == WfPacketData);
     l->tx->counts[127][1] ^= 1;
@@ -131,6 +131,7 @@ static int QueueTests(void)
     WF_RX_POST post;
     WF_PACKET packet;
     unsigned char cd[32] = {0};
+    TestDirection(wire, 1);
     for (unsigned round = 0; round < 33; ++round) {
         unsigned base = round * WF_PACKET_WINDOW;
         for (unsigned slot = 0; slot < WF_PACKET_WINDOW; ++slot) {
@@ -153,6 +154,7 @@ static int QueueTests(void)
     }
     // Rejected payloads release exactly one page. A bad completion, ownership
     // mismatch or unexpected firmware restart closes the whole session.
+    TestDirection(wire, 0);
     CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketPosted);
     cd[4] = 1;
     CHECK(WfLifeRx(l, id, ticket, cd, 32, wire, 4097, &packet) == WfPacketInvalid);
@@ -178,7 +180,7 @@ static int QueueTests(void)
     l->rx->next = ~0ULL;
     CHECK(WfLifePostRx(l, id, &ticket, &post) == WfPacketClosed && !l->queue.phase);
     // No configuration reply. A late response cannot open a replacement.
-    id = WfLifeOpenPackets(l, lifeSender, 6, 20, &plan);
+    id = TestBeginPackets(l, lifeSender, 6, 20, &plan);
     CHECK(WfLifePoll(l, id, 12) && WfLifePoll(l, id, 5011));
     CHECK(!WfLifePoll(l, id, 5012) && !l->queue.phase);
     CHECK(!TestConfigure(l, id, 1, reply, 8));

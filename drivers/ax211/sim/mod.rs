@@ -198,7 +198,36 @@ pub struct SimRadio {
     raw: bool,
 }
 
+// A simulation control handle is valid only for the session that issued
+// it. It cannot keep the link alive or affect a new session after restart.
+pub struct Withdrawal {
+    link: std::sync::Weak<Mutex<Link>>,
+    side: usize,
+    epoch: u64,
+}
+
+impl Withdrawal {
+    pub fn revoke(&self) -> Result<(), String> {
+        let link = self.link.upgrade().ok_or("Simulated link dropped")?;
+        let mut link = link.lock().map_err(|_| "Simulated link unavailable")?;
+        if !link.ports[self.side].session.revoke(self.epoch) {
+            return Err("Stale AX211 channel withdrawal".into());
+        }
+        link.stop(self.side);
+        Ok(())
+    }
+}
+
 impl SimRadio {
+    pub fn withdrawal(&self) -> Result<Withdrawal, String> {
+        let link = self.active().map_err(|_| "Simulated link unavailable")?;
+        Ok(Withdrawal {
+            link: Arc::downgrade(&self.link),
+            side: self.side,
+            epoch: link.ports[self.side].session.epoch,
+        })
+    }
+
     pub fn pair() -> Result<(Self, Self), String> {
         let mut link = Link {
             ports: [Port::new()?, Port::new()?],

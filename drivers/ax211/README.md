@@ -36,6 +36,11 @@ pausing halfway through a batch keeps the remaining packets in order.
 We also tested delayed and repeated signals from the simulated card.
 Windfall waits for the right signal before releasing each batch.
 
+The simulator now checks that packets belong to the selected device.
+We stopped a two-file transfer while the second file was being saved.
+Windfall removed both unfinished copies. A new transfer asked for
+permission again and both files matched the originals.
+
 If a reply goes missing, a timeout clears both queues.
 Windfall leaves the choice to retry with the sender. This still runs
 entirely in memory.

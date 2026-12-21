@@ -78,7 +78,14 @@ pub(super) struct TxRequest {
 
 unsafe extern "C" {
     fn WfSimCreate() -> *mut c_void;
-    fn WfSimBoot(state: *mut c_void, sender: *const u8, plan: *mut u8) -> u64;
+    fn WfSimBoot(
+        state: *mut c_void,
+        sender: *const u8,
+        peer: *const u8,
+        station: *const u8,
+        plan: *mut u8,
+    ) -> u64;
+    fn WfSimRevoke(state: *mut c_void, epoch: u64) -> i32;
     fn WfSimEnqueue(
         state: *mut c_void,
         origin: *const Origin,
@@ -122,9 +129,30 @@ impl Session {
 
     pub(super) fn start(&mut self, sender: &[u8; 6], first: u64) -> Result<(), String> {
         let mut plan = [0u8; 76];
-        // SAFETY: the shim copies the six bytes and fills a disjoint 76-byte plan.
-        let epoch = unsafe { WfSimBoot(self.ptr.as_ptr(), sender.as_ptr(), plan.as_mut_ptr()) };
+        let peer = match *sender {
+            super::LOCAL => super::PEER,
+            super::PEER => super::LOCAL,
+            _ => return Err("Unknown simulated AX211 endpoint".into()),
+        };
+        // An explicit v1 fixture. The actual API 89 image omits this version.
+        let mut station = [0u8; 96];
+        station[0] = 3;
+        station[4] = 2;
+        station[8..14].copy_from_slice(&peer);
+        station[16..22].copy_from_slice(&peer);
+        // SAFETY: two six-byte addresses, one 96-byte fixture and a disjoint
+        // 76-byte output. The C shim retains none of these pointers.
+        let epoch = unsafe {
+            WfSimBoot(
+                self.ptr.as_ptr(),
+                sender.as_ptr(),
+                peer.as_ptr(),
+                station.as_ptr(),
+                plan.as_mut_ptr(),
+            )
+        };
         if epoch == 0 {
+            self.stop();
             return Err("AX211 packet session refused".into());
         }
         let mut expected = [0u8; 76];
@@ -132,7 +160,7 @@ impl Session {
         expected[8] = 6;
         expected[12] = 1; // 2.4 GHz
         expected[32..40].copy_from_slice(&[0x17, 5, epoch as u8, 0, 36, 0, 0, 3]);
-        expected[44] = 1; // station mask
+        expected[44] = 1 << 3; // station mask, independent of link ID
         expected[56] = (super::DEPTH.ilog2() - 3) as u8;
         let mut reply = [0u8; 16];
         reply[0] = 12;
@@ -254,6 +282,17 @@ impl Session {
             }
         }
         None
+    }
+
+    pub(super) fn revoke(&mut self, epoch: u64) -> bool {
+        // SAFETY: the link mutex owns this live session until stop returns.
+        if unsafe { WfSimRevoke(self.ptr.as_ptr(), epoch) } != 1 {
+            return false;
+        }
+        self.ready.clear();
+        self.received.clear();
+        self.epoch = 0;
+        true
     }
 
     pub(super) fn stop(&mut self) {

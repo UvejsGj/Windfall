@@ -203,14 +203,26 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
 
 _Use_decl_annotations_
 WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6],
+                                    const unsigned char peer[6],
                                     unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan)
 {
     WF_OWNER *o = WfOwner(device);
     WdfWaitLockAcquire(o->packetLock, NULL);
-    WF_PACKET_ID epoch = WfLifeOpenPackets(o->packetAccess ? &o->life : NULL, sender,
+    WF_PACKET_ID epoch = WfLifeOpenPackets(o->packetAccess ? &o->life : NULL, sender, peer,
                                           channel, widthMHz, plan);
     WdfWaitLockRelease(o->packetLock);
     return epoch;
+}
+
+_Use_decl_annotations_
+int WfLifecycleBindStation(WDFDEVICE device, WF_PACKET_ID epoch, const unsigned char *body,
+                           size_t bytes, const WF_QUEUE_PLAN *plan)
+{
+    WF_OWNER *o = WfOwner(device);
+    WdfWaitLockAcquire(o->packetLock, NULL);
+    int bound = WfLifeBindStation(o->packetAccess ? &o->life : NULL, epoch, body, bytes, plan);
+    WdfWaitLockRelease(o->packetLock);
+    return bound;
 }
 
 _Use_decl_annotations_

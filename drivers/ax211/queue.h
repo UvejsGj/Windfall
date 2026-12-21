@@ -1,10 +1,13 @@
-// Offline API 89 channel and scheduler fixtures. There is
-// deliberately no station provisioning, command submission or DMA address.
+// Offline API 89 channel and scheduler fixtures. No hardware command
+// submission, physical station provisioning or DMA address.
 #pragma once
 #include "transmit.h"
 
 #define WF_PACKET_WINDOW 128u
 #define WF_TX_RESPONSE_BYTES 48u
+#define WF_STATION_V1_BYTES 96u
+#define WF_SIM_STATION 3u
+#define WF_SIM_LINK 2u
 typedef unsigned long long WF_PACKET_ID;
 typedef enum { WfQueueOff, WfQueueOpening, WfQueueReady } WF_QUEUE_PHASE;
 typedef enum { WfTxRejected, WfTxSent, WfTxDropped } WF_TX_RESULT;
@@ -40,10 +43,31 @@ static inline int WfQueuePlan(unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN
     plan->request[1] = 5;
     plan->request[4] = sizeof(plan->add);
     plan->request[7] = 3;
-    // Single synthetic station 0, TID 0, ADD. 2^(4+3) = 128 entries.
+    // Distinct identifiers make a station/link swap observable.
+    // Single synthetic station 3, TID 0, ADD. 2^(4+3) = 128 entries.
     // The two 64-bit address fields remain empty, even in kernel builds.
-    plan->add[4] = 1;
+    plan->add[4] = 1u << WF_SIM_STATION;
     plan->add[16] = 4;
+    return 1;
+}
+
+// A single unassociated test peer on one simulated link. The v1 body
+// is supplied by the simulator, never inferred from a firmware default.
+// Require both addresses, type PEER (0), and zeroed optional fields.
+static inline int WfStationMatches(const unsigned char peer[6], const unsigned char *body,
+                                   size_t bytes, const WF_QUEUE_PLAN *plan, unsigned char index)
+{
+    WF_QUEUE_PLAN expected;
+    if (!peer || !body || bytes != WF_STATION_V1_BYTES || !plan ||
+        !WfQueuePlan(6, 20, &expected)) return 0;
+    expected.request[2] = index;
+    if (memcmp(plan, &expected, sizeof(expected)) ||
+        WfDword(body) != WF_SIM_STATION || WfDword(body + 4) != WF_SIM_LINK ||
+        WfDword(plan->add + 4) != (1u << WF_SIM_STATION) ||
+        memcmp(body + 8, peer, 6) || body[14] || body[15] || memcmp(body + 16, peer, 6))
+        return 0;
+    for (unsigned i = 22; i < WF_STATION_V1_BYTES; ++i)
+        if (body[i]) return 0;
     return 1;
 }
 
