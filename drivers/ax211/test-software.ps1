@@ -1,0 +1,195 @@
+#requires -Version 7.2
+# Offline Windows qualification. This command has no hardware or install mode.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$WdkRoot,
+    [Parameter(Mandatory)][string]$RadioSource,
+    [Parameter(Mandatory)][string]$Output,
+    [string]$FirmwareFixture,
+    [string]$PnvmFixture,
+    [ValidateRange(1,50)][int]$Rounds = 10,
+    [switch]$Stress
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
+if ([bool]$FirmwareFixture -ne [bool]$PnvmFixture) { throw 'Provide both fixtures or neither.' }
+$repo = (Get-Item -LiteralPath "$PSScriptRoot/../..").FullName
+$wdk = (Get-Item -LiteralPath $WdkRoot).FullName
+$radio = (Get-Item -LiteralPath $RadioSource).FullName
+$run = [IO.Path]::GetFullPath($Output, $PWD.Path)
+foreach ($source in $repo, $wdk, $radio) {
+    if ($run.StartsWith($source.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Choose an output directory outside the source trees.'
+    }
+}
+if (Test-Path -LiteralPath $run) { throw 'Choose a fresh output directory. Existing results are never reused.' }
+$fixtureArgs = @{}
+if ($FirmwareFixture) {
+    $fixtureArgs.FirmwareFixture = (Get-Item -LiteralPath $FirmwareFixture).FullName
+    $pnvm = (Get-Item -LiteralPath $PnvmFixture).FullName
+}
+$target = if ($env:CARGO_TARGET_DIR) {
+    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $PWD.Path)
+} else {
+    Join-Path $run 'target'
+}
+$run = (New-Item -ItemType Directory -Path $run).FullName
+$results = [ordered]@{
+    schema = 1
+    scope = 'AX211 software simulation'
+    status = 'running'
+    fixtures = [bool]$FirmwareFixture
+    stress = [bool]$Stress
+    rounds = $Rounds
+    startedUtc = [DateTime]::UtcNow.ToString('o')
+    stages = [ordered]@{}
+    counts = [ordered]@{}
+    transfers = [ordered]@{}
+    sha256 = [ordered]@{}
+}
+function Save-SoftwareReport {
+    $json = $results | ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText("$run/report.tmp", $json)
+    [IO.File]::Move("$run/report.tmp", "$run/report.json", $true)
+}
+function Invoke-SoftwareStep([string]$StepName, [scriptblock]$Check) {
+    $stage = [ordered]@{ status = 'running'; elapsedMs = 0 }
+    $results.stages[$StepName] = $stage
+    Save-SoftwareReport
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $log = "$run/$StepName.log"
+    try {
+        & $Check *> $log
+        $stage.status = 'passed'
+        Write-Output "PASS $StepName"
+    } catch {
+        $stage.status = 'failed'
+        throw "Failed $StepName. See $log. $($_.Exception.Message)"
+    } finally {
+        $stage.elapsedMs = $timer.ElapsedMilliseconds
+        Save-SoftwareReport
+    }
+}
+function Assert-SoftwareLog([string]$Name, [string]$Pattern, [int]$Expected = 1) {
+    $found = @(Select-String -LiteralPath "$run/$Name.log" -Pattern $Pattern)
+    if ($found.Count -ne $Expected) {
+        throw "Missing or unexpected test results in $Name.log. Expected $Expected, found $($found.Count)."
+    }
+    return $found[0].Matches[0]
+}
+function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expected) {
+    Invoke-SoftwareStep $Name {
+        & dotnet $test --ax211 $sim @Flags
+        if ($LASTEXITCODE) { throw "Simulator returned $LASTEXITCODE." }
+    }
+    Invoke-SoftwareStep "$Name-evidence" {
+        if ($Expected) {
+            $parameters = @{}
+            if ($Name -eq 'repeated') { $parameters.Rounds = $Expected }
+            $measurements = @(& "$PSScriptRoot/read-transfer-log.ps1" -Log "$run/$Name.log" -Mode $Name @parameters)
+            if ($measurements.Count -ne $Expected) { throw "Incomplete $Name run." }
+            $results.transfers[$Name] = $measurements
+            $results.counts[$Name] = $Expected
+        } else {
+            $null = Assert-SoftwareLog $Name '^PASS: Confirmed channel withdrawal during upload\. No files retained\.$'
+            $null = Assert-SoftwareLog $Name '^PASS: Fresh discovery and consent\. Both original names and hashes matched\.$'
+        }
+    }
+}
+$previousTarget = $env:CARGO_TARGET_DIR
+$previousOffline = $env:CARGO_NET_OFFLINE
+Push-Location -LiteralPath $repo
+try {
+    $env:CARGO_TARGET_DIR = $target
+    $env:CARGO_NET_OFFLINE = 'true'
+    $base = "$run/baseline"
+    $full = "$run/full"
+    Invoke-SoftwareStep 'baseline' {
+        & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $base -BuildReceiveDriver
+    }
+    Invoke-SoftwareStep 'libraries' {
+        & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $full -BuildReceiveDriver -BuildLifecycleLibrary -BuildControllerLibrary -SanitizeHostTests @fixtureArgs
+    }
+    Invoke-SoftwareStep 'driver-boundaries' {
+        $normal = Assert-SoftwareLog 'baseline' '^PASS: (\d+) host checks,'
+        $results.counts.generated = [int]$normal.Groups[1].Value
+        $checked = @(Select-String -LiteralPath "$run/libraries.log" -Pattern '^PASS: (\d+) host checks,')
+        if ($checked.Count -ne 2 -or $checked[0].Line -ne $checked[1].Line) {
+            throw 'Expected equal regular and sanitized host results.'
+        }
+        $results.counts.sanitized = [int]$checked[1].Matches[0].Groups[1].Value
+        if ($results.counts.generated -le 0 -or
+            ($FirmwareFixture -and $results.counts.sanitized -le $results.counts.generated) -or
+            (!$FirmwareFixture -and $results.counts.sanitized -ne $results.counts.generated)) {
+            throw 'Unexpected host check count for the selected fixture mode.'
+        }
+        $null = Assert-SoftwareLog 'libraries' '^PASS: AddressSanitizer host tests'
+        $null = Assert-SoftwareLog 'libraries' '^PASS: Inf2Cat /nocat'
+        foreach ($file in 'WindfallAx211.sys','WindfallAx211.inf','receive-lab/WindfallAx211Rx.sys') {
+            $hash = (Get-FileHash -LiteralPath "$full/$file").Hash
+            if ((Get-FileHash -LiteralPath "$base/$file").Hash -ne $hash) {
+                throw "The separate library build changed $file."
+            }
+            $results.sha256[$file] = $hash
+        }
+        foreach ($dir in $base,$full) {
+            $packages = @(Get-ChildItem -LiteralPath $dir -File -Recurse | Where-Object Extension -In '.inf','.sys','.cat','.cab')
+            if ($packages.Count -ne 3) { throw 'Unexpected driver packaging output.' }
+        }
+        foreach ($part in 'Lifecycle','Controller','Physical','Startup') {
+            $lib = "Windfall$part.lib"
+            $results.sha256[$lib] = (Get-FileHash -LiteralPath "$full/$part/$lib").Hash
+        }
+    }
+    if ($FirmwareFixture) {
+        Invoke-SoftwareStep 'pinned-pair' {
+            & "$PSScriptRoot/test-pair.ps1" -Checker "$full/WindfallAx211Check.exe" -Firmware $fixtureArgs.FirmwareFixture -Pnvm $pnvm
+        }
+        Invoke-SoftwareStep 'pair-evidence' {
+            $pair = Assert-SoftwareLog 'pinned-pair' '^PASS: ([1-9]\d*) offline checker cases\.'
+            $results.counts.pair = [int]$pair.Groups[1].Value
+        }
+    }
+    Invoke-SoftwareStep 'simulator' {
+        & "$PSScriptRoot/build-sim.ps1" -RadioSource $radio -Stage "$run/radio"
+    }
+    $sim = "$run/windfall-sim.exe"
+    Invoke-SoftwareStep 'simulator-evidence' {
+        $rust = Assert-SoftwareLog 'simulator' 'test result: ok\. ([1-9]\d*) passed; 0 failed; 0 ignored;'
+        $results.counts.rust = [int]$rust.Groups[1].Value
+        Copy-Item -LiteralPath "$target/release/windfall-sim.exe" -Destination $sim
+        $results.sha256.simulator = (Get-FileHash -LiteralPath $sim).Hash
+    }
+    foreach ($project in 'Protocol','App') {
+        Invoke-SoftwareStep $project {
+            & dotnet test "tests/Windfall.$project.Tests" -c Release --no-restore -m:1 -nr:false -p:UseSharedCompilation=false --disable-build-servers --results-directory "$run/results" --logger "trx;LogFileName=$project.trx"
+            if ($LASTEXITCODE) { throw "Test process returned $LASTEXITCODE." }
+            [xml]$trx = Get-Content -LiteralPath "$run/results/$project.trx" -Raw
+            $counts = $trx.TestRun.ResultSummary.Counters
+            if ([int]$counts.passed -lt 1 -or [int]$counts.passed -ne [int]$counts.total) {
+                throw 'Not all test cases passed.'
+            }
+            $results.counts[$project] = [int]$counts.passed
+        }
+    }
+    $test = "$run/harness/Windfall.UsbCheck.dll"
+    Invoke-SoftwareStep 'harness' {
+        & dotnet build tests/Windfall.UsbCheck -c Release --no-restore -o "$run/harness" -p:UseSharedCompilation=false --disable-build-servers
+        if ($LASTEXITCODE) { throw "Build returned $LASTEXITCODE." }
+        $results.sha256.harness = (Get-FileHash -LiteralPath $test).Hash
+    }
+    Invoke-SimulatedTransfers 'withdrawal' @('--revoke') 0
+    Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds
+    Invoke-SimulatedTransfers 'large' @('--large') 3
+    if ($Stress) { Invoke-SimulatedTransfers 'stress' @('--stress') 3 }
+    $results.status = 'passed'
+} finally {
+    Pop-Location
+    $env:CARGO_TARGET_DIR = $previousTarget
+    $env:CARGO_NET_OFFLINE = $previousOffline
+    if ($results.status -ne 'passed') { $results.status = 'failed' }
+    $results.finishedUtc = [DateTime]::UtcNow.ToString('o')
+    Save-SoftwareReport
+    Write-Output "Software report saved to $run/report.json"
+}

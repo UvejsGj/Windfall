@@ -92,6 +92,8 @@ or loads firmware. You don't need these files for the normal PC check.
 The [channel checker](../../docs/ax211.md#offline-station-and-channel-checks)
 also works with saved test data. It cannot change your Wi-Fi settings.
 See the [development notes](../../docs/ax211.md) for commands and results.
+Developers can [run the complete software checks](../../docs/ax211.md#run-the-complete-offline-suite)
+without connecting an iPhone or changing the PC's Wi-Fi driver.
 
 **Keep the manufacturer's driver installed.** The research driver
 has no Microsoft signature. Replacing

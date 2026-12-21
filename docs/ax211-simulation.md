@@ -7,6 +7,10 @@ It uses the real Windfall protocol and AWDL code with two radios in memory.
 It cannot determine whether an AX211 can transmit AWDL frames or keep an
 internet connection active during AirDrop.
 
+The [complete offline suite](ax211.md#run-the-complete-offline-suite)
+also checks both driver builds and writes a JSON report. For just the
+simulator, use the steps below.
+
 ## Reproduce the test
 
 Use Windows x64, PowerShell 7.2 or later, Git, .NET 8, the Windows SDK,
@@ -166,15 +170,15 @@ cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
 
 The simulator also passed the stress run with the shared notification
-stream, request matching and timeout checks enabled. Each
+stream, request matching, staged sends and receive refills enabled. Each
 round included a 200,001-byte companion file. Both hashes matched after
 each return. The timer includes test data generation and local processing.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 13.49 s |
-| 500 MiB | 80.89 s |
-| 1 GiB | 160.91 s |
+| 100 MiB | 13.61 s |
+| 500 MiB | 70.97 s |
+| 1 GiB | 156.45 s |
 
 ### Receive decoder verification on Windows x64
 
