@@ -78,6 +78,32 @@ pub(super) struct TxRequest {
     pub next: u16,
 }
 
+// Fixed inputs to the in-memory pair. No live regulatory data or grant.
+#[repr(C)]
+#[derive(Clone)]
+pub(super) struct ChannelFixture {
+    pub nvm: [u8; 468],
+    pub mcc: [u8; 44],
+}
+
+const _: () =
+    assert!(size_of::<ChannelFixture>() == 512 && std::mem::offset_of!(ChannelFixture, mcc) == 468);
+
+impl ChannelFixture {
+    pub fn channel_6() -> Self {
+        let mut nvm = [0; 468];
+        let mut mcc = [0; 44];
+        for offset in [8, 12, 16, 20] {
+            nvm[offset] = 1;
+        }
+        nvm[24] = 6;
+        mcc[16] = 6;
+        nvm[48..52].copy_from_slice(&265u32.to_le_bytes());
+        mcc[40..44].copy_from_slice(&265u32.to_le_bytes());
+        Self { nvm, mcc }
+    }
+}
+
 unsafe extern "C" {
     fn WfSimCreate() -> *mut c_void;
     fn WfSimBoot(
@@ -85,9 +111,10 @@ unsafe extern "C" {
         sender: *const u8,
         peer: *const u8,
         station: *const u8,
+        channel: *const ChannelFixture,
         plan: *mut u8,
     ) -> u64;
-    fn WfSimRevoke(state: *mut c_void, epoch: u64) -> i32;
+    fn WfSimRefreshChannel(state: *mut c_void, epoch: u64, channel: *const ChannelFixture) -> i32;
     fn WfSimRefill(
         state: *mut c_void,
         epoch: u64,
@@ -150,7 +177,17 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn start(&mut self, sender: &[u8; 6], first: u64) -> Result<(), String> {
+        self.start_with_channel(sender, first, &ChannelFixture::channel_6())
+    }
+
+    pub(super) fn start_with_channel(
+        &mut self,
+        sender: &[u8; 6],
+        first: u64,
+        channel: &ChannelFixture,
+    ) -> Result<(), String> {
         let mut plan = [0u8; 76];
         let peer = match *sender {
             super::LOCAL => super::PEER,
@@ -163,14 +200,15 @@ impl Session {
         station[4] = 2;
         station[8..14].copy_from_slice(&peer);
         station[16..22].copy_from_slice(&peer);
-        // SAFETY: two six-byte addresses, one 96-byte fixture and a disjoint
-        // 76-byte output. The C shim retains none of these pointers.
+        // SAFETY: two six-byte addresses, 96-byte station, 512-byte channel
+        // fixture and disjoint 76-byte output. No pointers are retained.
         let epoch = unsafe {
             WfSimBoot(
                 self.ptr.as_ptr(),
                 sender.as_ptr(),
                 peer.as_ptr(),
                 station.as_ptr(),
+                channel,
                 plan.as_mut_ptr(),
             )
         };
@@ -360,13 +398,17 @@ impl Session {
         None
     }
 
-    pub(super) fn revoke(&mut self, epoch: u64) -> bool {
-        // SAFETY: the link mutex owns this live session until stop returns.
-        if unsafe { WfSimRevoke(self.ptr.as_ptr(), epoch) } != 1 {
-            return false;
+    pub(super) fn refresh_channel(&mut self, epoch: u64, channel: &ChannelFixture) -> Option<bool> {
+        // SAFETY: the caller owns the live session and the C shim copies
+        // no references to the temporary fixture.
+        match unsafe { WfSimRefreshChannel(self.ptr.as_ptr(), epoch, channel) } {
+            1 => Some(true),
+            -1 => {
+                self.clear_session();
+                Some(false)
+            }
+            _ => None,
         }
-        self.clear_session();
-        true
     }
 
     fn clear_session(&mut self) {

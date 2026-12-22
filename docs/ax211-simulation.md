@@ -125,6 +125,14 @@ declines. No test resends an interrupted upload automatically.
   within ten virtual ticks. Stale completions cannot start a new generation.
   Failed boots require a reset. The events and timings are test inputs.
   No Intel code executes and no real calibration profile is selected.
+- Both endpoints supply the same synthetic [channel 6 reports](ax211.md#offline-station-and-channel-checks)
+  before opening a queue. The [host shim](../drivers/ax211/sim/packet-host.c)
+  checks the two reply bodies with the offline decoder and requires
+  an exact match to the 512-byte fixture. A failure at either end clears
+  both sessions, including any receive pages posted by the first endpoint.
+  A changed report during operation withdraws the channel. An old report
+  cannot close a new session or restore one that was withdrawn. These
+  inputs cannot establish permission to use any physical channel.
 - The [radio backend](../drivers/ax211/sim/mod.rs) implements the existing
   `RadioPhy` interface. Each end has 128 transmit slots and 128 receive
   slots for frames of up to 2,346 bytes. A full transmit queue returns
@@ -189,12 +197,14 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 35 Rust tests passed, including malformed sender and payload checks,
+All 37 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
 position repeat. Other tests cover two-way traffic with a full receive
 window, unrelated records and sleep with frames awaiting delivery.
+Startup tests change 14 byte positions independently on each endpoint.
+The refresh test checks queued traffic before and after withdrawal.
 The simulator also packs incoming records into [shared pages](ax211.md#packed-pages-and-deferred-delivery).
 A 40-frame test reads across the 16-result boundary and interrupts the
 second burst. No prefetched or unread frames survive a restart.

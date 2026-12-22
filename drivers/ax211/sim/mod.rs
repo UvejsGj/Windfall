@@ -13,7 +13,7 @@ use firmware::Firmware;
 use radio_phy::{
     ChannelWidth, PhyError, RadioCapabilities, RadioPhy, RxFrame, TxRate, validate_channel_width,
 };
-use session::{Session, TxRequest};
+use session::{ChannelFixture, Session, TxRequest};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -137,10 +137,31 @@ impl Link {
     }
 
     fn open_sessions(&mut self) -> Result<(), String> {
+        self.open_channels([ChannelFixture::channel_6(), ChannelFixture::channel_6()])
+    }
+
+    fn open_channels(&mut self, channels: [ChannelFixture; 2]) -> Result<(), String> {
+        if self
+            .ports
+            .iter()
+            .any(|p| !p.firmware.ready() || p.session.epoch != 0)
+        {
+            return Err("Expected two idle simulated endpoints".into());
+        }
         self.reply_timeout = Arc::default();
         self.sampled_ms = self.started.elapsed().as_millis() as u64;
-        for (port, sender) in self.ports.iter_mut().zip([LOCAL, PEER]) {
-            port.session.start(&sender, port.submitted)?;
+        for (side, sender) in [LOCAL, PEER].into_iter().enumerate() {
+            let port = &mut self.ports[side];
+            if let Err(error) =
+                port.session
+                    .start_with_channel(&sender, port.submitted, &channels[side])
+            {
+                // Both endpoints must boot again, even if the first already
+                // has a configured queue and posted receive pages.
+                self.stop(side);
+                self.ports[1 - side].firmware.stop();
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -290,13 +311,28 @@ impl SimulationControl {
     }
 
     pub fn revoke(&self) -> Result<(), String> {
+        let mut inactive = ChannelFixture::channel_6();
+        inactive.mcc[40] &= !8;
+        if self.refresh_channel(&inactive)? {
+            return Err("Inactive channel was retained".into());
+        }
+        Ok(())
+    }
+
+    fn refresh_channel(&self, channel: &ChannelFixture) -> Result<bool, String> {
         let link = self.link.upgrade().ok_or("Simulated link dropped")?;
         let mut link = link.lock().map_err(|_| "Simulated link unavailable")?;
-        if !link.ports[self.side].session.revoke(self.epoch) {
-            return Err("Stale AX211 channel withdrawal".into());
+        match link.ports[self.side]
+            .session
+            .refresh_channel(self.epoch, channel)
+        {
+            Some(true) => Ok(true),
+            Some(false) => {
+                link.stop(self.side);
+                Ok(false)
+            }
+            None => Err("Stale AX211 channel refresh".into()),
         }
-        link.stop(self.side);
-        Ok(())
     }
 }
 

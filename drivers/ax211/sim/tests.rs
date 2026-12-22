@@ -560,6 +560,74 @@ fn receive_credits_refill_in_groups_and_do_not_survive_reboot() {
 }
 
 #[test]
+fn bad_channel_at_either_endpoint_rolls_back_both_before_retry() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let old = b.control().unwrap();
+    let good = awdl_data();
+    let mut link = a.active().unwrap();
+    assert!(link.open_sessions().is_err());
+    link.check().unwrap(); // A duplicate open cannot replace a live link.
+    link.stop(0);
+    link.ports[1].firmware.stop();
+    for bad_side in 0..2 {
+        for offset in [8, 12, 16, 20, 24, 48, 49, 467, 468, 481, 484, 508, 509, 511] {
+            for port in &mut link.ports {
+                port.firmware.boot().unwrap();
+            }
+            let mut channels = [ChannelFixture::channel_6(), ChannelFixture::channel_6()];
+            let changed = &mut channels[bad_side];
+            if offset < changed.nvm.len() {
+                changed.nvm[offset] ^= 1;
+            } else {
+                changed.mcc[offset - changed.nvm.len()] ^= 1;
+            }
+            assert!(link.open_channels(channels).is_err());
+            for port in &link.ports {
+                assert!(!port.firmware.ready());
+                assert_eq!(port.session.epoch, 0);
+                assert_eq!(port.session.credits(), (0, 0));
+                assert_eq!(port.session.pending(), (0, 0));
+            }
+        }
+    }
+    for port in &mut link.ports {
+        port.firmware.boot().unwrap();
+    }
+    link.open_sessions().unwrap();
+    drop(link);
+    assert!(old.revoke().is_err());
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}
+
+#[test]
+fn channel_refresh_preserves_queued_data_or_stops_both_sides_permanently() {
+    for side in 0..2 {
+        let (mut a, mut b) = SimRadio::pair().unwrap();
+        let control = if side == 0 { a.control() } else { b.control() }.unwrap();
+        let mut snapshot = ChannelFixture::channel_6();
+        let good = awdl_data();
+        a.tx(&good, RATE).unwrap();
+        assert!(control.refresh_channel(&snapshot).unwrap());
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+        a.tx(&good, RATE).unwrap();
+        if side == 0 {
+            snapshot.nvm[48] |= 0x10;
+        } else {
+            snapshot.mcc[16] = 5;
+        }
+        assert!(!control.refresh_channel(&snapshot).unwrap());
+        assert!(
+            control
+                .refresh_channel(&ChannelFixture::channel_6())
+                .is_err()
+        );
+        assert!(!control.reply_timed_out());
+        assert!(a.health_check().is_err() && b.rx().is_err());
+    }
+}
+
+#[test]
 fn withdrawal_cancels_full_queues_and_cannot_follow_a_restart() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let revoke = a.control().unwrap();

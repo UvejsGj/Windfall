@@ -5,6 +5,7 @@
 #include <winioctl.h>
 #include <stdlib.h>
 #include "packet-work.h"
+#include "channel.h"
 
 // The Rust firmware model checks startup first. These callbacks only model
 // transitions, without opening any device or running the KMDF backend.
@@ -34,17 +35,43 @@ _Static_assert(sizeof(WF_QUEUE_PLAN) == 76 && offsetof(WF_QUEUE_PLAN, request) =
                offsetof(WF_QUEUE_PLAN, add) == 40,
                "Check Rust queue plan layout");
 
-WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], const unsigned char peer[6],
-                       const unsigned char station[WF_STATION_V1_BYTES], WF_QUEUE_PLAN *plan)
+// Fixed synthetic NVM v4 and MCC v6 bodies, each declaring six entries.
+// Reject changes even in reserved bytes. This is an exact fixture check
+// inside the RAM simulator, never an authorization to operate a radio.
+typedef struct {
+    unsigned char nvm[WF_NVM_V4_BYTES];
+    unsigned char mcc[WF_MCC_HEADER + 6 * 4];
+} WF_SIM_CHANNEL;
+_Static_assert(sizeof(WF_SIM_CHANNEL) == 512 && offsetof(WF_SIM_CHANNEL, mcc) == 468,
+               "Check Rust channel fixture layout");
+
+static int SimChannelMatches(const WF_SIM_CHANNEL *data)
 {
-    if (!WfLifeEnter(l) || !WfLifeIdentify(l)) return 0;
+    static const WF_SIM_CHANNEL expected = {
+        .nvm = {[8]=1, [12]=1, [16]=1, [20]=1, [24]=6, [48]=9, [49]=1},
+        .mcc = {[16]=6, [40]=9, [41]=1}
+    };
+    WF_CHANNEL_REPORT r;
+    return data && WfInspectChannel6(data->nvm, sizeof(data->nvm), data->mcc, sizeof(data->mcc), &r)
+        && !WfChannelWarnings(&r) && !memcmp(data, &expected, sizeof(expected));
+}
+
+WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], const unsigned char peer[6],
+                       const unsigned char station[WF_STATION_V1_BYTES],
+                       const WF_SIM_CHANNEL *channel, WF_QUEUE_PLAN *plan)
+{
+    if (!WfLifeEnter(l) || !WfLifeIdentify(l) || !SimChannelMatches(channel)) return 0;
     WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, peer, 6, 20, plan);
     return epoch && WfLifeBindStation(l, epoch, station, WF_STATION_V1_BYTES, plan) ? epoch : 0;
 }
 
-int WfSimRevoke(WF_LIFE *l, WF_PACKET_ID epoch)
+// A refresh can leave the current session alone or withdraw it. There is
+// no transition from a closed channel back to an open one.
+int WfSimRefreshChannel(WF_LIFE *l, WF_PACKET_ID epoch, const WF_SIM_CHANNEL *channel)
 {
-    return WfLifeRevokeChannel(l, epoch);
+    if (!WfStreamCurrent(l, epoch)) return 0;
+    if (SimChannelMatches(channel)) return 1;
+    return WfLifeRevokeChannel(l, epoch) ? -1 : 0;
 }
 
 _Static_assert(sizeof(WF_STREAM_CONTEXT) == 64 && offsetof(WF_STREAM_CONTEXT, cd) == 24 &&
