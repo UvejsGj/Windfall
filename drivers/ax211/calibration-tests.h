@@ -1,11 +1,30 @@
 #pragma once
 #include "calibration-host.h"
+#include "pnvm-status.h"
 
 static int CalibrationTests(const WF_IMAGE *image, unsigned char *source, size_t bytes,
                             const WF_PNVM *profiles)
 {
     unsigned char out[9];
     WF_PROFILE_COPY copy;
+    unsigned char packet[WF_PNVM_STATUS_BYTES] = {8,0,0,0,0xfe,12,0,0x80,0x12,0x34,0x56,0x78};
+    unsigned status;
+    CHECK(WfDecodePnvmStatus(packet, sizeof(packet), 1, &status) && status == 0x78563412);
+    CHECK(!WfDecodePnvmStatus(packet, sizeof(packet), 2, &status) && status == ~0u);
+    CHECK(!WfDecodePnvmStatus(NULL, sizeof(packet), 1, &status));
+    CHECK(!WfDecodePnvmStatus(packet, sizeof(packet), 1, NULL));
+    for (unsigned n = 0; n <= sizeof(packet) + 1; ++n) {
+        if (n == sizeof(packet)) continue;
+        CHECK(!WfDecodePnvmStatus(packet, n, 1, &status) && status == ~0u);
+    }
+    for (unsigned i = 0; i < 256; ++i) {
+        packet[5] = (unsigned char)i;
+        CHECK(WfDecodePnvmStatus(packet, sizeof(packet), 1, &status) == (i == 12));
+        packet[5] = 12;
+        packet[4] = (unsigned char)i;
+        CHECK(WfDecodePnvmStatus(packet, sizeof(packet), 1, &status) == (i == 0xfe));
+        packet[4] = 0xfe;
+    }
     for (unsigned i = 0; i < WF_PNVM_SKUS; ++i) {
         unsigned sku[3] = {42, i, 0};
         unsigned char expected[7] = {(unsigned char)(i + 1),0,0,0,0,0,(unsigned char)(i + 5)};

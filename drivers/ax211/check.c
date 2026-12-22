@@ -15,6 +15,7 @@
 #include "startup-host.h"
 #include "channel.h"
 #include "packet.h"
+#include "pnvm-status.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
 
@@ -98,7 +99,7 @@ static int InspectIdentity(const WF_IMAGE *image, const WF_PNVM *profiles,
 }
 
 static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
-                       const WCHAR *reportPath, const WCHAR *alivePath)
+                       const WCHAR *reportPath, const WCHAR *alivePath, const WCHAR *completionPath)
 {
     const DWORD imageBytes = WF_UCODE_SIZE, pnvmBytes = WF_PNVM_SIZE;
     BYTE *data = ReadPinned(ucode, imageBytes, WF_UCODE_SHA256);
@@ -119,7 +120,24 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
         puts("PNVM unavailable or different from the approved offline fixture.");
         return 5;
     }
-    if (reportPath && alivePath) return InspectIdentity(&image, &profiles, reportPath, alivePath);
+    if (reportPath && alivePath) {
+        int result = InspectIdentity(&image, &profiles, reportPath, alivePath);
+        if (result || !completionPath) return result;
+        BYTE packet[WF_PNVM_STATUS_BYTES];
+        DWORD bytes = ReadReply(completionPath, packet, sizeof(packet));
+        unsigned status;
+        if (!WfDecodePnvmStatus(packet, bytes, image.radio.pnvm, &status)) {
+            puts("Missing or malformed PNVM completion v1 record.");
+            return 5;
+        }
+        // This record carries no SKU or session proof.
+        if (status) {
+            puts("PNVM completion reports nonzero status. No hardware conclusion.");
+            return 6;
+        }
+        puts("PNVM completion reports zero status. Session association unverified.");
+        return 0;
+    }
     printf("Verified offline pair. API %u, build %08X, %u CPUs, %u runtime records.\n",
            image.api, image.build, image.processors, image.sections);
     printf("Offline layout: %u LMAC, %u UMAC, %u paging sections, %u payload bytes.\n",
@@ -315,9 +333,11 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-channel"))
         return InspectChannel(argv[2], argv[3]);
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-pair"))
-        return InspectPair(argv[2], argv[3], NULL, NULL);
+        return InspectPair(argv[2], argv[3], NULL, NULL, NULL);
     if (argc == 6 && !wcscmp(argv[1], L"--inspect-identity"))
-        return InspectPair(argv[2], argv[3], argv[4], argv[5]);
+        return InspectPair(argv[2], argv[3], argv[4], argv[5], NULL);
+    if (argc == 7 && !wcscmp(argv[1], L"--inspect-calibration"))
+        return InspectPair(argv[2], argv[3], argv[4], argv[5], argv[6]);
     BOOL package = argc == 2 && !wcscmp(argv[1], L"--driver-info");
     BOOL query = argc == 2 && !wcscmp(argv[1], L"--query-driver");
     BOOL receive = argc == 2 && !wcscmp(argv[1], L"--query-rx");
@@ -325,6 +345,7 @@ int wmain(int argc, wchar_t **argv)
         puts("Usage: WindfallAx211Check [--driver-info | --query-driver | --query-rx]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
         puts("       WindfallAx211Check --inspect-identity <ucode file> <pnvm file> <report> <ALIVE>");
+        puts("       WindfallAx211Check --inspect-calibration <ucode file> <pnvm file> <report> <ALIVE> <completion>");
         puts("       WindfallAx211Check --inspect-channel <NVM v4 body> <MCC v6 body>");
         return 1;
     }

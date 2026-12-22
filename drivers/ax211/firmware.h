@@ -22,7 +22,7 @@ typedef struct {
 } WF_TLV;
 
 typedef struct {
-    unsigned mac, link, station, nvm, mcc;
+    unsigned mac, link, station, nvm, mcc, pnvm;
 } WF_RADIO_VERSIONS;
 
 // Record only explicitly advertised versions. A missing STA_CONFIG
@@ -42,6 +42,10 @@ static inline int WfRadioVersions(const unsigned char *p, size_t n, WF_RADIO_VER
         case 0x030a: field = &v.station; break;
         case 0x0c02: field = &v.nvm; value = p[3]; break;
         case 0x01c8: field = &v.mcc; value = p[3]; break;
+        case 0x0cfe: // PNVM_INIT_COMPLETE_NTFY, notification only in API 89
+            if (p[2] != 99 || !p[3] || p[3] == 99 || p[3] == 0xff || v.pnvm) return 0;
+            v.pnvm = p[3];
+            continue;
         default: continue;
         }
         if (*field || !value || value == 99 || (value == 0xff) ||
@@ -64,7 +68,7 @@ static inline int WfRadioFixture(const WF_IMAGE *image)
 {
     return image && image->api == WF_FW_API && image->packetVersions && image->mcc11ax &&
            image->radio.mac == 2 && image->radio.link == 2 && !image->radio.station &&
-           image->radio.nvm == 4 && image->radio.mcc == 6;
+           image->radio.nvm == 4 && image->radio.mcc == 6 && image->radio.pnvm == 1;
 }
 
 // Separate compatibility gate for the software packet path. A valid

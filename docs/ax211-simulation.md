@@ -121,8 +121,11 @@ declines. No test resends an interrupted upload automatically.
   named pipes to carry data between the .NET and Rust processes.
 - The [startup model](../drivers/ax211/sim/firmware.rs) uses controller
   type `037`, radio type `10D`, API 89 and a fictitious three-word SKU.
-  Each boot waits for simulated firmware, profile and queue acknowledgements
+  Each boot waits for simulated firmware, profile, calibration and queue acknowledgements
   within ten virtual ticks. Stale completions cannot start a new generation.
+  The simulator and the [offline checker](ax211.md#compare-a-saved-calibration-reply)
+  decode the same 12-byte calibration notification. The simulator requires
+  zero status for the current boot before it accepts a queue acknowledgement.
   Failed boots require a reset. The events and timings are test inputs.
   No Intel code executes and no real calibration profile is selected.
 - Both endpoints supply the same synthetic [channel 6 reports](ax211.md#offline-station-and-channel-checks)
@@ -197,7 +200,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 37 Rust tests passed, including malformed sender and payload checks,
+All 38 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -214,7 +217,7 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite with both fixtures passed 415,718 checks in the regular
+The C host suite with both fixtures passed 416,258 checks in the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. Handoff, health checks and deferred

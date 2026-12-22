@@ -6,20 +6,21 @@ static int ChannelTests(void)
     WF_IMAGE image = {0};
     image.api = 89;
     image.packetVersions = image.mcc11ax = 1;
-    unsigned char commands[24] = {
-        8,3,2,0, 9,3,2,0, 2,12,1,4, 0xc8,1,1,6, 10,3,1,0
+    unsigned char commands[28] = {
+        8,3,2,0, 9,3,2,0, 2,12,1,4, 0xc8,1,1,6, 0xfe,12,99,1, 10,3,1,0
     };
-    CHECK(WfRadioVersions(commands, 16, &image.radio) && WfRadioFixture(&image));
-    CHECK(WfRadioVersions(commands, 20, &image.radio) && !WfRadioFixture(&image));
+    CHECK(WfRadioVersions(commands, 16, &image.radio) && !WfRadioFixture(&image));
+    CHECK(WfRadioVersions(commands, 20, &image.radio) && WfRadioFixture(&image));
+    CHECK(WfRadioVersions(commands, 24, &image.radio) && !WfRadioFixture(&image));
     CHECK(image.radio.station == 1);
-    for (unsigned i = 0; i < 5; ++i) {
-        memcpy(commands + 20, commands + i * 4, 4);
-        CHECK(!WfRadioVersions(commands, 24, &image.radio));
+    for (unsigned i = 0; i < 6; ++i) {
+        memcpy(commands + 24, commands + i * 4, 4);
+        CHECK(!WfRadioVersions(commands, 28, &image.radio));
         CHECK(!WfRadioFixture(&image));
     }
-    for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned i = 0; i < 20; ++i) {
         commands[i] ^= 0x40;
-        CHECK(!WfRadioVersions(commands, 16, &image.radio) || !WfRadioFixture(&image));
+        CHECK(!WfRadioVersions(commands, 20, &image.radio) || !WfRadioFixture(&image));
         commands[i] ^= 0x40;
         CHECK(!WfRadioVersions(commands, i, &image.radio) || !WfRadioFixture(&image));
     }

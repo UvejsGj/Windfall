@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Logical startup model. No device instructions, registers, firmware files or wall clock.
-//! The phases and tick budget are test assumptions, not Intel command definitions.
+//! The phases and tick budget are test assumptions. The synthetic calibration
+//! completion uses the same record decoder as the offline checker.
+
+const COMPLETION: [u8; 12] = [8, 0, 0, 0, 0xfe, 0x0c, 0, 0x80, 0, 0, 0, 0];
+
+unsafe extern "C" {
+    fn WfSimCalibration(record: *const u8, bytes: usize) -> i32;
+}
+
+fn calibration_ok(record: &[u8; 12]) -> bool {
+    // SAFETY: the C decoder reads only this record and retains no pointer.
+    unsafe { WfSimCalibration(record.as_ptr(), record.len()) == 1 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -24,6 +36,7 @@ enum Phase {
     Off,
     AwaitAlive,
     AwaitProfile,
+    AwaitCalibration,
     AwaitQueues,
     Ready,
     Failed,
@@ -33,6 +46,7 @@ enum Phase {
 pub(super) enum Event {
     Alive(u32),
     Profile([u32; 3]),
+    Calibration([u8; 12]),
     QueuesReady,
 }
 
@@ -94,6 +108,11 @@ impl Firmware {
                 Phase::AwaitProfile
             }
             (Phase::AwaitProfile, Some(Event::Profile(sku))) if sku == FIXTURE.sku => {
+                Phase::AwaitCalibration
+            }
+            (Phase::AwaitCalibration, Some(Event::Calibration(record)))
+                if calibration_ok(&record) =>
+            {
                 Phase::AwaitQueues
             }
             (Phase::AwaitQueues, Some(Event::QueuesReady)) => Phase::Ready,
@@ -109,7 +128,8 @@ impl Firmware {
         let generation = self.begin(FIXTURE)?;
         self.step(generation, 1, Some(Event::Alive(FIXTURE.api)))?;
         self.step(generation, 2, Some(Event::Profile(FIXTURE.sku)))?;
-        self.step(generation, 3, Some(Event::QueuesReady))
+        self.step(generation, 3, Some(Event::Calibration(COMPLETION)))?;
+        self.step(generation, 4, Some(Event::QueuesReady))
     }
 }
 
@@ -153,12 +173,16 @@ mod tests {
 
     #[test]
     fn timeout_in_each_phase_needs_an_explicit_reset() {
-        for count in 0..3 {
+        for count in 0..4 {
             let mut fw = Firmware::default();
             let id = fw.begin(FIXTURE).unwrap();
-            for event in [Event::Alive(89), Event::Profile(FIXTURE.sku)]
-                .into_iter()
-                .take(count)
+            for event in [
+                Event::Alive(89),
+                Event::Profile(FIXTURE.sku),
+                Event::Calibration(COMPLETION),
+            ]
+            .into_iter()
+            .take(count)
             {
                 fw.step(id, 1, Some(event)).unwrap();
             }
@@ -167,6 +191,35 @@ mod tests {
             assert!(fw.step(id, 11, Some(Event::QueuesReady)).is_err());
             assert!(!fw.ready());
             assert!(fw.boot().is_err());
+        }
+    }
+
+    #[test]
+    fn calibration_requires_a_current_well_formed_zero_status_before_queue_setup() {
+        for offset in [0, 2, 4, 5, 8, 9, 10, 11] {
+            let mut fw = Firmware::default();
+            let id = fw.begin(FIXTURE).unwrap();
+            fw.step(id, 1, Some(Event::Alive(89))).unwrap();
+            fw.step(id, 2, Some(Event::Profile(FIXTURE.sku))).unwrap();
+            let mut invalid = COMPLETION;
+            invalid[offset] ^= 1;
+            assert!(fw.step(id, 3, Some(Event::Calibration(invalid))).is_err());
+            assert!(fw.step(id, 4, Some(Event::QueuesReady)).is_err());
+            assert!(!fw.ready());
+            fw.stop();
+            let fresh = fw.begin(FIXTURE).unwrap();
+            fw.step(fresh, 1, Some(Event::Alive(89))).unwrap();
+            fw.step(fresh, 2, Some(Event::Profile(FIXTURE.sku)))
+                .unwrap();
+            assert!(
+                fw.step(id, 3, Some(Event::Calibration(COMPLETION)))
+                    .is_err()
+            );
+            fw.step(fresh, 3, Some(Event::Calibration(COMPLETION)))
+                .unwrap();
+            assert!(!fw.ready());
+            fw.step(fresh, 4, Some(Event::QueuesReady)).unwrap();
+            assert!(fw.ready());
         }
     }
 

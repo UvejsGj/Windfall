@@ -69,10 +69,13 @@ foreach ($size in 1, 1737112, 55208) {
 }
 
 function Test-SavedReplies {
-    param([int]$Expected, [byte[]]$First, [byte[]]$Second, [string]$Message, [switch]$Identity)
+    param([int]$Expected, [byte[]]$First, [byte[]]$Second, [string]$Message, [switch]$Identity,
+          [byte[]]$Completion)
     $created = [Collections.Generic.List[string]]::new()
     try {
-        foreach ($body in $First, $Second) {
+        $bodies = $First,$Second
+        if ($Completion) { $bodies += ,$Completion }
+        foreach ($body in $bodies) {
             $path = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
             $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
             try {
@@ -80,7 +83,9 @@ function Test-SavedReplies {
                 $stream.Write($body, 0, $body.Length)
             } finally { $stream.Dispose() }
         }
-        if ($Identity) {
+        if ($Completion) {
+            $result = & $exe --inspect-calibration $fw $pn $created[0] $created[1] $created[2]
+        } elseif ($Identity) {
             $result = & $exe --inspect-identity $fw $pn $created[0] $created[1]
         } else {
             $result = & $exe --inspect-channel $created[0] $created[1]
@@ -88,8 +93,9 @@ function Test-SavedReplies {
         if ($LASTEXITCODE -ne $Expected -or $result -notcontains $Message) {
             throw "Unexpected offline report. $LASTEXITCODE $result"
         }
-        if ($Identity) {
-            if ($result.Count -ne 2 -or
+        if ($Identity -or $Completion) {
+            $expectedLines = if ($Completion -and $result[1] -eq 'Image types and one calibration profile match the supplied records.') { 3 } else { 2 }
+            if ($result.Count -ne $expectedLines -or
                 $result[0] -cne 'Unauthenticated snapshots only. No profile applied. Physical startup disabled.') {
                 throw 'Unexpected output or missing identity warning.'
             }
@@ -138,19 +144,35 @@ $alive[4] = 1
 $alive[8] = 0xfe
 $alive[9] = 0xca
 $profiles = 0
+$completion = [byte[]]@(8,0,0,0,254,12,0,128,0,0,0,0)
 for ($p = 0; $p -lt $cal.Length; $p += 8 + (($length + 3) -band -4)) {
     $length = [BitConverter]::ToUInt32($cal,$p + 4)
     if ([BitConverter]::ToUInt32($cal,$p) -ne 64) { continue }
     if ($length -ne 12) { throw 'Unexpected SKU length.' }
     [Buffer]::BlockCopy($cal,$p + 8,$alive,124,12)
     Test-SavedReplies 0 $report $alive 'Image types and one calibration profile match the supplied records.' -Identity
+    Test-SavedReplies 0 $report $alive 'PNVM completion reports zero status. Session association unverified.' -Completion $completion
     $sof = $report.Clone()
     $sof[20] = 0x30
     $sof[21] = 4
     Test-SavedReplies 6 $sof $alive 'Calibration declaration only. Controller type differs from the firmware image.' -Identity
+    Test-SavedReplies 6 $sof $alive 'Calibration declaration only. Controller type differs from the firmware image.' -Completion $completion
     ++$profiles
 }
 if ($profiles -ne 4) { throw 'Unexpected calibration profile count.' }
+$badCompletion = 'Missing or malformed PNVM completion v1 record.'
+Test-SavedReplies 5 $report $alive $badCompletion -Completion $completion[0..10]
+Test-SavedReplies 5 $report $alive $badCompletion -Completion ($completion + 0)
+foreach ($offset in 0,2,4,5,7,8,9,10,11) {
+    $wrong = $completion.Clone()
+    $bit = if ($offset -eq 7) { 64 } else { 1 }
+    $wrong[$offset] = $wrong[$offset] -bxor $bit
+    if ($offset -lt 8) {
+        Test-SavedReplies 5 $report $alive $badCompletion -Completion $wrong
+    } else {
+        Test-SavedReplies 6 $report $alive 'PNVM completion reports nonzero status. No hardware conclusion.' -Completion $wrong
+    }
+}
 foreach ($offset in 127,131,135) {
     $wrong = $alive.Clone()
     $wrong[$offset] = $wrong[$offset] -bxor 128

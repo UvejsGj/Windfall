@@ -98,6 +98,9 @@ or loads firmware. You don't need these files for the normal PC check.
 The [identity check](../../docs/ax211.md#compare-a-saved-identity-with-the-pinned-pair)
 can compare saved lab records with those files. It cannot collect records
 from your PC or prove that the card will work.
+The [calibration check](../../docs/ax211.md#compare-a-saved-calibration-reply)
+reads a saved reply. It cannot start calibration or confirm that the
+reply came from this PC.
 The [channel checker](../../docs/ax211.md#offline-station-and-channel-checks)
 also works with saved test data. It cannot change your Wi-Fi settings.
 See the [development notes](../../docs/ax211.md) for commands and results.
@@ -105,6 +108,6 @@ Developers can [run the complete software checks](../../docs/ax211.md#run-the-co
 without connecting an iPhone or changing the PC's Wi-Fi driver.
 
 **Keep the manufacturer's driver installed.** The research driver
-has no Microsoft signature. Replacing
-Intel's driver would remove normal Wi-Fi on that card. Leave Secure Boot
+has no Microsoft signature. Replacing Intel's driver would remove
+normal Wi-Fi on that card. Leave Secure Boot
 and driver signature enforcement enabled.

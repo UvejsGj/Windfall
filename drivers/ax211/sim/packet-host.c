@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include "packet-work.h"
 #include "channel.h"
+#include "pnvm-status.h"
+
+// Zero is the only accepted status in our synthetic startup scenario.
+int WfSimCalibration(const unsigned char *record, size_t bytes)
+{
+    unsigned status;
+    return WfDecodePnvmStatus(record, bytes, 1, &status) && !status;
+}
 
 // The Rust firmware model checks startup first. These callbacks only model
 // transitions, without opening any device or running the KMDF backend.
