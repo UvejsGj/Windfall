@@ -43,6 +43,8 @@ dotnet $test --ax211 $sim --lose-reply
 if ($LASTEXITCODE) { throw 'Lost reply recovery failed' }
 dotnet $test --ax211 $sim --lose-confirmation
 if ($LASTEXITCODE) { throw 'Post-save confirmation test failed' }
+dotnet $test --ax211 $sim --recovery
+if ($LASTEXITCODE) { throw 'Replacement helper tests failed' }
 dotnet $test --ax211 $sim --large
 if ($LASTEXITCODE) { throw 'Large transfers failed' }
 ```
@@ -86,6 +88,26 @@ including empty acknowledgements. The receiver must report both saved
 files and the sender must report an unconfirmed upload. Discovery
 restarts once. A declined new offer must leave exactly one copy of each
 original, with both hashes unchanged. Ten consecutive runs passed.
+
+### When discovery cannot restart
+
+The [recovery checks](../tests/Windfall.UsbCheck/RecoveryCheck.cs) run
+seven more interrupted uploads. Each loses a reply after the receiver
+has started saving the second file. Only the replacement helper is a
+test stand-in. Keep the built `Windfall.UsbCheck.exe` beside its DLL.
+
+| Interruption | Required result |
+| --- | --- |
+| Missing helper or exit during discovery | The offer fails once and no peer remains selected. |
+| Cancellation before readiness or during discovery | The replacement exits and the session can accept a new offer. |
+| Two simultaneous close requests | Both finish and the closed session rejects future offers. |
+| Cancellation while connecting to the new peer | The pending request finishes with cancellation and releases the helper. |
+| No peer appears for 20 seconds | Discovery reports a timeout and releases the helper. |
+
+Each test checks the empty inbox and counts helper starts and offers.
+While the replacement is starting, another offer must be rejected.
+Except after close, a new call starts a real simulator and the recipient
+declines. No test resends an interrupted upload automatically.
 
 ## What runs
 

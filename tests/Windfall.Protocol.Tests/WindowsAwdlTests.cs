@@ -44,6 +44,25 @@ public sealed class WindowsAwdlTests
     }
 
     [Fact]
+    public async Task Missing_simulator_never_publishes_a_link_or_reuses_a_pending_offer()
+    {
+        int launches = 0;
+        string MissingHelper()
+        {
+            launches++;
+            return Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "missing.exe");
+        }
+        await using var simulation = new Ax211Simulation(MissingHelper, Service);
+        for (int i = 1; i <= 2; i++)
+        {
+            await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() => simulation.RunAsync(
+                (_, _, _) => throw new InvalidOperationException("Unexpected offer."), default));
+            Assert.Null(simulation.InstanceId);
+            Assert.Equal(i, launches);
+        }
+    }
+
+    [Fact]
     public void Radio_failure_messages_distinguish_capacity_from_timeouts_and_ignore_unknown_codes()
     {
         Assert.Contains("busy", T2uTransport.FailureMessage("capacity"));

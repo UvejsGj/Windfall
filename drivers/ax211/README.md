@@ -46,9 +46,10 @@ Windfall keeps outgoing packets in order and prepares space for up to
 16 incoming packets at a time. A reply that arrives before the card
 gets a packet cannot mark that packet as sent.
 
-If a reply goes missing, a timeout clears both queues.
-Windfall leaves the choice to retry with the sender. This still runs
-entirely in memory.
+If a reply goes missing, the simulator searches for the other device
+once. It never resends a file on its own. We tested cancelling the
+search and closing Windfall while it was still looking. Both stopped
+the search and left no unfinished files.
 
 ## What works in the simulator
 

@@ -25,6 +25,26 @@ internal static class InterruptedUpload
             await File.WriteAllBytesAsync(files[0].LocalPath, RandomNumberGenerator.GetBytes(65537), ct);
             await File.WriteAllBytesAsync(files[1].LocalPath, RandomNumberGenerator.GetBytes(4 << 20), ct);
             var ad = new AirDropServiceRecord("Test-PC", 8770, Flags);
+            if (mode == "--recovery")
+            {
+                async Task InterruptAsync(T2uTransport radio, AirDropPeer peer, CancellationToken token)
+                {
+                    bool cleaned = false;
+                    try
+                    {
+                        await TransferAsync(radio, peer, files, inbox, Step.LoseReply, () => cleaned = true, token);
+                    }
+                    catch (Exception e) when (!cleaned && !token.IsCancellationRequested)
+                    {
+                        throw new InvalidOperationException("Upload cleanup was not verified.", e);
+                    }
+                }
+                await RecoveryCheck.RunAsync(helper, ad, InterruptAsync,
+                    (radio, peer, token) => TransferAsync(radio, peer, files, inbox, Step.Decline,
+                        () => { }, token), ct);
+                if (inbox.EnumerateFileSystemInfos().Any()) throw new IOException("Recovery retained files.");
+                return;
+            }
             await using var session = new Ax211Simulation(helper, ad);
             int attempts = 0;
             bool verifiedInterruption = false;
@@ -63,7 +83,13 @@ internal static class InterruptedUpload
                     throw new InvalidOperationException("Channel withdrawal was treated as recoverable.");
                 }
                 catch (Exception ex) when (verifiedInterruption && ex is IOException or AirDropHttpException) { }
-                if (attempts != 1 || revoked.InstanceId != original || inbox.EnumerateFileSystemInfos().Any())
+                try
+                {
+                    await OfferAsync(revoked, Step.Deliver);
+                    throw new IOException("A revoked session opened another link.");
+                }
+                catch (InvalidOperationException) when (attempts == 1) { }
+                if (attempts != 1 || revoked.InstanceId is not null || inbox.EnumerateFileSystemInfos().Any())
                     throw new IOException("Unexpected files or automatic restart after withdrawal.");
                 Console.WriteLine("PASS: Confirmed channel withdrawal during upload. No files retained.");
             }

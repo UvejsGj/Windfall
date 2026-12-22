@@ -35,6 +35,8 @@ public sealed class T2uTransport : IAirDropTransport
     private Task? _pump;
     private TaskCompletionSource<string>? _simulationFault;
     private volatile bool _replyExpired;
+    internal bool SimulatedChannelRevoked =>
+        Volatile.Read(ref _simulationFault)?.Task is { IsCompletedSuccessfully: true, Result: "channel-revoked" };
     private AwdlLink _link = null!;
     private volatile ServiceAssembler _assembler = null!;
 
@@ -376,7 +378,11 @@ public sealed class T2uTransport : IAirDropTransport
             if (!_started) return;
             try { _child.StandardInput.Close(); } catch (IOException) { }
             try { await _child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(4)); }
-            catch (TimeoutException) { if (!_child.HasExited) _child.Kill(); }
+            catch (TimeoutException)
+            {
+                if (!_child.HasExited) _child.Kill();
+                await _child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(4));
+            }
             if (_pump is not null) await _pump;
         }
         finally { _child.Dispose(); _start.Release(); }

@@ -91,6 +91,12 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             if ($measurements.Count -ne $Expected) { throw "Incomplete $Name run." }
             $results.transfers[$Name] = $measurements
             $results.counts[$Name] = $Expected
+        } elseif ($Name -eq 'recovery') {
+            $faults = 'Missing','BeforeReady','Exit','Cancel','Close','Connect','Timeout'
+            foreach ($fault in $faults) {
+                $null = Assert-SoftwareLog $Name "^PASS: Replacement $fault\. No stale link, helper or replay\.$"
+            }
+            $results.counts.recovery = $faults.Count
         } elseif ($Name -eq 'confirmation-loss') {
             $null = Assert-SoftwareLog $Name '^PASS: Final confirmation lost after commit\. Sender unconfirmed, automatic rediscovery and no replay\.$'
             $null = Assert-SoftwareLog $Name '^PASS: New offer declined\. Exactly one copy of each committed file, both hashes matched\.$'
@@ -190,6 +196,7 @@ try {
     Invoke-SimulatedTransfers 'withdrawal' @('--revoke') 0
     Invoke-SimulatedTransfers 'reply-loss' @('--lose-reply') 0
     Invoke-SimulatedTransfers 'confirmation-loss' @('--lose-confirmation') 0
+    Invoke-SimulatedTransfers 'recovery' @('--recovery') 0
     Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds
     Invoke-SimulatedTransfers 'large' @('--large') 3
     if ($Stress) { Invoke-SimulatedTransfers 'stress' @('--stress') 3 }
