@@ -232,24 +232,25 @@ expires. A restart rejects the old completion before accepting a fresh one.
 
 With the [send and receive rings](ax211.md#packet-storage-and-reuse)
 active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 27.45 seconds and the longest round took
-0.68 seconds. The separate 10, 50 and 100 MiB
+The per-round timers totaled 25.95 seconds and the longest round took
+0.62 seconds. The separate 10, 50 and 100 MiB
 round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
 
-The build with separate staging and reply deadlines passed the stress
-run after all three interrupted uploads and seven recovery cases.
-The combined suite also passed 45 offline checker cases, 391 protocol
-tests and 16 desktop tests. Each
-round included a 200,001-byte companion file. Both hashes matched after
-each return. The timer includes test data generation and local processing.
+The [build with calibration completion checks](https://github.com/UvejsGj/Windfall/commit/787c50a81b330457ca0f162c6e43ee1ba0931040)
+passed all 24 stages of the offline suite with both fixtures, 50 repeats
+and stress testing enabled. That includes 64 checker cases, 391 protocol
+tests, 16 desktop tests, three interrupted uploads and seven recovery
+cases. Each round below included a 200,001-byte companion file. Both
+hashes matched after each return. The timer includes data generation
+and local processing. These times do not measure AX211 throughput.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 13.29 s |
-| 500 MiB | 73.97 s |
-| 1 GiB | 156.19 s |
+| 100 MiB | 13.20 s |
+| 500 MiB | 72.83 s |
+| 1 GiB | 159.46 s |
 
 ### Receive decoder verification on Windows x64
 

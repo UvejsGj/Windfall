@@ -51,6 +51,11 @@ once. It never resends a file on its own. We tested cancelling the
 search and closing Windfall while it was still looking. Both stopped
 the search and left no unfinished files.
 
+We also tested what happens if the simulated card stops responding
+during startup. Windfall keeps the connection closed if it gets the
+wrong reply or no reply at all. We still need to test startup on a
+separate PC with a signed driver.
+
 ## What works in the simulator
 
 Two virtual radios on one PC completed 50 consecutive round trips
