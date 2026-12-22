@@ -214,7 +214,7 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite passed 409,586 checks in both the regular
+The C host suite passed 414,606 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. Handoff, health checks and deferred
@@ -235,17 +235,18 @@ round trips also matched. The harness detected both forced disconnects,
 cleaned up a partial file, rediscovered the peer and respected a decline.
 These times measure the local PC only.
 
-The build with lost confirmation handling passed the stress run after
-all three interrupted upload tests. The combined suite also passed
-45 offline checker cases, 390 protocol tests and 16 desktop tests. Each
+The build with separate staging and reply deadlines passed the stress
+run after all three interrupted uploads and seven recovery cases.
+The combined suite also passed 45 offline checker cases, 391 protocol
+tests and 16 desktop tests. Each
 round included a 200,001-byte companion file. Both hashes matched after
 each return. The timer includes test data generation and local processing.
 
 | Random file | Simulated round trip |
 | --- | ---: |
-| 100 MiB | 14.50 s |
-| 500 MiB | 67.61 s |
-| 1 GiB | 143.90 s |
+| 100 MiB | 13.29 s |
+| 500 MiB | 73.97 s |
+| 1 GiB | 156.19 s |
 
 ### Receive decoder verification on Windows x64
 

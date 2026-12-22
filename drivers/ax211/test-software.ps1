@@ -139,6 +139,10 @@ try {
             throw 'Unexpected host check count for the selected fixture mode.'
         }
         $null = Assert-SoftwareLog 'libraries' '^PASS: AddressSanitizer host tests'
+        $timerEvidence = '^PASS: passive watchdog, quiet expiry and 128 Windows timer callback races\.$'
+        $null = Assert-SoftwareLog 'baseline' $timerEvidence
+        $null = Assert-SoftwareLog 'libraries' $timerEvidence 2
+        $results.counts.timerCallbacksPerRun = 128
         $null = Assert-SoftwareLog 'libraries' '^PASS: Inf2Cat /nocat'
         foreach ($file in 'WindfallAx211.sys','WindfallAx211.inf','receive-lab/WindfallAx211Rx.sys') {
             $hash = (Get-FileHash -LiteralPath "$full/$file").Hash

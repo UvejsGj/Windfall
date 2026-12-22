@@ -15,6 +15,12 @@ static inline int WfStreamCurrent(WF_LIFE *l, WF_PACKET_ID epoch)
 // matching grant operation. A new simulated session must start from zero.
 static inline int WfLifeRevokeChannel(WF_LIFE *l, WF_PACKET_ID epoch)
 {
+    // A passive timer may have expired this exact session while the
+    // withdrawal waited for the lock. Never leave a restart indication.
+    if (l && epoch && epoch == l->epoch && epoch == l->expiredTxEpoch) {
+        l->expiredTxEpoch = 0;
+        return 1;
+    }
     if (!WfStreamCurrent(l, epoch)) return 0;
     WfLifeDrain(l);
     return 1;

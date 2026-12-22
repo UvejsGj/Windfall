@@ -14,6 +14,15 @@ _IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_ID WfLifecycleOpenPackets(WDFDEVICE device, const unsigned char sender[6],
                                     const unsigned char peer[6],
                                     unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan);
+// Opt in to a passive one-shot watchdog, including quiet intervals.
+// In this mode Poll, HandoffAt and ServiceAt use the owner's sample
+// under the packet lock and ignore the caller's timestamp.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_PACKET_ID WfLifecycleOpenWatched(WDFDEVICE device, const unsigned char sender[6],
+                                    const unsigned char peer[6],
+                                    unsigned channel, unsigned widthMHz, WF_QUEUE_PLAN *plan);
+_IRQL_requires_(PASSIVE_LEVEL)
+int WfLifecycleReplyExpired(WDFDEVICE device, WF_PACKET_ID epoch);
 _IRQL_requires_(PASSIVE_LEVEL)
 int WfLifecycleBindStation(WDFDEVICE device, WF_PACKET_ID epoch, const unsigned char *body,
                            size_t bytes, const WF_QUEUE_PLAN *plan);

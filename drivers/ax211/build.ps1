@@ -98,7 +98,8 @@ if ($BuildLifecycleLibrary) {
         if ($LASTEXITCODE) { throw 'Lifecycle library build failed.' }
         $symbols = & "$tools\dumpbin.exe" /nologo /linkermember:1 lifecycle\WindfallLifecycle.lib
         if ($LASTEXITCODE) { throw 'Lifecycle library inspection failed.' }
-        foreach ($entry in 'Create','OpenPackets','BindStation','RevokeChannel','Enqueue','Capture','Signal','Wake','SubmitPage','Service','ServiceAt','Next','Poll','StageTx','Handoff','Tx','Refill','PostRx') {
+        if ($symbols -match '\b(?:Fx)?DriverEntry\b') { throw 'Lifecycle library includes a driver entry point.' }
+        foreach ($entry in 'Create','OpenPackets','OpenWatched','ReplyExpired','BindStation','RevokeChannel','Enqueue','Capture','Signal','Wake','SubmitPage','Service','ServiceAt','Next','Poll','StageTx','Handoff','HandoffAt','Tx','Refill','PostRx') {
             if (!($symbols -match "\bWfLifecycle$entry\b")) { throw "Missing WfLifecycle$entry" }
         }
     } finally {
