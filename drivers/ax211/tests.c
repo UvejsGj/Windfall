@@ -119,6 +119,7 @@ static size_t AddRecord(unsigned char *dst, unsigned type, unsigned length, unsi
 }
 
 #include "startup-tests.h"
+#include "calibration-tests.h"
 
 static int FirmwareTests(const unsigned char *pci)
 {
@@ -144,7 +145,11 @@ static int FirmwareTests(const unsigned char *pci)
         pn[m - 8] = (unsigned char)i; // Only word 2 differs.
         m += AddRecord(pn + m, 58, 12, types);
         m += AddRecord(pn + m, 62, 4, 123);
-        m += AddRecord(pn + m, 19, 8, 1);
+        m += AddRecord(pn + m, 19, 7, 0xcafedead);
+        pn[m - 4] = (unsigned char)(i + 1);
+        pn[m - 1] = 0xaa; // TLV padding must not be copied.
+        m += AddRecord(pn + m, 19, 8, 0xdeadcafe);
+        pn[m - 1] = (unsigned char)(i + 5);
     }
     for (size_t i = 0; i < n; ++i) {
         if (WfParseImage(fw, i, &image)) return 1;
@@ -184,6 +189,7 @@ static int FirmwareTests(const unsigned char *pci)
         if (WfParsePnvm(pn, i, &image, &profiles)) return 1;
     }
     CHECK(WfParsePnvm(pn, m, &image, &profiles));
+    CHECK(CalibrationTests(&image, pn, m, &profiles) == 0);
     CHECK(!WfParsePnvm(pn, m + AddRecord(pn + m, 64, 12, 99), &image, &profiles));
     CHECK(!profiles.count && !profiles.profiles[0].version);
     pn[12] = 1;
@@ -282,7 +288,8 @@ static int LinkTests(void)
 
 int wmain(int argc, WCHAR **argv)
 {
-    if (argc != 1 && (argc != 3 || wcscmp(argv[1], L"--cycle-file"))) return 2;
+    if (argc != 1 && ((argc != 3 && argc != 5) || wcscmp(argv[1], L"--cycle-file") ||
+                      (argc == 5 && wcscmp(argv[3], L"--pnvm-file")))) return 2;
     unsigned char pci[WF_PCI_BYTES] = {0x86,0x80,0x70,0x7a,0,0,0,0,0x11,0,0x80,0x02};
     pci[0x2c] = 0x86;
     pci[0x2d] = 0x80;
@@ -359,7 +366,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(VectorTests(pci) == 0);
     CHECK(LifeScenarios(pci, fixture, bytes) == 0);
     CHECK(RecoveryTests(pci, fixture, bytes) == 0);
-    if (argc == 3) {
+    if (argc >= 3) {
         BYTE *data = ReadPinned(argv[2], WF_UCODE_SIZE, WF_UCODE_SHA256);
         if (!data) {
             fputs("Cannot verify the pinned API 89 cycle fixture.\n", stderr);
@@ -367,6 +374,15 @@ int wmain(int argc, WCHAR **argv)
         }
         WF_IMAGE profile;
         int result = !WfParseImage(data, WF_UCODE_SIZE, &profile) || !WfRadioFixture(&profile);
+        if (!result && argc == 5) {
+            BYTE *pnvm = ReadPinned(argv[4], WF_PNVM_SIZE, WF_PNVM_SHA256);
+            if (!pnvm) result = 1;
+            else {
+                result = CalibrationPinned(&profile, pnvm);
+                SecureZeroMemory(pnvm, WF_PNVM_SIZE);
+                HeapFree(GetProcessHeap(), 0, pnvm);
+            }
+        }
         if (!result) result = CycleTests(pci, data, WF_UCODE_SIZE);
         if (!result) result = PhysicalCycles(pci, data, WF_UCODE_SIZE);
         if (!result) result = LifeScenarios(pci, data, WF_UCODE_SIZE);

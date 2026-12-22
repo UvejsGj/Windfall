@@ -214,7 +214,7 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite passed 414,606 checks in both the regular
+The C host suite with both fixtures passed 415,718 checks in the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. Handoff, health checks and deferred

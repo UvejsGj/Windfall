@@ -12,9 +12,11 @@ param(
     [switch] $BuildLifecycleLibrary,
     [switch] $PrepareProbeSubmission,
     [string] $ProbeLinkRoot,
-    [string] $FirmwareFixture
+    [string] $FirmwareFixture,
+    [string] $PnvmFixture
 )
 $ErrorActionPreference = 'Stop'
+if ($PnvmFixture -and !$FirmwareFixture) { throw 'Provide the pinned firmware with its calibration fixture.' }
 $wdk = (Resolve-Path $WdkRoot).Path
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -167,6 +169,9 @@ foreach ($target in 'check','tests') {
 $hostArgs = @()
 if ($FirmwareFixture) {
     $hostArgs = @('--cycle-file', (Get-Item -LiteralPath $FirmwareFixture).FullName)
+    if ($PnvmFixture) {
+        $hostArgs += @('--pnvm-file', (Get-Item -LiteralPath $PnvmFixture).FullName)
+    }
 }
 & "$bin\WindfallAx211Tests.exe" @hostArgs
 if ($LASTEXITCODE) { throw 'Probe tests failed.' }

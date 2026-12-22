@@ -7,6 +7,7 @@
 
 #define WF_FW_API 89u
 #define WF_PNVM_SKUS 4u
+#define WF_PNVM_PARTS 2u
 #define WF_SOF_TYPE 0x043u // Additional PNVM declaration, offline inspection only.
 
 typedef struct {
@@ -175,6 +176,8 @@ typedef struct {
     unsigned int sections;
     int hardwareMatch;
     int declaresSof;
+    // File offsets only. Never store a borrowed pointer or a device address.
+    unsigned offset[WF_PNVM_PARTS], bytes[WF_PNVM_PARTS];
 } WF_PROFILE;
 
 typedef struct {
@@ -184,7 +187,7 @@ typedef struct {
 
 static inline int WfProfileComplete(const WF_PROFILE *p)
 {
-    return p && p->version && p->sections && p->hardwareMatch;
+    return p && p->version && p->sections == WF_PNVM_PARTS && p->hardwareMatch;
 }
 
 static inline int WfParsePnvm(const unsigned char *bytes, size_t length,
@@ -217,7 +220,7 @@ static inline int WfParsePnvm(const unsigned char *bytes, size_t length,
         if (!profile) return 0;
         switch (r.type) {
         case 58:
-            if (r.length != 12 || profile->sections) return 0;
+            if (r.length != 12 || profile->version || profile->sections) return 0;
             if ((WfDword(r.data) >> 16) != image->rf) return 0;
             if ((WfDword(r.data) & 0xffffu) == image->mac) {
                 if (profile->hardwareMatch) return 0;
@@ -228,11 +231,17 @@ static inline int WfParsePnvm(const unsigned char *bytes, size_t length,
             } else return 0;
             break;
         case 62: // PNVM_VERSION
-            if (r.length != 4 || profile->version || !WfDword(r.data)) return 0;
+            if (r.length != 4 || profile->version || !profile->hardwareMatch || !WfDword(r.data)) return 0;
             profile->version = WfDword(r.data);
             break;
         case 19:
-            if (r.length <= 4 || !profile->version || !profile->hardwareMatch) return 0;
+            // The pinned pair has exactly two SEC_RT chunks per SKU.
+            // Treat the first word as a format marker, never an address.
+            if (r.length <= 4 || !profile->version || !profile->hardwareMatch ||
+                profile->sections >= WF_PNVM_PARTS ||
+                WfDword(r.data) != (profile->sections ? 0xdeadcafeu : 0xcafedeadu)) return 0;
+            profile->offset[profile->sections] = (unsigned)(r.data + 4 - bytes);
+            profile->bytes[profile->sections] = r.length - 4;
             ++profile->sections;
             break;
         default:

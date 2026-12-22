@@ -11,6 +11,7 @@
 #include <wchar.h>
 #include "pinned.h"
 #include "firmware.h"
+#include "calibration-host.h"
 #include "startup-host.h"
 #include "channel.h"
 #include "packet.h"
@@ -99,7 +100,7 @@ static int InspectIdentity(const WF_IMAGE *image, const WF_PNVM *profiles,
 static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
                        const WCHAR *reportPath, const WCHAR *alivePath)
 {
-    const DWORD imageBytes = WF_UCODE_SIZE, pnvmBytes = 55208;
+    const DWORD imageBytes = WF_UCODE_SIZE, pnvmBytes = WF_PNVM_SIZE;
     BYTE *data = ReadPinned(ucode, imageBytes, WF_UCODE_SHA256);
     WF_IMAGE image = {0};
     BOOL ok = data && WfParseImage(data, imageBytes, &image) &&
@@ -109,10 +110,10 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
         puts("Cannot verify or prepare the firmware fixture in host memory.");
         return 5;
     }
-    data = ReadPinned(pnvm, pnvmBytes,
-        "7340883F82BF6151C7494B32C73AEFC690817B1FD3F67C39FD54070AC8F30345");
+    data = ReadPinned(pnvm, pnvmBytes, WF_PNVM_SHA256);
     WF_PNVM profiles = {0};
-    ok = data && WfParsePnvm(data, pnvmBytes, &image, &profiles);
+    ok = data && WfParsePnvm(data, pnvmBytes, &image, &profiles) &&
+         CheckCopies(data, pnvmBytes, &image, &profiles);
     if (data) HeapFree(GetProcessHeap(), 0, data);
     if (!ok) {
         puts("PNVM unavailable or different from the approved offline fixture.");
@@ -132,6 +133,7 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
     printf("NVM reply v%u and MCC reply v%u. No live channel permissions checked.\n",
            image.radio.nvm, image.radio.mcc);
     puts("Offline copy verified: 13944 loader bytes and 58 runtime sections.");
+    puts("Verified 8 calibration payloads across 4 candidates, 54824 bytes in memory.");
     printf("MAC type %03X, RF type %03X, %u candidate PNVM profiles.\n",
            image.mac, image.rf, profiles.count);
     unsigned sof = 0;

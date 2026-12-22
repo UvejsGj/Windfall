@@ -43,6 +43,9 @@ function Test-OfflinePair {
     if (!$Expected -and $result -notcontains 'Offline copy verified: 13944 loader bytes and 58 runtime sections.') {
         throw 'Startup copy was not verified.'
     }
+    if (!$Expected -and $result -notcontains 'Verified 8 calibration payloads across 4 candidates, 54824 bytes in memory.') {
+        throw 'Calibration copies were not verified.'
+    }
     ++$script:cases
 }
 

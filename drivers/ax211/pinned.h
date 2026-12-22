@@ -1,6 +1,17 @@
 #pragma once
 #include <bcrypt.h>
 
+static int MatchesPinnedDigest(BYTE *data, DWORD size, const char *expected)
+{
+    BYTE digest[32];
+    if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, data, size,
+                                   digest, sizeof(digest)))) return 0;
+    char hex[65];
+    for (unsigned i = 0; i < sizeof(digest); ++i)
+        sprintf_s(hex + 2 * i, sizeof(hex) - 2 * i, "%02X", (unsigned int)digest[i]);
+    return !strcmp(hex, expected);
+}
+
 // Pin a single, documented fixture pair. Hash and inspect the same bytes.
 // No firmware data or filenames cross the driver boundary.
 static BYTE *ReadPinned(const WCHAR *path, DWORD size, const char *expected)
@@ -19,14 +30,7 @@ static BYTE *ReadPinned(const WCHAR *path, DWORD size, const char *expected)
     BOOL ok = data && ReadFile(file, data, size, &read, NULL) && read == size;
     CloseHandle(file);
     if (!data) return NULL;
-    BYTE digest[32];
-    if (ok && BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, data, size,
-                                      digest, sizeof(digest)))) {
-        char hex[65];
-        for (unsigned i = 0; i < sizeof(digest); ++i)
-            sprintf_s(hex + 2 * i, sizeof(hex) - 2 * i, "%02X", (unsigned int)digest[i]);
-        if (!strcmp(hex, expected)) return data;
-    }
+    if (ok && MatchesPinnedDigest(data, size, expected)) return data;
     HeapFree(GetProcessHeap(), 0, data);
     return NULL;
 }

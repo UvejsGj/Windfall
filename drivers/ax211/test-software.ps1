@@ -28,6 +28,7 @@ $fixtureArgs = @{}
 if ($FirmwareFixture) {
     $fixtureArgs.FirmwareFixture = (Get-Item -LiteralPath $FirmwareFixture).FullName
     $pnvm = (Get-Item -LiteralPath $PnvmFixture).FullName
+    $fixtureArgs.PnvmFixture = $pnvm
 }
 $target = if ($env:CARGO_TARGET_DIR) {
     [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $PWD.Path)
@@ -143,6 +144,10 @@ try {
         $null = Assert-SoftwareLog 'baseline' $timerEvidence
         $null = Assert-SoftwareLog 'libraries' $timerEvidence 2
         $results.counts.timerCallbacksPerRun = 128
+        if ($FirmwareFixture) {
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 8 pinned calibration payloads and 16 boundary changes\. Memory only\.$' 2
+            $results.counts.calibrationPayloads = 8
+        }
         $null = Assert-SoftwareLog 'libraries' '^PASS: Inf2Cat /nocat'
         foreach ($file in 'WindfallAx211.sys','WindfallAx211.inf','receive-lab/WindfallAx211Rx.sys') {
             $hash = (Get-FileHash -LiteralPath "$full/$file").Hash
