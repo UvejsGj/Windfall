@@ -63,6 +63,12 @@ _IRQL_requires_(PASSIVE_LEVEL)
 WF_HANDOFF_RESULT WfLifecycleHandoff(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID first,
                                      WF_TX_RECORD *records, WF_TX_PLAN *plans,
                                      unsigned capacity, unsigned *written);
+// Use the poll clock at handoff. Staging and the first in-flight reply
+// have separate budgets. Later batches cannot extend a pending reply.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_HANDOFF_RESULT WfLifecycleHandoffAt(WDFDEVICE device, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                       WF_PACKET_ID nowMs, WF_TX_RECORD *records,
+                                       WF_TX_PLAN *plans, unsigned capacity, unsigned *written);
 _IRQL_requires_(PASSIVE_LEVEL)
 WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
                             const unsigned char *frame, size_t length, unsigned channel,

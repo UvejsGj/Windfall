@@ -104,6 +104,73 @@ static int HandoffTests(void)
     CHECK(WfLifePoll(l, epoch, 0) && !WfLifePoll(l, epoch, 5000));
     CHECK(WfLifeHandoff(l, epoch, ticket, records, plans, 1, &written) == WfHandoffClosed);
     CHECK(!written && !l->queue.staged && !l->pending);
+    CHECK(!l->expiredTxEpoch); // Nothing ever left the staging queue.
+
+    // Waiting for local handoff cannot consume the first reply budget.
+    // Another batch must not extend the oldest in-flight command's wait.
+    epoch = TestOpen(l, lifeSender);
+    first = l->nextTx;
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(WfLifeStageTx(l, epoch, frame, length, 6, &ticket) == WfPacketData);
+    CHECK(WfLifePoll(l, epoch, 0) && WfLifePoll(l, epoch, WF_PACKET_WAIT_MS - 1));
+    CHECK(WfLifeHandoff(l, epoch, first, records, plans, 1, &written) == WfHandoffReady);
+    CHECK(written == 1 && WfLifePoll(l, epoch, WF_PACKET_WAIT_MS));
+    CHECK(l->queue.waitingSince == WF_PACKET_WAIT_MS);
+    CHECK(WfLifePoll(l, epoch, 2 * WF_PACKET_WAIT_MS - 1));
+    CHECK(WfLifeHandoff(l, epoch, first + 1, records, plans, 1, &written) == WfHandoffReady);
+    CHECK(written == 1 && !WfLifePoll(l, epoch, 2 * WF_PACKET_WAIT_MS));
+    CHECK(l->expiredTxEpoch == epoch && !l->pending);
+
+    // Dispatch at the deadline loses to the prior wait. Report reply
+    // loss only if a previous command really had been handed off.
+    for (unsigned flight = 0; flight < 2; ++flight) {
+        for (unsigned boundary = 0; boundary < 4; ++boundary) {
+            epoch = TestOpen(l, lifeSender);
+            first = l->nextTx;
+            for (unsigned j = 0; j < 1 + flight; ++j)
+                CHECK(WfLifeStageTx(l, epoch, frame, length, 6, &ticket) == WfPacketData);
+            WF_PACKET_ID start = 20, limit = start + WF_PACKET_WAIT_MS;
+            CHECK(WfLifePoll(l, epoch, start));
+            if (flight) {
+                CHECK(WfLifeHandoffAt(l, epoch, first, start, records, plans, 1, &written) == WfHandoffReady);
+                CHECK(written == 1 && l->queue.waitingSince == start);
+                ++first;
+            }
+            CHECK(WfLifeHandoffAt(l, epoch, first + 1, ~0ULL, records, plans, 1, &written) == WfHandoffStale);
+            CHECK(WfLifeHandoffAt(l, epoch - 1, first, 0, records, plans, 1, &written) == WfHandoffClosed);
+            CHECK(WfLifeHandoffAt(l, epoch, first, ~0ULL, records, plans, 0, &written) == WfHandoffInvalid);
+            CHECK(!written && l->queue.lastPoll == start && l->queue.waitingSince == start);
+            WF_PACKET_ID now = boundary == 3 ? start - 1 : limit - 1 + boundary;
+            memset(records, 0x33, sizeof(records));
+            memset(plans, 0x33, sizeof(plans));
+            WF_HANDOFF_RESULT result = WfLifeHandoffAt(l, epoch, first, now, records, plans, 8, &written);
+            if (!boundary) {
+                WF_PACKET_ID replyStart = flight ? start : now;
+                CHECK(result == WfHandoffReady && written == 1 && !l->queue.staged);
+                CHECK(l->queue.waiting && l->queue.waitingSince == replyStart);
+                CHECK(WfLifeHandoffAt(l, epoch, first + 1, ~0ULL, records, plans, 1, &written) == WfHandoffEmpty);
+                CHECK(WfLifePoll(l, epoch, replyStart + WF_PACKET_WAIT_MS - 1));
+                CHECK(!WfLifePoll(l, epoch, replyStart + WF_PACKET_WAIT_MS) && l->expiredTxEpoch == epoch);
+            } else {
+                CHECK(result == WfHandoffClosed && !written && !l->pending && !l->queue.phase);
+                CHECK(l->expiredTxEpoch == (flight && boundary != 3 ? epoch : 0));
+                CHECK(RxZero((const unsigned char *)records, sizeof(records)));
+                CHECK(RxZero((const unsigned char *)plans, sizeof(plans)));
+            }
+        }
+    }
+    WF_PACKET_ID now = 10;
+    CHECK(WfLifeTxOne(NULL, epoch, &now, frame, length, 6, &ticket, plans, records) == WfPacketClosed);
+    CHECK(ticket == ~0ULL && RxZero((const unsigned char *)records, sizeof(*records)));
+    epoch = TestOpen(l, lifeSender);
+    first = l->nextTx;
+    CHECK(WfLifeTxOne(l, epoch, &now, frame, length, 6, &ticket, plans, records) == WfPacketData);
+    CHECK(ticket == first && l->queue.waitingSince == now && l->queue.waiting);
+    now += WF_PACKET_WAIT_MS;
+    CHECK(WfLifeTxOne(l, epoch, &now, frame, length, 6, &ticket, plans, records) == WfPacketClosed);
+    CHECK(ticket == ~0ULL && l->nextTx == first + 1 && l->expiredTxEpoch == epoch);
+    CHECK(RxZero((const unsigned char *)plans, sizeof(*plans)) && !l->pending);
+    puts("PASS: separate staging and reply deadlines, stale handoffs and clock rollback.");
     puts("PASS: ordered TX handoff, premature replies, full window, batch faults and loss.");
     return 0;
 }

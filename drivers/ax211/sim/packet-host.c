@@ -108,11 +108,11 @@ _Static_assert(sizeof(WF_TX_PLAN) == 2392 && offsetof(WF_TX_PLAN, bytes) == 12,
 
 _Static_assert(sizeof(WF_TX_RECORD) == 260, "Check Rust descriptor layout");
 
-unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *frame,
+unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs, const unsigned char *frame,
                         size_t length, unsigned channel, WF_PACKET_ID *issued,
                         WF_TX_PLAN *out, WF_TX_RECORD *record)
 {
-    return (unsigned)WfLifeTxOne(l, epoch, frame, length, channel, issued, out, record);
+    return (unsigned)WfLifeTxOne(l, epoch, &nowMs, frame, length, channel, issued, out, record);
 }
 
 _Static_assert(sizeof(WF_DELIVERY) == 2384 && offsetof(WF_DELIVERY, resolved) == 8 &&

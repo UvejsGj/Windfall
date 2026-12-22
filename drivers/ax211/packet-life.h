@@ -328,9 +328,10 @@ typedef enum {
 // Caller supplies disjoint CPU arrays of 'capacity' elements. The expected
 // first ticket makes a repeated request harmless, even across short-index
 // wrap. No descriptor is released on a partially invalid batch.
-static inline WF_HANDOFF_RESULT WfLifeHandoff(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first,
-                                              WF_TX_RECORD *records, WF_TX_PLAN *plans,
-                                              unsigned capacity, unsigned *written)
+static inline WF_HANDOFF_RESULT WfLifePublishTx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                                const WF_PACKET_ID *nowMs,
+                                                WF_TX_RECORD *records, WF_TX_PLAN *plans,
+                                                unsigned capacity, unsigned *written)
 {
     if (written) *written = 0;
     if (!written || !records || !plans || !capacity || capacity > WF_HANDOFF_LIMIT)
@@ -340,6 +341,9 @@ static inline WF_HANDOFF_RESULT WfLifeHandoff(WF_LIFE *l, WF_PACKET_ID epoch, WF
     if (!WfLifeCurrent(l, epoch)) return WfHandoffClosed;
     if (first != l->nextTx - l->queue.staged) return WfHandoffStale;
     if (!l->queue.staged) return WfHandoffEmpty;
+    // Invalid, stale or empty requests do not own the current clock. For
+    // a real batch, expire the previous wait before copying any commands.
+    if (nowMs && !WfLifePoll(l, epoch, *nowMs)) return WfHandoffClosed;
     unsigned count = capacity < l->queue.staged ? capacity : l->queue.staged;
     for (unsigned i = 0; i < count; ++i) {
         if (!WfTxInspect(l->tx, &l->queue, first + i, &records[i], &plans[i])) goto fault;
@@ -352,6 +356,12 @@ static inline WF_HANDOFF_RESULT WfLifeHandoff(WF_LIFE *l, WF_PACKET_ID epoch, WF
             (!(mac[4] & 1u) && memcmp(mac + 4, l->peer, 6))) goto fault;
     }
     if (!WfLifeCurrent(l, epoch)) goto fault;
+    // With no older command in flight, publication ends the local wait.
+    // The untimed compatibility call starts a new budget at the next poll.
+    if (l->pending == l->queue.staged) {
+        l->queue.waiting = nowMs != NULL;
+        l->queue.waitingSince = nowMs ? *nowMs : 0;
+    }
     l->queue.staged -= count;
     *written = count;
     return WfHandoffReady;
@@ -362,8 +372,24 @@ fault:
     return WfHandoffClosed;
 }
 
-// Compatibility call for one immediate handoff. Never overtake staged work.
+static inline WF_HANDOFF_RESULT WfLifeHandoff(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                              WF_TX_RECORD *records, WF_TX_PLAN *plans,
+                                              unsigned capacity, unsigned *written)
+{
+    return WfLifePublishTx(l, epoch, first, NULL, records, plans, capacity, written);
+}
+
+static inline WF_HANDOFF_RESULT WfLifeHandoffAt(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first,
+                                                WF_PACKET_ID nowMs, WF_TX_RECORD *records,
+                                                WF_TX_PLAN *plans, unsigned capacity, unsigned *written)
+{
+    return WfLifePublishTx(l, epoch, first, &nowMs, records, plans, capacity, written);
+}
+
+// Single immediate handoff. Never overtake staged work. The optional
+// clock is sampled once by the owner and covers both stage and publish.
 static inline WF_PACKET_KIND WfLifeTxOne(WF_LIFE *l, WF_PACKET_ID epoch,
+                                         const WF_PACKET_ID *nowMs,
                                          const unsigned char *frame, size_t length, unsigned channel,
                                          WF_PACKET_ID *ticket, WF_TX_PLAN *plan, WF_TX_RECORD *record)
 {
@@ -371,12 +397,14 @@ static inline WF_PACKET_KIND WfLifeTxOne(WF_LIFE *l, WF_PACKET_ID epoch,
     if (plan) memset(plan, 0, sizeof(*plan));
     if (record) memset(record, 0, sizeof(*record));
     if (!ticket || !plan || !record) return WfPacketInvalid;
-    if (l && l->queue.staged && epoch == l->epoch && WfLifeCurrent(l, epoch)) return WfPacketFull;
+    if (!l) return WfPacketClosed;
+    if (nowMs && (!WfLifeCurrent(l, epoch) || !WfLifePoll(l, epoch, *nowMs))) return WfPacketClosed;
+    if (l->queue.staged && epoch == l->epoch && WfLifeCurrent(l, epoch)) return WfPacketFull;
     WF_PACKET_KIND kind = WfLifeStageTx(l, epoch, frame, length, channel, ticket);
     if (kind == WfPacketData || kind == WfPacketAction) {
         unsigned written;
-        if (WfLifeHandoff(l, epoch, *ticket, record, plan, 1, &written) != WfHandoffReady) {
-            WfLifeDrain(l);
+        if (WfLifePublishTx(l, epoch, *ticket, nowMs, record, plan, 1, &written) != WfHandoffReady) {
+            if (l->queue.phase != WfQueueOff) WfLifeDrain(l);
             *ticket = ~0ULL;
             return WfPacketClosed;
         }
@@ -389,7 +417,7 @@ static inline WF_PACKET_KIND WfLifeTx(WF_LIFE *l, WF_PACKET_ID epoch,
                                       unsigned channel, WF_PACKET_ID *ticket, WF_TX_PLAN *plan)
 {
     WF_TX_RECORD record;
-    return WfLifeTxOne(l, epoch, frame, length, channel, ticket, plan, &record);
+    return WfLifeTxOne(l, epoch, NULL, frame, length, channel, ticket, plan, &record);
 }
 
 // The transport preserves the session and the 64K submission generation

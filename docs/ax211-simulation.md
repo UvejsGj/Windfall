@@ -189,7 +189,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 34 Rust tests passed, including malformed sender and payload checks,
+All 35 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -204,11 +204,13 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite passed 409,474 checks in both the regular
+The C host suite passed 409,586 checks in both the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
-The two SYS files exclude them. Health checks and deferred dispatch
-share a clock for each direction. Tests deliver a reply at 4,999, 5,000
+The two SYS files exclude them. Handoff, health checks and deferred
+dispatch share a clock for each direction. The simulator starts waiting
+at handoff even without a health poll. A new send cannot hide the
+expiry of an earlier one. Tests deliver a reply at 4,999, 5,000
 and 5,001 ms without an intervening poll. Only the first succeeds.
 A full receive queue pauses the clock for sends to that receiver.
 Tests hold it full for 60 simulated seconds, resume the queued transfer

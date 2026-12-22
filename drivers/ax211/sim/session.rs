@@ -392,6 +392,10 @@ impl Session {
         true
     }
 
+    pub(super) fn active_ms(&self) -> u64 {
+        self.active_ms
+    }
+
     pub(super) fn poll(&mut self) -> bool {
         // SAFETY: the allocation remains live under the link mutex.
         unsafe { WfSimPoll(self.ptr.as_ptr(), self.epoch, self.active_ms) == 1 }

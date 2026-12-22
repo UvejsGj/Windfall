@@ -414,13 +414,34 @@ fn channel_withdrawal_does_not_report_a_missing_reply() {
 }
 
 #[test]
-fn deferred_reply_observes_deadline_without_another_health_poll() {
+fn second_submission_cannot_hide_an_expired_reply() {
+    let good = awdl_data();
+    let mut session = Session::new().unwrap();
+    session.start(&LOCAL, 0).unwrap();
+    assert!(session.advance(9000)); // An idle session has no deadline.
+    let (_, first) = transmit::prepare(&mut session, &good, 6, 0).unwrap();
+    assert!(session.advance(4999));
+    transmit::prepare(&mut session, &good, 6, 1).unwrap();
+    assert!(session.advance(1));
+    assert!(matches!(
+        transmit::prepare(&mut session, &good, 6, 2),
+        Err(PhyError::NotReady)
+    ));
+    assert!(session.reply_expired());
+    assert_eq!(session.complete(first, true), None);
+    session.stop();
+    session.start(&LOCAL, 2).unwrap();
+    let (_, fresh) = transmit::prepare(&mut session, &good, 6, 2).unwrap();
+    assert_eq!(session.complete(fresh, true), Some(2));
+}
+
+#[test]
+fn deferred_reply_observes_deadline_without_any_health_poll() {
     let good = awdl_data();
     for delay in [4999, 5000, 5001] {
         let mut session = Session::new().unwrap();
         session.start(&LOCAL, 0).unwrap();
         let (_, request) = transmit::prepare(&mut session, &good, 6, 0).unwrap();
-        assert!(session.poll());
         assert!(session.advance(delay));
         assert_eq!(session.complete(request, true), (delay < 5000).then_some(0));
         assert_eq!(session.poll(), delay < 5000);

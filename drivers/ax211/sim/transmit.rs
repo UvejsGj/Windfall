@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn WfSimPrepareTx(
         state: *mut std::ffi::c_void,
         epoch: u64,
+        now_ms: u64,
         frame: *const u8,
         length: usize,
         channel: u32,
@@ -45,6 +46,7 @@ pub(super) fn prepare(
         WfSimPrepareTx(
             session.ptr.as_ptr(),
             session.epoch,
+            session.active_ms(),
             frame.as_ptr(),
             len,
             channel.into(),
