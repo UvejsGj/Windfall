@@ -56,6 +56,10 @@ during startup. Windfall keeps the connection closed if it gets the
 wrong reply or no reply at all. We still need to test startup on a
 separate PC with a signed driver.
 
+During startup, the simulator checks which card asked for each
+[calibration reply](../../docs/ax211.md#calibration-reply-ownership-in-the-simulator).
+A late reply from an earlier run cannot make either card appear ready.
+
 ## What works in the simulator
 
 Two virtual radios on one PC completed 50 consecutive round trips

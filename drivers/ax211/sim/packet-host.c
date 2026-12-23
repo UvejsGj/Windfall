@@ -6,13 +6,30 @@
 #include <stdlib.h>
 #include "packet-work.h"
 #include "channel.h"
-#include "pnvm-status.h"
+#include "pnvm-wait.h"
 
-// Zero is the only accepted status in our synthetic startup scenario.
-int WfSimCalibration(const unsigned char *record, size_t bytes)
+_Static_assert(sizeof(WF_PNVM_WAIT) == 40 && offsetof(WF_PNVM_WAIT, request) == 8 &&
+               offsetof(WF_PNVM_WAIT, record) == 28, "Check Rust calibration layout");
+
+int WfSimArm(WF_PNVM_WAIT *w, WF_PNVM_ID boot, WF_PNVM_ID request, unsigned tick, unsigned deadline)
 {
-    unsigned status;
-    return WfDecodePnvmStatus(record, bytes, 1, &status) && !status;
+    return WfPnvmArm(w, boot, request, tick, deadline);
+}
+
+int WfSimCapture(WF_PNVM_WAIT *w, WF_PNVM_ID request, unsigned tick,
+                 const unsigned char *record, size_t bytes)
+{
+    return WfPnvmCapture(w, request, tick, record, bytes);
+}
+
+int WfSimDispatch(WF_PNVM_WAIT *w, WF_PNVM_ID request, unsigned tick)
+{
+    return WfPnvmDispatch(w, request, tick);
+}
+
+void WfSimCancelCalibration(WF_PNVM_WAIT *w)
+{
+    WfPnvmStop(w);
 }
 
 // The Rust firmware model checks startup first. These callbacks only model

@@ -120,6 +120,7 @@ static size_t AddRecord(unsigned char *dst, unsigned type, unsigned length, unsi
 
 #include "startup-tests.h"
 #include "calibration-tests.h"
+#include "pnvm-wait-tests.h"
 
 static int FirmwareTests(const unsigned char *pci)
 {
@@ -341,6 +342,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(!WfValidReply(&report, sizeof(report)));
     CHECK(SessionTests(pci) == 0);
     CHECK(FirmwareTests(pci) == 0);
+    CHECK(CalibrationWaitTests() == 0);
     CHECK(RxTests(pci) == 0);
     CHECK(PacketTests(pci) == 0);
     CHECK(TransmitTests() == 0);

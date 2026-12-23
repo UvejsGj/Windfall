@@ -355,9 +355,8 @@ impl SimRadio {
             started: std::time::Instant::now(),
             sampled_ms: 0,
         };
-        for port in &mut link.ports {
-            port.firmware.boot()?;
-        }
+        let [left, right] = &mut link.ports;
+        Firmware::boot_pair(&mut left.firmware, &mut right.firmware)?;
         link.open_sessions()?;
         let link = Arc::new(Mutex::new(link));
         Ok((

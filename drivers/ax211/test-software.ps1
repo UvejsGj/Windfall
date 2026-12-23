@@ -144,6 +144,10 @@ try {
         $null = Assert-SoftwareLog 'baseline' $timerEvidence
         $null = Assert-SoftwareLog 'libraries' $timerEvidence 2
         $results.counts.timerCallbacksPerRun = 128
+        $ownership = '^PASS: calibration ownership and 720 capture, dispatch, stop and expiry orderings\.$'
+        $null = Assert-SoftwareLog 'baseline' $ownership
+        $null = Assert-SoftwareLog 'libraries' $ownership 2
+        $results.counts.calibrationOrderings = 720
         if ($FirmwareFixture) {
             $null = Assert-SoftwareLog 'libraries' '^PASS: 8 pinned calibration payloads and 16 boundary changes\. Memory only\.$' 2
             $results.counts.calibrationPayloads = 8

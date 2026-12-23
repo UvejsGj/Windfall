@@ -3,6 +3,19 @@
 #include <ntddk.h>
 #include "rx-snapshot.h"
 #include "transmit.h"
+#include "pnvm-wait.h"
+
+// Compile and analyze the passive capture path. No interrupt or device.
+WF_PNVM_RESULT WfOfflineCalibrationCapture(WF_PNVM_WAIT *wait, WF_PNVM_ID request,
+                                           unsigned tick, const unsigned char *record, size_t bytes)
+{
+    return WfPnvmCapture(wait, request, tick, record, bytes);
+}
+
+WF_PNVM_RESULT WfOfflineCalibrationDispatch(WF_PNVM_WAIT *wait, WF_PNVM_ID request, unsigned tick)
+{
+    return WfPnvmDispatch(wait, request, tick);
+}
 
 WF_PACKET_KIND WfPlanOfflineTx(const unsigned char *frame, size_t length,
                               const unsigned char sender[6], unsigned channel,

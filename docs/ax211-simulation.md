@@ -124,8 +124,10 @@ declines. No test resends an interrupted upload automatically.
   Each boot waits for simulated firmware, profile, calibration and queue acknowledgements
   within ten virtual ticks. Stale completions cannot start a new generation.
   The simulator and the [offline checker](ax211.md#compare-a-saved-calibration-reply)
-  decode the same 12-byte calibration notification. The simulator requires
-  zero status for the current boot before it accepts a queue acknowledgement.
+  decode the same 12-byte calibration notification. Both radios issue
+  [separate requests](ax211.md#calibration-reply-ownership-in-the-simulator)
+  before either receives a reply. The simulator processes replies in
+  reverse order and checks both for zero status before setting up queues.
   Failed boots require a reset. The events and timings are test inputs.
   No Intel code executes and no real calibration profile is selected.
 - Both endpoints supply the same synthetic [channel 6 reports](ax211.md#offline-station-and-channel-checks)
@@ -200,13 +202,16 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 38 Rust tests passed, including malformed sender and payload checks,
+All 44 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
 position repeat. Other tests cover two-way traffic with a full receive
 window, unrelated records and sleep with frames awaiting delivery.
 Startup tests change 14 byte positions independently on each endpoint.
+They also release a delayed reply from a separate thread after restart
+32 times. Each time, only the new request can complete startup. A malformed
+reply on either side cancels startup for both radios.
 The refresh test checks queued traffic before and after withdrawal.
 The simulator also packs incoming records into [shared pages](ax211.md#packed-pages-and-deferred-delivery).
 A 40-frame test reads across the 16-result boundary and interrupts the
@@ -217,7 +222,7 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite with both fixtures passed 416,258 checks in the regular
+The C host suite with both fixtures passed 431,499 checks in the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. Handoff, health checks and deferred
