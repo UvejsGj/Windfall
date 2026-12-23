@@ -3,6 +3,7 @@
 //! The phases and tick budget are test assumptions. The synthetic calibration
 //! completion uses the same record decoder as the offline checker.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 const COMPLETION: [u8; 12] = [8, 0, 0, 0, 0xfe, 0x0c, 0, 0x80, 0, 0, 0, 0];
@@ -85,12 +86,21 @@ pub(super) enum Event {
     QueuesReady,
 }
 
+// Single serialized FIFO for synthetic queue-zero calibration notifications.
+// Missing ownership and wrong lengths stay explicit until delivery.
+struct Reply {
+    owner: Option<Request>,
+    record: Option<[u8; 12]>,
+}
+
 #[derive(Default)]
 pub(super) struct Firmware {
     phase: Phase,
     generation: u64,
     tick: u32,
     wait: Wait,
+    inbox: VecDeque<Reply>,
+    before_issue: usize,
 }
 
 impl Firmware {
@@ -108,6 +118,7 @@ impl Firmware {
     fn cancel(&mut self) {
         // SAFETY: exclusive access to the checked layout. C retains no pointer.
         unsafe { WfSimCancelCalibration(&mut self.wait) };
+        self.clear_inbox();
         self.phase = Phase::Failed;
     }
 
@@ -125,12 +136,56 @@ impl Firmware {
         if let Some(Request(id)) = reserve(&LAST_REQUEST) {
             // SAFETY: the wait belongs exclusively to this endpoint.
             if unsafe { WfSimArm(&mut self.wait, generation, id, tick, Self::DEADLINE) == 1 } {
+                // Exclusive access makes this snapshot atomic with issue.
+                // No delivery can overtake an earlier entry in the FIFO.
+                self.before_issue = self.inbox.len();
                 self.phase = Phase::AwaitCalibration;
                 return Ok(Request(id));
             }
         }
         self.cancel();
         Err("calibration request unavailable")
+    }
+
+    const INBOX_LIMIT: usize = 8;
+
+    fn clear_inbox(&mut self) {
+        self.inbox.clear();
+        self.before_issue = 0;
+    }
+
+    fn enqueue(&mut self, owner: Option<Request>, record: &[u8]) -> Result<(), &'static str> {
+        if !matches!(self.phase, Phase::AwaitProfile | Phase::AwaitCalibration) {
+            return Err("calibration inbox closed");
+        }
+        if self.inbox.len() >= Self::INBOX_LIMIT {
+            self.cancel();
+            return Err("calibration inbox full");
+        }
+        self.inbox.push_back(Reply {
+            owner,
+            record: record.try_into().ok(),
+        });
+        Ok(())
+    }
+
+    fn receive(&mut self, tick: u32) -> Result<Event, &'static str> {
+        if self.phase != Phase::AwaitCalibration {
+            return Err("no pending calibration");
+        }
+        while let Some(reply) = self.inbox.pop_front() {
+            if self.before_issue > 0 {
+                self.before_issue -= 1;
+                continue;
+            }
+            let Some(owner) = reply.owner else { continue };
+            if owner.0 != self.wait.request {
+                continue;
+            }
+            let record = reply.record.as_ref().map_or(&[][..], |bytes| &bytes[..]);
+            return self.capture(owner, tick, record);
+        }
+        Err("no matching calibration reply")
     }
 
     // The producer carries the original request through any delay.
@@ -211,7 +266,10 @@ impl Firmware {
             (Phase::AwaitCalibration, Some(Event::Calibration(request))) => {
                 // SAFETY: dispatch reads the bounded copy under exclusive access.
                 match unsafe { WfSimDispatch(&mut self.wait, request.0, tick) } {
-                    2 => Phase::AwaitQueues,
+                    2 => {
+                        self.clear_inbox();
+                        Phase::AwaitQueues
+                    }
                     0 => return Err("no captured calibration reply"),
                     _ => {
                         self.cancel();
@@ -253,8 +311,10 @@ impl Firmware {
         let result = (|| {
             let (a, first) = left.start_profile()?;
             let (b, second) = right.start_profile()?;
-            let first_wake = left.capture(first, 3, replies[0])?;
-            let second_wake = right.capture(second, 3, replies[1])?;
+            left.enqueue(Some(first), replies[0])?;
+            right.enqueue(Some(second), replies[1])?;
+            let first_wake = left.receive(3)?;
+            let second_wake = right.receive(3)?;
             right.step(b, 4, Some(second_wake))?;
             left.step(a, 4, Some(first_wake))?;
             left.step(a, 5, Some(Event::QueuesReady))?;
@@ -270,7 +330,8 @@ impl Firmware {
     #[cfg(test)]
     pub fn boot(&mut self) -> Result<(), &'static str> {
         let (generation, request) = self.start_profile()?;
-        let wake = self.capture(request, 3, &COMPLETION)?;
+        self.enqueue(Some(request), &COMPLETION)?;
+        let wake = self.receive(3)?;
         self.step(generation, 3, Some(wake))?;
         self.step(generation, 4, Some(Event::QueuesReady))
     }
@@ -366,6 +427,63 @@ mod tests {
     }
 
     #[test]
+    fn backlog_is_never_eligible_even_with_a_misassigned_owner() {
+        let mut fw = Firmware::default();
+        for depth in 1..Firmware::INBOX_LIMIT {
+            let generation = fw.begin(FIXTURE).unwrap();
+            fw.step(generation, 1, Some(Event::Alive(FIXTURE.api)))
+                .unwrap();
+            for _ in 0..depth {
+                fw.enqueue(None, &COMPLETION).unwrap();
+            }
+            let current = fw.issue(generation, 2, FIXTURE.sku).unwrap();
+            // Fault injection: even labeling every preexisting slot with
+            // the new owner at read time cannot make any of them valid.
+            for stale in &mut fw.inbox {
+                stale.owner = Some(current);
+            }
+            assert!(fw.receive(u32::MAX).is_err());
+            assert_eq!((fw.before_issue, fw.tick), (0, 2));
+            assert!(fw.inbox.is_empty());
+            fw.enqueue(None, &COMPLETION).unwrap();
+            let mut bytes = COMPLETION;
+            fw.enqueue(Some(current), &bytes).unwrap();
+            bytes.fill(0xff);
+            fw.enqueue(Some(current), &bytes).unwrap();
+            let wake = fw.receive(3).unwrap();
+            fw.step(generation, 4, Some(wake)).unwrap();
+            assert!(fw.inbox.is_empty());
+            assert!(fw.enqueue(Some(current), &COMPLETION).is_err());
+            fw.step(generation, 5, Some(Event::QueuesReady)).unwrap();
+            fw.stop();
+        }
+    }
+
+    #[test]
+    fn full_inbox_or_missing_owner_never_authorizes_startup() {
+        let mut fw = Firmware::default();
+        let (generation, request) = waiting(&mut fw);
+        fw.enqueue(None, &COMPLETION).unwrap();
+        assert!(fw.receive(3).is_err());
+        assert!(fw.step(generation, 10, None).is_err());
+        assert!(fw.enqueue(Some(request), &COMPLETION).is_err());
+        fw.stop();
+        let (_, current) = waiting(&mut fw);
+        for _ in 0..Firmware::INBOX_LIMIT {
+            fw.enqueue(Some(request), &COMPLETION).unwrap();
+        }
+        assert!(fw.enqueue(Some(current), &COMPLETION).is_err());
+        assert!(fw.inbox.is_empty());
+        assert_eq!(fw.phase, Phase::Failed);
+        fw.stop();
+        let (_, next) = waiting(&mut fw);
+        fw.enqueue(Some(next), &COMPLETION).unwrap();
+        fw.stop();
+        assert!(fw.inbox.is_empty());
+        fw.boot().unwrap();
+    }
+
+    #[test]
     fn delayed_producer_cannot_attach_its_reply_to_a_restarted_endpoint() {
         use std::sync::mpsc::sync_channel;
         let mut fw = Firmware::default();
@@ -380,8 +498,10 @@ mod tests {
             let (generation, current) = waiting(&mut fw);
             release.send(()).unwrap();
             let (stale, data) = producer.join().unwrap();
-            assert!(fw.capture(stale, 10, &data).is_err());
-            let wake = fw.capture(current, 3, &COMPLETION).unwrap();
+            fw.enqueue(Some(stale), &data).unwrap();
+            assert!(fw.receive(10).is_err());
+            fw.enqueue(Some(current), &COMPLETION).unwrap();
+            let wake = fw.receive(3).unwrap();
             fw.step(generation, 4, Some(wake)).unwrap();
             fw.step(generation, 5, Some(Event::QueuesReady)).unwrap();
             assert!(fw.ready());

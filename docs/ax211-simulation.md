@@ -202,7 +202,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 44 Rust tests passed, including malformed sender and payload checks,
+All 46 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -212,6 +212,8 @@ Startup tests change 14 byte positions independently on each endpoint.
 They also release a delayed reply from a separate thread after restart
 32 times. Each time, only the new request can complete startup. A malformed
 reply on either side cancels startup for both radios.
+The simulator also tests one through seven preexisting entries, a full
+eight-entry queue, a missing owner and a stop with a reply still queued.
 The refresh test checks queued traffic before and after withdrawal.
 The simulator also packs incoming records into [shared pages](ax211.md#packed-pages-and-deferred-delivery).
 A 40-frame test reads across the 16-result boundary and interrupts the
