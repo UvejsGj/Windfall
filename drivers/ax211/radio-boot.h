@@ -1,0 +1,90 @@
+// Private passive interface between KMDF startup and the packet library.
+// No IOCTL, register address, file name or user buffer crosses it.
+#pragma once
+#include "calibration.h"
+#include "channel.h"
+#include "pnvm-wait.h"
+#include "stream.h"
+
+// CPU-owned snapshots. The producer puts the request captured at issue
+// beside each notification. Never assign a request when draining a page.
+typedef struct {
+    unsigned bytes, count;
+    WF_PNVM_ID first, owner[WF_PAGE_RECORDS];
+    unsigned char data[WF_RX_COPY_BYTES];
+} WF_RADIO_PAGE;
+
+typedef struct {
+    WF_PNVM_ID owner;
+    unsigned nvmBytes, mccBytes;
+    unsigned char nvm[WF_NVM_V4_BYTES], mcc[WF_MCC_MAX_BYTES];
+} WF_RADIO_CHANNEL;
+
+typedef struct {
+    unsigned char pnvm[WF_PNVM_SIZE];
+    unsigned char profile[WF_PNVM_SIZE];
+    WF_RADIO_PAGE page;
+    WF_RADIO_CHANNEL channel;
+} WF_RADIO_SCRATCH;
+
+// Internal CPU packet operations. The provider must drain all calls and
+// release this table and the device on detach, including a failed attach.
+typedef struct {
+    WF_PACKET_ID (*open)(WDFDEVICE, const unsigned char *, const unsigned char *, unsigned, unsigned, WF_QUEUE_PLAN *);
+    int (*bind)(WDFDEVICE, WF_PACKET_ID, const unsigned char *, size_t, const WF_QUEUE_PLAN *);
+    WF_PACKET_KIND (*tx)(WDFDEVICE, WF_PACKET_ID, const unsigned char *, size_t, unsigned, WF_PACKET_ID *, WF_TX_PLAN *);
+    WF_PACKET_KIND (*postRx)(WDFDEVICE, WF_PACKET_ID, WF_PACKET_ID *, WF_RX_POST *);
+    WF_STREAM_RESULT (*submit)(WDFDEVICE, const WF_STREAM_CONTEXT *, unsigned, const unsigned char *, size_t, WF_STREAM_WAKE *);
+    WF_STREAM_RESULT (*next)(WDFDEVICE, WF_PACKET_ID, WF_PACKET_ID *, WF_PACKET *);
+    int (*expired)(WDFDEVICE, WF_PACKET_ID);
+    int (*revoke)(WDFDEVICE, WF_PACKET_ID);
+} WF_RADIO_PACKETS;
+
+// The caller owns immutable images for the entire device lifetime. Operations
+// are synchronous at PASSIVE_LEVEL with a common absolute deadline in 100 ns
+// units. No operation may retain a buffer or use it for DMA. Issue snapshots
+// the last already-produced sequence before publishing the request. Sequence
+// numbers start at 1, are contiguous through the response, and never wrap.
+// There is intentionally no live transport implementation in the package.
+typedef struct {
+    const unsigned char *image, *pnvm;
+    size_t imageBytes, pnvmBytes;
+    NTSTATUS (*issue)(WDFDEVICE, WF_PNVM_ID request, ULONGLONG deadline,
+                      const unsigned char *data, WF_PROFILE_COPY layout, WF_PNVM_ID *fence);
+    NTSTATUS (*read)(WDFDEVICE, ULONGLONG deadline, WF_RADIO_PAGE *page);
+    NTSTATUS (*channels)(WDFDEVICE, WF_PNVM_ID request, ULONGLONG deadline, WF_RADIO_CHANNEL *out);
+    NTSTATUS (*attach)(WDFDEVICE, const WF_RADIO_PACKETS *packets);
+    void (*detach)(WDFDEVICE);
+} WF_RADIO_SOURCE;
+
+// Inspect the whole frozen page before accepting a matching record. An
+// unrelated notification cannot mask a corrupt suffix or a second reply.
+static inline WF_PNVM_RESULT WfRadioPage(const WF_RADIO_PAGE *p, WF_PNVM_ID fence,
+    WF_PNVM_ID *last, WF_PNVM_WAIT *wait, unsigned now)
+{
+    if (!p->count || p->count > WF_PAGE_RECORDS || p->bytes > sizeof(p->data) ||
+        !p->first || p->first <= *last || p->first > ~0ULL - (p->count - 1u) ||
+        (*last ? p->first - *last != 1 : p->first - 1 > fence))
+        return WfPnvmFailed;
+    const unsigned char *match = NULL;
+    unsigned offset = 0;
+    for (unsigned i = 0; i < p->count; ++i) {
+        if (offset + WF_FW_PREFIX > p->bytes) return WfPnvmFailed;
+        const unsigned char *record = p->data + offset;
+        unsigned length = (WfDword(record) & 0x3fffu) + 4u;
+        if (offset + length > p->bytes || !WfFwRecord(record, length)) return WfPnvmFailed;
+        if (p->first + i > fence) {
+            if (WfStreamClass(record) == WfRecordAlive) return WfPnvmFailed;
+            if (p->owner[i] == wait->request && record[4] == 0xfe && record[5] == 12) {
+                if (match || length != WF_PNVM_STATUS_BYTES) return WfPnvmFailed;
+                match = record;
+            }
+        }
+        offset += length;
+        if (i + 1 < p->count) offset = WfStreamAlign(offset);
+    }
+    if (offset != p->bytes) return WfPnvmFailed;
+    *last = p->first + (p->count - 1u);
+    if (!match) return WfPnvmStale;
+    return WfPnvmCapture(wait, wait->request, now, match, WF_PNVM_STATUS_BYTES);
+}

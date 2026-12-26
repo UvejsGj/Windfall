@@ -3,9 +3,9 @@
 // No file path, user pointer, IOCTL, radio interface or automatic restart.
 #pragma once
 #include "capture.h"
+#include "radio-boot.h"
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
-                           size_t bytes, WDFDEVICE *device);
+NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source, WDFDEVICE *device);
 
 // Driver-internal, synchronous software calls for a referenced device.
 // Input and output buffers must be disjoint, CPU-owned, and valid for the

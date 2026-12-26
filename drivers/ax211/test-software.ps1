@@ -144,6 +144,7 @@ try {
         $null = Assert-SoftwareLog 'baseline' $callbacks
         $null = Assert-SoftwareLog 'libraries' $callbacks 2
         $results.counts.probeCallbackCyclesPerRun = 64
+        $null = Assert-SoftwareLog 'libraries' '^PASS: integrated KMDF link check with no radio provider\.$'
         $timerEvidence = '^PASS: passive watchdog, quiet expiry and 128 Windows timer callback races\.$'
         $null = Assert-SoftwareLog 'baseline' $timerEvidence
         $null = Assert-SoftwareLog 'libraries' $timerEvidence 2
@@ -153,6 +154,9 @@ try {
         $null = Assert-SoftwareLog 'libraries' $ownership 2
         $results.counts.calibrationOrderings = 720
         if ($FirmwareFixture) {
+            $null = Assert-SoftwareLog 'libraries' '^PASS: integrated registration, 24 startup faults and 64 RX/TX cycles\. CPU only\.$' 2
+            $results.counts.integratedFaultsPerRun = 24
+            $results.counts.integratedCyclesPerRun = 64
             $null = Assert-SoftwareLog 'libraries' '^PASS: 8 pinned calibration payloads and 16 boundary changes\. Memory only\.$' 2
             $results.counts.calibrationPayloads = 8
         }

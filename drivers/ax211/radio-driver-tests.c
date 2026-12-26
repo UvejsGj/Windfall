@@ -1,0 +1,369 @@
+// Windows console test only. Compile the real registration, power and
+// packet callbacks. Substitute WDF services and the physical/IRQ boundary.
+#if defined(_KERNEL_MODE) || !defined(WF_RADIO_HOST_TEST)
+#error Not a driver source.
+#endif
+#include <ntddk.h>
+#include <wdf.h>
+#include <wdmguid.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "lifecycle-kmdf.h"
+#include "physical-kmdf.h"
+#include "startup-kmdf.h"
+#include "packet-fixture.h"
+
+static void Require(int ok, int line, const char *expr)
+{
+    if (!ok) {
+        fprintf(stderr, "Integrated test failed at %d: %s\n", line, expr);
+        exit(1);
+    }
+}
+#define CHECK(expr) Require(!!(expr), __LINE__, #expr)
+enum {
+    Normal, UnknownSku, OtherChip, NoAlive, BadIssue, Early, WrongOwner, Duplicate,
+    BadTail, BadStatus, Restart, Overflow, Timeout, LostRead, BadChannel, OldChannel,
+    LostChannel, FailedAttach, LostAttach, ChangedPnvm, StalePage, LateChannel,
+    SkippedPage, BackwardClock, LostIssue, End
+};
+static struct {
+    int fault, locked;
+    unsigned allocations, reads, stops, attaches, detaches, profile;
+    PVOID pool[5];
+    ULONGLONG time, deadline;
+    WF_PNVM_ID request;
+    WDFDEVICE device;
+    PFN_WDF_DRIVER_DEVICE_ADD add;
+    WDF_PNPPOWER_EVENT_CALLBACKS power;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR resource;
+    const WF_RADIO_PACKETS *packets;
+} rig;
+
+static NTSTATUS Allocate(size_t size, PVOID *out)
+{
+    CHECK(rig.allocations < RTL_NUMBER_OF(rig.pool));
+    *out = rig.pool[rig.allocations++] = calloc(1, size);
+    CHECK(*out);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS MakeDevice(PWDF_OBJECT_ATTRIBUTES attrs, WDFDEVICE *device)
+{
+    CHECK(!rig.device);
+    Allocate(attrs->ContextTypeInfo->ContextSize, (PVOID *)&rig.device);
+    *device = rig.device;
+    return STATUS_SUCCESS;
+}
+
+static ULONG BusRead(PVOID ctx, ULONG space, PVOID buffer, ULONG offset, ULONG size)
+{
+    const unsigned char prefix[] = {0x86,0x80,0x70,0x7a,2,0,0x10,0,0x11,0,0x80,2};
+    UCHAR *p = buffer;
+    CHECK(ctx == &rig && space == PCI_WHICHSPACE_CONFIG && !offset && size == 256);
+    memcpy(p, prefix, sizeof(prefix));
+    p[44] = 0x86; p[45] = 0x80; p[46] = 0x94;
+    p[0x34] = 0x40; p[0x40] = 1; p[0x3d] = 1;
+    return size;
+}
+static void Dereference(PVOID ctx) { CHECK(ctx == &rig); }
+static NTSTATUS Bus(PINTERFACE result)
+{
+    PBUS_INTERFACE_STANDARD bus = (PBUS_INTERFACE_STANDARD)result;
+    bus->Context = &rig;
+    bus->GetBusData = BusRead;
+    bus->InterfaceDereference = Dereference;
+    return STATUS_SUCCESS;
+}
+
+static void Lock(int acquire)
+{
+    CHECK(acquire != rig.locked);
+    rig.locked = acquire;
+}
+
+#undef KeQueryInterruptTime
+#define KeQueryInterruptTime() rig.time
+#define WdfDriverCreate(d,p,a,c,h) ((void)(d), (void)(p), rig.add = (c)->EvtDriverDeviceAdd, STATUS_SUCCESS)
+#define WdfObjectGetTypedContextWorker(h,t) ((PVOID)(h))
+#define WdfDeviceInitSetPnpPowerEventCallbacks(i,p) (rig.power = *(p))
+#define WdfDeviceCreate(i,a,d) MakeDevice(a,d)
+#define WdfFdoQueryForInterface(d,id,b,s,v,x) Bus(b)
+#define WdfCmResourceListGetCount(l) 1u
+#define WdfCmResourceListGetDescriptor(l,i) (&rig.resource)
+#define WdfMemoryCreate(a,p,t,s,m,b) ((void)(m), Allocate(s,b))
+#define WdfWaitLockCreate(a,l) (*(l) = (WDFWAITLOCK)&rig, STATUS_SUCCESS)
+#define WdfWaitLockAcquire(l,t) Lock(1)
+#define WdfWaitLockRelease(l) Lock(0)
+#define WdfWorkItemCreate(c,a,w) (*(w) = (WDFWORKITEM)&rig, STATUS_SUCCESS)
+#define WdfWorkItemFlush(w) CHECK(!rig.locked)
+#define WdfWorkItemEnqueue(w) CHECK(rig.locked)
+#define WdfWorkItemGetParentObject(w) ((void)(w), rig.device)
+#define WdfTimerGetParentObject(t) ((void)(t), rig.device)
+#define WdfTimerCreate(c,a,t) ((void)(a), *(t) = (WDFTIMER)&rig, STATUS_SUCCESS)
+#define WdfTimerStart(t,d) CHECK(rig.locked)
+#define WdfTimerStop(t,w) CHECK(!rig.locked)
+#include "lifecycle-kmdf.c"
+#include "radio-driver.c"
+
+static WF_RADIO_SOURCE source;
+static WF_PNVM profiles;
+static WF_PNVM_ID previous;
+static const unsigned char sender[6] = {2,1,2,3,4,5}, peer[6] = {2};
+
+const WF_RADIO_SOURCE *WfRadioSource(void) { return &source; }
+NTSTATUS WfStartupCreate(WDFDEVICE d, WDFINTERRUPT *out)
+{
+    *out = (WDFINTERRUPT)d;
+    return STATUS_SUCCESS;
+}
+NTSTATUS WfPhysicalOpen(WDFDEVICE d, WDFCMRESLIST raw, WDFCMRESLIST translated,
+                        volatile LONG *lost, WF_PHYSICAL **out)
+{
+    CHECK(d == rig.device && raw && translated && !*lost && !rig.locked);
+    *out = (WF_PHYSICAL *)&rig;
+    return STATUS_SUCCESS;
+}
+NTSTATUS WfPhysicalPrepare(WF_PHYSICAL *p, WDFINTERRUPT irq, const UCHAR *image, size_t bytes)
+{
+    CHECK(p && irq && image == source.image && bytes == WF_UCODE_SIZE && !rig.locked);
+    return STATUS_SUCCESS;
+}
+NTSTATUS WfStartupWait(WDFINTERRUPT irq, WF_ALIVE *alive, WF_REPORT *chip, volatile LONG *lost)
+{
+    CHECK(irq && !*lost && !rig.locked);
+    if (rig.fault == NoAlive) return STATUS_IO_TIMEOUT;
+    UCHAR pci[256] = {0};
+    BusRead(&rig, PCI_WHICHSPACE_CONFIG, pci, 0, sizeof(pci));
+    CHECK(WfReport(pci, WF_PCI_BYTES, rig.fault == OtherChip ? 0x430 : 0x370, 0x10d000, chip));
+    memcpy(alive->sku, profiles.profiles[rig.profile].sku, sizeof(alive->sku));
+    if (rig.fault == UnknownSku) memset(alive->sku, 0, sizeof(alive->sku));
+    return STATUS_SUCCESS;
+}
+NTSTATUS WfStartupRelease(WDFINTERRUPT irq)
+{
+    CHECK(irq && !rig.locked && !rig.packets);
+    ++rig.stops;
+    return STATUS_SUCCESS;
+}
+NTSTATUS WfStartupOffline(WDFINTERRUPT irq, int powered)
+{
+    CHECK(irq && !rig.locked && !rig.packets);
+    CHECK(powered == !Lost(WfOwner(rig.device)));
+    return STATUS_SUCCESS;
+}
+NTSTATUS WfPhysicalSleep(WF_PHYSICAL *p) { CHECK(p); return STATUS_SUCCESS; }
+NTSTATUS WfPhysicalClose(WF_PHYSICAL **p) { CHECK(*p); *p = NULL; return STATUS_SUCCESS; }
+
+static NTSTATUS Issue(WDFDEVICE d, WF_PNVM_ID request, ULONGLONG deadline,
+                      const UCHAR *data, WF_PROFILE_COPY layout, WF_PNVM_ID *fence)
+{
+    CHECK(d == rig.device && !rig.locked && request > previous && deadline > rig.time);
+    previous = rig.request = request;
+    rig.deadline = deadline;
+    rig.reads = 0;
+    const WF_PROFILE *p = &profiles.profiles[rig.profile];
+    CHECK(layout.firstBytes == p->bytes[0] && layout.totalBytes == p->bytes[0] + p->bytes[1]);
+    CHECK(!memcmp(data, source.pnvm + p->offset[0], p->bytes[0]));
+    CHECK(!memcmp(data + layout.firstBytes, source.pnvm + p->offset[1], p->bytes[1]));
+    *fence = rig.fault == Early ? 1024 : 10;
+    if (rig.fault == LostIssue) rig.power.EvtDeviceSurpriseRemoval(d);
+    return rig.fault == BadIssue ? STATUS_PENDING : STATUS_SUCCESS;
+}
+
+static NTSTATUS ReadPage(WDFDEVICE d, ULONGLONG deadline, WF_RADIO_PAGE *p)
+{
+    static const UCHAR ok[12] = {8,0,0,0,0xfe,12,0,128};
+    CHECK(d == rig.device && deadline == rig.deadline && !rig.locked);
+    ++rig.reads;
+    p->count = 3;
+    p->first = 10 + (rig.reads - 1) * 3;
+    p->bytes = 140;
+    for (unsigned i = 0; i < 3; ++i) {
+        memcpy(p->data + 64*i, ok, sizeof(ok));
+        p->owner[i] = rig.request;
+    }
+    p->data[8] = 1; // already queued before issue
+    p->owner[2] = rig.request - 1; // delayed notification
+    switch (rig.fault) {
+    case Normal:
+        if (rig.profile & 1) {
+            if (rig.reads == 1) p->owner[1] = 0;
+            else p->owner[0] = 0;
+        }
+        break;
+    case SkippedPage:
+        if (rig.reads == 1) p->owner[1] = 0;
+        else { p->owner[0] = 0; ++p->first; }
+        break;
+    case BackwardClock: --rig.time; break;
+    case WrongOwner: p->owner[0] = p->owner[1] = 0; break;
+    case Duplicate: p->owner[2] = rig.request; break;
+    case BadTail: --p->bytes; break;
+    case BadStatus: p->data[72] = 2; break;
+    case Restart: p->data[132] = 1; p->data[133] = 0; break;
+    case Overflow: p->first = ~0ULL; break;
+    case Timeout: rig.time = deadline; break;
+    case LostRead: rig.power.EvtDeviceSurpriseRemoval(d); break;
+    case StalePage:
+        p->first = 10;
+        if (rig.reads == 1) p->owner[1] = 0;
+        break;
+    default: break;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS Channels(WDFDEVICE d, WF_PNVM_ID request, ULONGLONG deadline, WF_RADIO_CHANNEL *c)
+{
+    CHECK(!rig.locked && d == rig.device && request == rig.request && deadline == rig.deadline);
+    c->owner = rig.fault == OldChannel ? request - 1 : request;
+    c->nvmBytes = sizeof(c->nvm);
+    c->mccBytes = sizeof(c->mcc);
+    c->nvm[8] = c->nvm[12] = c->nvm[16] = c->nvm[20] = 1;
+    c->nvm[24] = c->mcc[16] = 110;
+    c->nvm[48] = c->mcc[40] = 9;
+    c->nvm[49] = c->mcc[41] = 1;
+    if (rig.fault == BadChannel) c->nvm[48] = 0;
+    if (rig.fault == LostChannel) rig.power.EvtDeviceSurpriseRemoval(d);
+    if (rig.fault == LateChannel) rig.time = deadline;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS Attach(WDFDEVICE d, const WF_RADIO_PACKETS *packets)
+{
+    CHECK(!rig.locked && d == rig.device && !rig.packets && packets);
+    ++rig.attaches;
+    rig.packets = packets;
+    if (rig.fault == LostAttach) rig.power.EvtDeviceSurpriseRemoval(d);
+    return rig.fault == FailedAttach ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+
+static void Detach(WDFDEVICE d)
+{
+    WF_QUEUE_PLAN plan;
+    CHECK(!rig.locked && d == rig.device && rig.packets);
+    CHECK(!rig.packets->open(d, sender, peer, 6, 20, &plan));
+    ++rig.detaches;
+    rig.packets = NULL;
+}
+
+// Traverse the packet entry points handed to the provider, with no direct
+// calls to helpers on the happy path. Leave a TX outstanding for suspend.
+static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
+{
+    const WF_RADIO_PACKETS *p = rig.packets;
+    static const UCHAR station[96] = {3,0,0,0,2,0,0,0,2,0,0,0,0,0,0,0,2};
+    WF_QUEUE_PLAN plan;
+    WF_PACKET_ID epoch = p->open(d, sender, peer, 6, 20, &plan);
+    CHECK(epoch == expected && p->bind(d, epoch, station, sizeof(station), &plan));
+    UCHAR control[16] = {12,0,0,0,0x17,5,0,0,7,0,0,0,0xf0,0xff};
+    control[6] = (UCHAR)epoch;
+    WF_STREAM_CONTEXT origin = {epoch, ~0ULL, ~0ULL, {0}, 1, 0};
+    WF_STREAM_WAKE wake;
+    WF_PACKET_ID ticket, resolved;
+    WF_PACKET packet;
+    CHECK(p->submit(d, &origin, 1, control, sizeof(control), &wake) == WfStreamQueued);
+    CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamConfigured);
+
+    WF_RX_POST post;
+    CHECK(p->postRx(d, epoch - 1, &ticket, &post) == WfPacketClosed);
+    CHECK(p->postRx(d, epoch, &ticket, &post) == WfPacketPosted);
+    origin.rxTicket = ticket;
+    origin.cd[4] = post.bytes[0];
+    origin.phyAccepted = 0;
+    UCHAR wire[4096];
+    size_t n = PacketFixture(wire, 8, 0, 0);
+    memcpy(wire + 76, sender, 6);
+    memcpy(wire + 82, peer, 6);
+    CHECK(p->submit(d, &origin, 1, wire, n, &wake) == WfStreamQueued);
+    CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamData && resolved == ticket);
+    CHECK(packet.length == n - 72 && !memcmp(packet.payload, wire + 72, packet.length));
+    memcpy(wire + 76, peer, 6);
+    memcpy(wire + 82, sender, 6);
+    WF_TX_PLAN tx;
+    CHECK(p->tx(d, epoch, wire + 72, n - 72, 6, &ticket, &tx) == WfPacketData);
+    CHECK(!memcmp(tx.bytes + WF_TX_PREFIX, wire + 72, n - 72));
+}
+
+static void Run(int fault, unsigned cycles)
+{
+    memset(&rig, 0, sizeof(rig));
+    rig.fault = fault;
+    rig.time = 50000;
+    rig.resource.Type = CmResourceTypeInterrupt;
+    DRIVER_OBJECT obj = {0};
+    UNICODE_STRING path = {0};
+    CHECK(DriverEntry(&obj, &path) == STATUS_SUCCESS && rig.add);
+    CHECK(rig.add(NULL, (PWDFDEVICE_INIT)&rig) == STATUS_SUCCESS);
+    WDFDEVICE d = rig.device;
+    WDFCMRESLIST list = (WDFCMRESLIST)&rig.resource;
+    CHECK(rig.power.EvtDevicePrepareHardware(d, list, list) == STATUS_SUCCESS);
+    WF_OWNER *o = WfOwner(d);
+    for (unsigned i = 0; i < cycles; ++i) {
+        rig.profile = i % WF_PNVM_SKUS;
+        CHECK(rig.power.EvtDeviceD0Entry(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        if (fault == ChangedPnvm) ((PUCHAR)source.pnvm)[17] ^= 1;
+        NTSTATUS result = rig.power.EvtDeviceD0EntryPostInterruptsEnabled(d, WdfPowerDeviceD3);
+        if (fault == ChangedPnvm) ((PUCHAR)source.pnvm)[17] ^= 1;
+        CHECK(!o->wait.phase);
+        for (size_t b = 0; b < sizeof(*o->scratch); ++b) CHECK(!((PUCHAR)o->scratch)[b]);
+        if (fault == Normal) {
+            CHECK(result == STATUS_SUCCESS && o->packetAccess && rig.packets);
+            CHECK(rig.reads == 1 + (rig.profile & 1u));
+            Traffic(d, i + 1);
+        } else {
+            CHECK(!NT_SUCCESS(result) && !o->packetAccess && !rig.packets && rig.stops == 1);
+            CHECK(rig.attaches == (unsigned)(fault == FailedAttach || fault == LostAttach));
+            if (fault == Early || fault == WrongOwner) CHECK(rig.reads == WF_RADIO_PAGES);
+            if (fault == StalePage || fault == SkippedPage) CHECK(rig.reads == 2);
+            if (fault == LostIssue) CHECK(!rig.reads && result == STATUS_DEVICE_REMOVED);
+            if (fault == BackwardClock || fault == LateChannel || fault == Timeout)
+                CHECK(result == STATUS_IO_TIMEOUT);
+            if (fault == ChangedPnvm) CHECK(result == STATUS_INVALID_IMAGE_HASH);
+        }
+        CHECK(rig.power.EvtDeviceD0ExitPreInterruptsDisabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        CHECK(!o->packetAccess && !o->life.pending && !rig.packets && rig.stops == i+1);
+        CHECK(rig.power.EvtDeviceD0Exit(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    }
+    CHECK(rig.power.EvtDeviceReleaseHardware(d, list) == STATUS_SUCCESS);
+    CHECK(!occupied && !rig.locked && !rig.packets && rig.attaches == rig.detaches);
+    for (unsigned i = 0; i < rig.allocations; ++i) free(rig.pool[i]);
+}
+
+static PUCHAR LoadFixture(const wchar_t *path, size_t size)
+{
+    FILE *file = NULL;
+    CHECK(!_wfopen_s(&file, path, L"rb"));
+    PUCHAR data = malloc(size);
+    CHECK(data && fread(data, 1, size, file) == size && fgetc(file) == EOF && !ferror(file));
+    CHECK(!fclose(file));
+    return data;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    CHECK(argc == 3);
+    DRIVER_OBJECT obj = {0};
+    UNICODE_STRING path = {0};
+    CHECK(DriverEntry(&obj, &path) == STATUS_NOT_SUPPORTED && !rig.add);
+    PUCHAR fw = LoadFixture(argv[1], WF_UCODE_SIZE);
+    PUCHAR pnvm = LoadFixture(argv[2], WF_PNVM_SIZE);
+    source = (WF_RADIO_SOURCE){fw,pnvm,WF_UCODE_SIZE,WF_PNVM_SIZE,Issue,ReadPage,Channels,Attach,Detach};
+    WF_IMAGE info;
+    CHECK(CheckSource(&source, &info) == STATUS_SUCCESS);
+    CHECK(WfParsePnvm(pnvm, WF_PNVM_SIZE, &info, &profiles));
+    for (unsigned i = 0; i < 2; ++i) {
+        PUCHAR input = i ? pnvm : fw;
+        input[48] ^= 1;
+        CHECK(DriverEntry(&obj, &path) == STATUS_SUCCESS && rig.add);
+        CHECK(rig.add(NULL, (PWDFDEVICE_INIT)&rig) == STATUS_INVALID_IMAGE_HASH && !rig.allocations);
+        input[48] ^= 1;
+    }
+    for (int fault = Normal + 1; fault < End; ++fault) Run(fault, 1);
+    Run(Normal, 64);
+    free(pnvm);
+    free(fw);
+    printf("PASS: integrated registration, %d startup faults and 64 RX/TX cycles. CPU only.\n", End-1);
+    return 0;
+}

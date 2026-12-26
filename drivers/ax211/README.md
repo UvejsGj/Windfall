@@ -7,6 +7,12 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+We connected the Windows startup code to the send and receive code
+and [tested them together](../../docs/ax211.md#integrated-driver-check).
+The test used a simulated card and covered 64 power cycles and 24
+startup failures. The real card still needs a way to exchange those
+messages with Windfall. There is no driver to install for this test.
+
 We tested [Windows startup, sleep and removal](../../docs/ax211.md#windows-device-lifecycle)
 in software. The simulated card completed 64 power cycles. We also
 tested what happens if startup fails or the card stops responding.
@@ -88,6 +94,10 @@ operation. A different AX211 can have a different device ID. Even if the
 card is disconnected, leave the Intel driver installed.
 
 ## Keep a recovery copy
+
+Keep a [recovery plan](../../docs/ax211.md#recovery-plan-for-a-future-lab-session)
+and a verified copy of the Intel driver on a separate drive before any
+future hardware trial. The backup does not include your personal files.
 
 After a Windows update, use the [backup tool](../../docs/ax211.md#local-driver-backup)
 with `-VerifyOnly` to compare your saved ZIP with the installed Intel driver.

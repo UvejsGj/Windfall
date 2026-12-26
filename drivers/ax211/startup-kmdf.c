@@ -105,10 +105,12 @@ static BOOLEAN WfIsr(WDFINTERRUPT interrupt, ULONG message)
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity, volatile LONG *lost)
+NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity, WF_REPORT *chip,
+                        volatile LONG *lost)
 {
-    if (!identity || !lost) return STATUS_INVALID_PARAMETER;
+    if (!identity || !chip || !lost) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(identity, sizeof(*identity));
+    RtlZeroMemory(chip, sizeof(*chip));
     WF_KM_START *ctx = WfStartContext(interrupt);
     if (!ctx->enabled) return STATUS_INVALID_DEVICE_STATE;
     LARGE_INTEGER delay;
@@ -121,6 +123,8 @@ NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity, volatile LONG
         WdfInterruptAcquireLock(interrupt);
         if (InterlockedCompareExchange(lost, 0, 0)) WfCycleClose(&ctx->cycle);
         WF_START_STATE state = WfCyclePoll(&ctx->cycle, KeQueryInterruptTime() - ctx->started, identity);
+        // Take both observations from the same D0 cycle, under the IRQ lock.
+        if (state == WfIdentified) *chip = ctx->cycle.power.identity;
         WdfInterruptReleaseLock(interrupt);
         if (state == WfIdentified) return STATUS_SUCCESS;
         if (state == WfExpired) return STATUS_IO_TIMEOUT;

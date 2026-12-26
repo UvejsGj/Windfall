@@ -16,7 +16,8 @@ NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
 
 // D0EntryPostInterruptsEnabled. Success identifies the SKU only.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity, volatile LONG *lost);
+NTSTATUS WfStartupWait(WDFINTERRUPT interrupt, WF_ALIVE *identity, WF_REPORT *chip,
+                        volatile LONG *lost);
 
 // Serialized D0ExitPreInterruptsDisabled. Failure retains the memory and
 // requires external containment. Do not destroy the pool on this path.

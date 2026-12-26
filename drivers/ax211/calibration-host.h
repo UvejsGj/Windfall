@@ -4,9 +4,6 @@
 #include "calibration.h"
 #include "pinned.h"
 
-#define WF_PNVM_SIZE 55208u
-#define WF_PNVM_SHA256 "7340883F82BF6151C7494B32C73AEFC690817B1FD3F67C39FD54070AC8F30345"
-
 // Independently computed from the concatenated section payloads in file
 // order. Neither the markers nor record padding contribute to a digest.
 static int CheckCopies(const BYTE *source, DWORD length, const WF_IMAGE *image,

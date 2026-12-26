@@ -19,11 +19,14 @@ typedef struct {
     WDFTIMER packetTimer;
     WF_PACKET_WATCH watch;
     WF_PACKET_WORK pendingWork;
-    BOOLEAN packetAccess;
+    BOOLEAN packetAccess, attached;
     WF_PHYSICAL *physical;
     volatile LONG lost;
-    const unsigned char *image;
-    size_t bytes;
+    WF_RADIO_SOURCE source;
+    WF_IMAGE info;
+    WF_PNVM_ID boot;
+    WF_PNVM_WAIT wait;
+    WF_RADIO_SCRATCH *scratch;
     WF_VECTOR_MODE mode;
     WDFCMRESLIST raw, translated; // Borrowed only inside PrepareHardware.
     NTSTATUS error;
@@ -52,6 +55,8 @@ static int Lost(void *context)
     WF_OWNER *o = context;
     return InterlockedCompareExchange(&o->lost, 0, 0) != 0;
 }
+
+#include "radio-start.h"
 
 static int Record(WF_OWNER *o, NTSTATUS status)
 {
@@ -112,14 +117,20 @@ static int Start(void *context)
 {
     WF_OWNER *o = context;
     return VerifyVector(o) &&
-           Record(o, WfPhysicalPrepare(o->physical, o->irq, o->image, o->bytes));
+           Record(o, WfPhysicalPrepare(o->physical, o->irq, o->source.image, o->source.imageBytes));
 }
 
 static int Identify(void *context)
 {
     WF_OWNER *o = context;
-    WF_ALIVE identity;
-    NTSTATUS status = WfStartupWait(o->irq, &identity, &o->lost);
+    WF_ALIVE identity = {0};
+    WF_REPORT chip = {0};
+    NTSTATUS status = WfStartupWait(o->irq, &identity, &chip, &o->lost);
+    if (status == STATUS_SUCCESS) status = CheckRadio(o, &chip, &identity);
+    else if (NT_SUCCESS(status)) status = STATUS_DEVICE_PROTOCOL_ERROR;
+    WfPnvmStop(&o->wait);
+    RtlSecureZeroMemory(o->scratch, sizeof(*o->scratch));
+    RtlSecureZeroMemory(&chip, sizeof(chip));
     RtlSecureZeroMemory(&identity, sizeof(identity));
     return Record(o, status);
 }
@@ -148,14 +159,12 @@ static int Close(void *context)
 static const WF_LIFE_OPS Ops = {Lost, Bind, Start, Identify, Stop, Offline, Close};
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
-                           size_t bytes, WDFDEVICE *device)
+NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source, WDFDEVICE *device)
 {
-    if (!init || !*init || !device || !image || bytes != WF_UCODE_SIZE)
-        return STATUS_INVALID_PARAMETER;
+    if (!init || !*init || !device) return STATUS_INVALID_PARAMETER;
     WF_IMAGE info;
-    if (!WfParseImage(image, bytes, &info) || !info.packetVersions)
-        return STATUS_REVISION_MISMATCH;
+    NTSTATUS status = CheckSource(source, &info);
+    if (!NT_SUCCESS(status)) return status;
     WDF_PNPPOWER_EVENT_CALLBACKS power;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
     power.EvtDevicePrepareHardware = Prepare;
@@ -168,12 +177,12 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
     WdfDeviceInitSetPnpPowerEventCallbacks(*init, &power);
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WF_OWNER);
-    NTSTATUS status = WdfDeviceCreate(init, &attributes, device);
+    status = WdfDeviceCreate(init, &attributes, device);
     if (!NT_SUCCESS(status)) return status;
     WF_OWNER *o = WfOwner(*device);
     o->device = *device;
-    o->image = image;
-    o->bytes = bytes;
+    o->source = *source;
+    o->info = info;
     o->life.ops = &Ops;
     o->life.owner = o;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
@@ -199,6 +208,10 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const unsigned char *image,
     // Private CPU memory. No common buffer, device mapping or bus address.
     WDFMEMORY memory;
     PVOID storage = NULL;
+    status = WdfMemoryCreate(&attributes, PagedPool, 'bAfW', sizeof(WF_RADIO_SCRATCH), &memory, &storage);
+    if (!NT_SUCCESS(status)) return status;
+    RtlZeroMemory(storage, sizeof(WF_RADIO_SCRATCH));
+    o->scratch = storage;
     status = WdfMemoryCreate(&attributes, PagedPool, 'tAfW', sizeof(WF_TX_RING), &memory, &storage);
     if (!NT_SUCCESS(status)) return status;
     RtlZeroMemory(storage, sizeof(WF_TX_RING));
@@ -230,6 +243,12 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
     // The closed gate prevents enqueue after cancellation. Never flush
     // under the lock needed by a callback already waiting to run.
     if (!allow) {
+        // No new calls may pass the gate. Join the provider outside the
+        // packet lock before releasing any startup or power resources.
+        if (o->attached) {
+            o->attached = FALSE;
+            o->source.detach(o->device);
+        }
         WdfTimerStop(o->packetTimer, TRUE);
         WdfWorkItemFlush(o->packetWork);
     }
@@ -541,10 +560,23 @@ _Use_decl_annotations_
 static NTSTATUS Post(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
     UNREFERENCED_PARAMETER(previous);
+    static const WF_RADIO_PACKETS packets = {
+        WfLifecycleOpenWatched, WfLifecycleBindStation, WfLifecycleTx,
+        WfLifecyclePostRx, WfLifecycleSubmitPage, WfLifecycleNext,
+        WfLifecycleReplyExpired, WfLifecycleRevokeChannel
+    };
     WF_OWNER *o = WfOwner(device);
-    int ready = WfLifeIdentify(&o->life);
-    if (ready) PacketAccess(o, TRUE);
-    return Result(o, ready);
+    if (!WfLifeIdentify(&o->life)) return Result(o, 0);
+    PacketAccess(o, TRUE);
+    if (!Lost(o)) {
+        o->attached = TRUE;
+        NTSTATUS status = o->source.attach(device, &packets);
+        if (status == STATUS_SUCCESS && !Lost(o)) return Result(o, 1);
+        Record(o, NT_SUCCESS(status) ? STATUS_DEVICE_PROTOCOL_ERROR : status);
+    }
+    PacketAccess(o, FALSE);
+    if (WfLifeStop(&o->life)) o->life.phase = WfLifeFailed;
+    return Result(o, 0);
 }
 
 _Use_decl_annotations_

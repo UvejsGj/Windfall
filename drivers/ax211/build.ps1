@@ -43,17 +43,29 @@ $userPaths = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x
     "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64")
 
 # This target can run independently of every kernel build and has no SYS input.
-function Test-ProbeCallbacks([switch] $Sanitize) {
+function Test-DriverCallbacks([switch] $Sanitize, [switch] $Radio) {
     $name = if ($Sanitize) { 'probe-callbacks-asan' } else { 'probe-callbacks' }
+    $unit = 'probe-callback-tests.c'
+    $define = '/DWF_PROBE_HOST_TEST'
+    $arguments = @()
+    $libs = @()
     $extra = @()
     $expected = @('KERNEL32.dll')
+    if ($Radio) {
+        $name = $name.Replace('probe-', 'radio-')
+        $unit = 'radio-driver-tests.c'
+        $define = '/DWF_RADIO_HOST_TEST'
+        $arguments = @((Get-Item -LiteralPath $FirmwareFixture).FullName, (Get-Item -LiteralPath $PnvmFixture).FullName)
+        $libs += 'bcrypt.lib'
+        $expected += 'bcrypt.dll'
+    }
     if ($Sanitize) {
         $extra = @('/fsanitize=address','/Z7')
         $expected += 'clang_rt.asan_dynamic-x86_64.dll'
     }
-    & "$tools\cl.exe" @common @wdkHeaders /MT /DWF_PROBE_HOST_TEST /DWDF_EVERYTHING_ALWAYS_AVAILABLE @extra `
-        "$PSScriptRoot\probe-callback-tests.c" "/Fo$bin\$name.obj" "/Fe$bin\$name.exe" /link /WX /incremental:no @userPaths
-    if ($LASTEXITCODE) { throw 'Probe callback test compilation failed.' }
+    & "$tools\cl.exe" @common @wdkHeaders /MT $define /DWDF_EVERYTHING_ALWAYS_AVAILABLE @extra `
+        "$PSScriptRoot\$unit" "/Fo$bin\$name.obj" "/Fe$bin\$name.exe" /link /WX /incremental:no @userPaths @libs
+    if ($LASTEXITCODE) { throw "$name compilation failed." }
     $deps = & "$tools\dumpbin.exe" /nologo /dependents "$bin\$name.exe"
     if ($LASTEXITCODE) { throw 'Cannot inspect callback test dependencies.' }
     $images = @($deps | Where-Object { $_ -match '^\s+\S+\.(dll|sys|exe)\s*$' } | ForEach-Object { $_.Trim() })
@@ -61,13 +73,17 @@ function Test-ProbeCallbacks([switch] $Sanitize) {
     $previousPath = $env:PATH
     try {
         if ($Sanitize) { $env:PATH = "$tools;$previousPath" }
-        & "$bin\$name.exe"
-        if ($LASTEXITCODE) { throw 'Probe callback tests failed.' }
+        & "$bin\$name.exe" @arguments
+        if ($LASTEXITCODE) { throw "$name tests failed." }
     } finally { $env:PATH = $previousPath }
 }
-Test-ProbeCallbacks
-if ($SanitizeHostTests) { Test-ProbeCallbacks -Sanitize }
+Test-DriverCallbacks
+if ($SanitizeHostTests) { Test-DriverCallbacks -Sanitize }
 if ($ProbeCallbacksOnly) { return }
+if ($PnvmFixture) {
+    Test-DriverCallbacks -Radio
+    if ($SanitizeHostTests) { Test-DriverCallbacks -Radio -Sanitize }
+}
 
 $kernel = @('/kernel','/Zl') + $wdkHeaders
 & "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\driver.c" "/Fo$bin\driver.obj"
@@ -145,6 +161,22 @@ if ($BuildLifecycleLibrary) {
         Pop-Location
     }
     Write-Output 'Built static lifecycle library only. Neither SYS includes this code.'
+
+    # Resolve the entire entry-to-device graph. No runnable provider, INF,
+    # embedded firmware, service, installer or signing target for this check.
+    foreach ($unit in 'radio-driver','radio-link-check') {
+        & "$tools\cl.exe" @common @kernel @archiveFlags /analyze /analyze:external- /c "$PSScriptRoot\$unit.c" "/Fo$life\$unit.obj"
+        if ($LASTEXITCODE) { throw "Compilation failed for $unit." }
+    }
+    & "$tools\link.exe" @driverFlags "/out:$life\link-check.bin" "/map:$life\link-check.map" `
+        "$life\radio-driver.obj" "$life\radio-link-check.obj" "$life\WindfallLifecycle.lib" @driverLibs cng.lib
+    if ($LASTEXITCODE) { throw 'Integrated KMDF link check failed.' }
+    $map = Get-Content -LiteralPath "$life\link-check.map" -Raw
+    foreach ($symbol in 'DriverEntry','WfRadioSource','WfLifecycleCreate','WfPhysicalOpen',
+        'WfStartupWait','WfLifecycleOpenWatched','WfLifecycleTx','WfLifecycleNext','WfPhysicalClose') {
+        if ($map -notmatch "\b$symbol\b") { throw "Missing integrated symbol $symbol." }
+    }
+    Write-Output 'PASS: integrated KMDF link check with no radio provider.'
 }
 
 if ($BuildControllerLibrary) {
