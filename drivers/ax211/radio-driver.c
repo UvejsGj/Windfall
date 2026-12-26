@@ -4,7 +4,7 @@
 #include "lifecycle-kmdf.h"
 
 // The source is fixed for this image. No registry, filesystem or user input.
-// The link verification image supplies a function returning NULL.
+// The link verification image deliberately omits both firmware buffers.
 const WF_RADIO_SOURCE *WfRadioSource(void);
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD AddRadio;

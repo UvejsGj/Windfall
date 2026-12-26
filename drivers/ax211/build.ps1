@@ -173,10 +173,11 @@ if ($BuildLifecycleLibrary) {
     if ($LASTEXITCODE) { throw 'Integrated KMDF link check failed.' }
     $map = Get-Content -LiteralPath "$life\link-check.map" -Raw
     foreach ($symbol in 'DriverEntry','WfRadioSource','WfLifecycleCreate','WfPhysicalOpen',
-        'WfStartupWait','WfLifecycleOpenWatched','WfLifecycleTx','WfLifecycleNext','WfPhysicalClose') {
+        'WfStartupWait','WfLifecycleOpenWatched','WfLifecycleTx','WfLifecycleNext','WfPhysicalClose',
+        'WfLifecycleControl','WfPhysicalPort') {
         if ($map -notmatch "\b$symbol\b") { throw "Missing integrated symbol $symbol." }
     }
-    Write-Output 'PASS: integrated KMDF link check with no radio provider.'
+    Write-Output 'PASS: integrated KMDF link check with PCIe control, no firmware or packet attachment.'
 }
 
 if ($BuildControllerLibrary) {

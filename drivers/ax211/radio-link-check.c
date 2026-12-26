@@ -6,5 +6,5 @@
 
 const WF_RADIO_SOURCE *WfRadioSource(void)
 {
-    return NULL;
+    return WfLifecycleControl();
 }

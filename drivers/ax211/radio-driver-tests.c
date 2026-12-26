@@ -107,7 +107,14 @@ static void Lock(int acquire)
 #include "radio-driver.c"
 
 static WF_RADIO_SOURCE source;
+static WF_TRANSPORT mockPort;
+WF_TRANSPORT *WfPhysicalPort(WF_PHYSICAL *p)
+{
+    CHECK(p == (WF_PHYSICAL *)&rig && !rig.locked);
+    return &mockPort;
+}
 static WF_PNVM profiles;
+#include "radio-transport-tests.h"
 static WF_PNVM_ID previous;
 static const unsigned char sender[6] = {2,1,2,3,4,5}, peer[6] = {2};
 
@@ -137,12 +144,14 @@ NTSTATUS WfStartupWait(WDFINTERRUPT irq, WF_ALIVE *alive, WF_REPORT *chip, volat
     BusRead(&rig, PCI_WHICHSPACE_CONFIG, pci, 0, sizeof(pci));
     CHECK(WfReport(pci, WF_PCI_BYTES, rig.fault == OtherChip ? 0x430 : 0x370, 0x10d000, chip));
     memcpy(alive->sku, profiles.profiles[rig.profile].sku, sizeof(alive->sku));
+    if (source.issue == ControlIssue) CardStart(chip, alive);
     if (rig.fault == UnknownSku) memset(alive->sku, 0, sizeof(alive->sku));
     return STATUS_SUCCESS;
 }
 NTSTATUS WfStartupRelease(WDFINTERRUPT irq)
 {
     CHECK(irq && !rig.locked && !rig.packets);
+    if (source.issue == ControlIssue) CardStop();
     ++rig.stops;
     return STATUS_SUCCESS;
 }
@@ -310,7 +319,8 @@ static void Run(int fault, unsigned cycles)
         for (size_t b = 0; b < sizeof(*o->scratch); ++b) CHECK(!((PUCHAR)o->scratch)[b]);
         if (fault == Normal) {
             CHECK(result == STATUS_SUCCESS && o->packetAccess && rig.packets);
-            CHECK(rig.reads == 1 + (rig.profile & 1u));
+            if (source.issue == ControlIssue) CHECK(mockPort.phase == WfPortDone);
+            else CHECK(rig.reads == 1 + (rig.profile & 1u));
             Traffic(d, i + 1);
         } else {
             CHECK(!NT_SUCCESS(result) && !o->packetAccess && !rig.packets && rig.stops == 1);
@@ -362,6 +372,21 @@ int wmain(int argc, wchar_t **argv)
     }
     for (int fault = Normal + 1; fault < End; ++fault) Run(fault, 1);
     Run(Normal, 64);
+    source = *WfLifecycleControl();
+    CHECK(DriverEntry(&obj, &path) == STATUS_NOT_SUPPORTED);
+    CHECK(source.attach(NULL, NULL) == STATUS_NOT_SUPPORTED);
+    source.image = fw;
+    source.imageBytes = WF_UCODE_SIZE;
+    source.pnvm = pnvm;
+    source.pnvmBytes = WF_PNVM_SIZE;
+    // Even supplying both images in this harness cannot enable packets.
+    // Check the real attachment refusal and the resulting power unwind.
+    Run(End, 1);
+    source.attach = Attach;
+    source.detach = Detach;
+    Run(Normal, 4);
+    for (card.fault = 1; card.fault < PortEnd; ++card.fault) Run(End, 1);
+    printf("PASS: PCIe control transport, 4 profiles and %d injected faults. RAM only.\n", PortEnd-1);
     free(pnvm);
     free(fw);
     printf("PASS: integrated registration, %d startup faults and 64 RX/TX cycles. CPU only.\n", End-1);

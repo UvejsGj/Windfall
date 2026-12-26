@@ -4,6 +4,8 @@
 #pragma once
 #include "capture.h"
 #include "radio-boot.h"
+// Inert template with no firmware and no data-plane attachment.
+const WF_RADIO_SOURCE *WfLifecycleControl(void);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source, WDFDEVICE *device);
 

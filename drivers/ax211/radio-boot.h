@@ -45,7 +45,7 @@ typedef struct {
 // units. No operation may retain a buffer or use it for DMA. Issue snapshots
 // the last already-produced sequence before publishing the request. Sequence
 // numbers start at 1, are contiguous through the response, and never wrap.
-// There is intentionally no live transport implementation in the package.
+// The PCIe control implementation is confined to the offline link target.
 typedef struct {
     const unsigned char *image, *pnvm;
     size_t imageBytes, pnvmBytes;

@@ -57,6 +57,53 @@ static int Lost(void *context)
 }
 
 #include "radio-start.h"
+#include "radio-transport.h"
+
+// Only the serialized post-ALIVE path can request the private port.
+static WF_TRANSPORT *ControlPort(WDFDEVICE d)
+{
+    WF_OWNER *o = WfOwner(d);
+    return o->life.phase == WfLifeArmed && o->info.fragmentedPnvm &&
+           !Lost(o) && o->physical ? WfPhysicalPort(o->physical) : NULL;
+}
+
+static NTSTATUS ControlIssue(WDFDEVICE d, WF_PNVM_ID request, ULONGLONG deadline,
+    const unsigned char *data, WF_PROFILE_COPY layout, WF_PNVM_ID *fence)
+{
+    WF_TRANSPORT *t = ControlPort(d);
+    return t && WfPortIssue(t, request, deadline, data, layout, fence) ?
+           STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static NTSTATUS ControlPage(WDFDEVICE d, ULONGLONG deadline, WF_RADIO_PAGE *out)
+{
+    WF_TRANSPORT *t = ControlPort(d);
+    return t && WfPortRead(t, deadline, out) ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static NTSTATUS ControlChannels(WDFDEVICE d, WF_PNVM_ID request, ULONGLONG deadline,
+                                WF_RADIO_CHANNEL *out)
+{
+    WF_TRANSPORT *t = ControlPort(d);
+    return t && WfPortChannels(t, request, deadline, out) ?
+           STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static NTSTATUS NoPacketRadio(WDFDEVICE d, const WF_RADIO_PACKETS *packets)
+{
+    UNREFERENCED_PARAMETER(d);
+    UNREFERENCED_PARAMETER(packets);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static void NoPacketDetach(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
+
+const WF_RADIO_SOURCE *WfLifecycleControl(void)
+{
+    static const WF_RADIO_SOURCE source = {NULL, NULL, 0, 0, ControlIssue, ControlPage,
+                                           ControlChannels, NoPacketRadio, NoPacketDetach};
+    return &source;
+}
 
 static int Record(WF_OWNER *o, NTSTATUS status)
 {

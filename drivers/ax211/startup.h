@@ -10,6 +10,11 @@
 #define WF_SCRATCH_BYTES 1660u
 #define WF_SCRATCH_FULL (WF_SCRATCH_BYTES + 8u * 8u)
 #define WF_COMMAND_BYTES (128u * 256u)
+// Keep the published ring and scratch lengths unchanged. Reserve private,
+// device-read-only tails for calibration and four non-recycled commands.
+#define WF_FRAGMENT_BYTES (4u * WF_RX_PAGE)
+#define WF_SCRATCH_ALLOC (2u * WF_RX_PAGE + 2u * WF_FRAGMENT_BYTES)
+#define WF_COMMAND_ALLOC (WF_COMMAND_BYTES + WF_RX_PAGE)
 enum { WfContextV2, WfScratch, WfCommands, WfLoader, WfFirstSection,
        WfStageLimit = WfFirstSection + WfGroups * WF_GROUP_LIMIT };
 
@@ -89,8 +94,8 @@ static inline int WfStage(WF_STAGE *s, const WF_REPORT *r, const WF_RX *rx,
     s->allocator = *a;
     unsigned char *ctx = WfNewBlock(s, rx, view, WF_RX_PAGE);
     if (!ctx) goto fail;
-    unsigned char *scratch = WfNewBlock(s, rx, view, WF_RX_PAGE);
-    if (!scratch || !WfNewBlock(s, rx, view, WF_COMMAND_BYTES)) goto fail;
+    unsigned char *scratch = WfNewBlock(s, rx, view, WF_SCRATCH_ALLOC);
+    if (!scratch || !WfNewBlock(s, rx, view, WF_COMMAND_ALLOC)) goto fail;
     unsigned char *loader = WfNewBlock(s, rx, view, WF_IML_BYTES);
     if (!loader) goto fail;
 

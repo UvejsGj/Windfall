@@ -24,7 +24,8 @@ static NTSTATUS CheckSource(const WF_RADIO_SOURCE *s, WF_IMAGE *image)
         !Pinned(s->pnvm, WF_PNVM_SIZE, WF_PNVM_SHA256)) return STATUS_INVALID_IMAGE_HASH;
     WF_PNVM profiles;
     if (!WfParseImage(s->image, s->imageBytes, image) || !WfRadioFixture(image) ||
-        !image->resetHandshake || !WfParsePnvm(s->pnvm, s->pnvmBytes, image, &profiles))
+        !image->resetHandshake || !image->fragmentedPnvm ||
+        !WfParsePnvm(s->pnvm, s->pnvmBytes, image, &profiles))
         return STATUS_REVISION_MISMATCH;
     return STATUS_SUCCESS;
 }

@@ -2,6 +2,9 @@
 // All calls except loss notification are serialized by the device owner.
 #pragma once
 typedef struct WF_PHYSICAL WF_PHYSICAL;
+struct WF_TRANSPORT;
+_IRQL_requires_(PASSIVE_LEVEL)
+struct WF_TRANSPORT *WfPhysicalPort(WF_PHYSICAL *p);
 
 // Shared loss latch belongs to the device, outliving any one BAR mapping.
 _IRQL_requires_(PASSIVE_LEVEL)

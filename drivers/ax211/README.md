@@ -7,15 +7,15 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-We connected the Windows startup code to the send and receive code
-and [tested them together](../../docs/ax211.md#integrated-driver-check).
-The test used a simulated card and covered 64 power cycles and 24
-startup failures. The real card still needs a way to exchange those
-messages with Windfall. There is no driver to install for this test.
+Windfall now has code to [send startup commands to the AX211](../../docs/ax211.md#pcie-startup-transport)
+and check its replies. We tested four calibration profiles and 33 ways
+startup can go wrong on a simulated card. The real card still needs
+testing, and sending or receiving files through it stays disabled.
+There is no driver to install for this test.
 
 We tested [Windows startup, sleep and removal](../../docs/ax211.md#windows-device-lifecycle)
-in software. The simulated card completed 64 power cycles. We also
-tested what happens if startup fails or the card stops responding.
+in software. The [combined startup and file transfer tests](../../docs/ax211.md#integrated-driver-check)
+covered 64 power cycles and 24 startup failures.
 
 Windfall now recovers memory after an interrupted startup. If the
 firmware stops responding, it can ask Windows to reset just the card.

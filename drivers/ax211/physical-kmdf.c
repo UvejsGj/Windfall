@@ -6,6 +6,7 @@
 #include "physical-kmdf.h"
 #include "startup-kmdf.h"
 #include "physical.h"
+#include "radio-transport.h"
 #include "pci-kmdf.h"
 
 #define WF_PHYS_TAG 'pAfW'
@@ -30,6 +31,7 @@ struct WF_PHYSICAL {
     PIOMMU_DMA_DEVICE token;
     PIOMMU_DMA_DOMAIN domain;
     WF_REMAP remap;
+    WF_TRANSPORT transport;
     WF_PRIVATE_PAGE pages[WF_DMA_SLOTS];
     unsigned count;
     BOOLEAN attached, attempted, unexpectedAddress, retain;
@@ -248,16 +250,58 @@ static int Empty(void *context)
     return p->attached && !p->remap.mapped && !p->remap.dirty && !p->unexpectedAddress;
 }
 
+static int PortMapped(void *context)
+{
+    WF_PHYSICAL *p = context;
+    return Present(p) && p->base && p->attempted && p->attached && p->domain &&
+           !p->unexpectedAddress && p->count == WF_DMA_SLOTS &&
+           p->remap.mapped == WF_DMA_SLOTS && !p->remap.dirty &&
+           p->remap.consumed && !p->remap.revoked && !p->stop.requested && !p->stop.lost;
+}
+
+static WF_U64 PortClock(void *context)
+{
+    UNREFERENCED_PARAMETER(context);
+    return KeQueryInterruptTime();
+}
+
+static void PortPause(void *context)
+{
+    UNREFERENCED_PARAMETER(context);
+    ControlDelay(1000);
+}
+
+// Separate from both the power and reset write policies. Only the fixed
+// PNVM notification and the next queue-zero pointer can pass this boundary.
+static int PortWrite(void *context, unsigned reg, unsigned value)
+{
+    WF_PHYSICAL *p = context;
+    WF_TRANSPORT *t = &p->transport;
+    if (!PortMapped(p) || PortClock(p) >= t->deadline) return 0;
+    return WfPortAllowsWrite(t, reg, value) && WriteBar(p, reg, value);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_TRANSPORT *WfPhysicalPort(WF_PHYSICAL *p)
+{
+    return p && PortMapped(p) && p->transport.io.memory ? &p->transport : NULL;
+}
+
 static int Grant(void *context, const WF_START_MEMORY *m)
 {
     WF_PHYSICAL *p = context;
-    return Empty(p) && p->count == WF_DMA_SLOTS && WfGrantPages(&p->remap, m) &&
-           !p->unexpectedAddress && Present(p);
+    if (!Empty(p) || p->count != WF_DMA_SLOTS || !WfGrantPages(&p->remap, m) ||
+        !PortMapped(p)) return 0;
+    WF_RADIO_PORT port = {m, ViewPage, &p->stop, p, PortClock, PortMapped,
+                          OrderMemory, PortPause, PortWrite};
+    p->transport.io = port;
+    return 1;
 }
 
 static int Revoke(void *context)
 {
     WF_PHYSICAL *p = context;
+    RtlSecureZeroMemory(&p->transport, sizeof(p->transport));
     return WfRevokePages(&p->remap) && Empty(p);
 }
 

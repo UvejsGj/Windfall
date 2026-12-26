@@ -58,6 +58,7 @@ static inline int WfRadioVersions(const unsigned char *p, size_t n, WF_RADIO_VER
 
 typedef struct {
     unsigned int api, build, mac, rf, processors, sections, aliveVersion, resetHandshake;
+    unsigned int fragmentedPnvm;
     WF_LAYOUT layout;
     unsigned packetVersions;
     WF_RADIO_VERSIONS radio;
@@ -124,11 +125,12 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
     while (cursor.left) {
         if (!WfNextRecord(&cursor, &r)) return 0;
         switch (r.type) {
-        case 30: // ENABLED_CAPABILITIES, bit 57 in the pinned image
+        case 30: // ENABLED_CAPABILITIES, bits 32 and 57 in word 1
             if (r.length != 8) return 0;
             if (WfDword(r.data) == 1) {
                 if (resetWord) return 0;
                 resetWord = 1;
+                info.fragmentedPnvm = WfDword(r.data + 4) & 1u;
                 info.resetHandshake = (WfDword(r.data + 4) >> 25) & 1u;
             } else if (WfDword(r.data) == 2) {
                 if (mccWord) return 0;

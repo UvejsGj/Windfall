@@ -39,7 +39,7 @@ typedef char WF_RX_BATCH[WF_RX_SEED < WF_RX_SLOTS && WF_RX_SEED % 8 == 0 ? 1 : -
 typedef struct {
     WF_BLOCK blocks[WfRxBlockCount];
     unsigned char *cpu[WfRxBlockCount];
-    unsigned count, prepared, aliveSeen;
+    unsigned count, prepared, aliveSeen; // zero or the consumed one-based tag
 } WF_RX;
 
 typedef unsigned char *(*WF_CPU_VIEW)(void *handle);
@@ -179,6 +179,6 @@ static inline int WfRxTakeAlive(WF_RX *rx, unsigned slot, unsigned version, WF_A
     const unsigned char *slab = rx->cpu[WfSlab0 + page / WF_RX_SLAB_PAGES];
     if (!slab || !WfDecodeAlive(slab + (page % WF_RX_SLAB_PAGES) * WF_RX_PAGE,
                                 WF_RX_PAGE, version, out)) return 0;
-    rx->aliveSeen = 1;
+    rx->aliveSeen = id;
     return 1;
 }

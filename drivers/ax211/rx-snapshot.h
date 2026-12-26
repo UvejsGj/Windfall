@@ -36,7 +36,7 @@ static inline int WfDecodeRxSnapshot(WF_RX *rx, WF_RX_RESULT_SET *out)
         !WfRxTakeAlive(rx, 0, WF_ALIVE_VERSION, &out->identity)) return 0;
 
     unsigned char seen[WF_RX_SEED] = {0};
-    seen[cd[0].id - 1u] = 1; // WfRxTakeAlive validated the first tag.
+    seen[rx->aliveSeen - 1u] = 1;
     for (unsigned i = 1; i < done; ++i) {
         unsigned tag = cd[i].id;
         if (cd[i].flags || !tag || tag > WF_RX_SEED || seen[tag - 1u]) goto fault;
