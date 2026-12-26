@@ -33,11 +33,9 @@ public sealed class T2uTransport : IAirDropTransport
     private long _id;
     private bool _started;
     private Task? _pump;
-    private TaskCompletionSource<string>? _simulationFault;
-    private volatile bool _replyExpired;
-    internal bool SimulatedChannelRevoked =>
-        Volatile.Read(ref _simulationFault)?.Task is { IsCompletedSuccessfully: true, Result: "channel-revoked" };
-    internal bool SimulatedRenewalFailed { get; private set; }
+    private readonly Ax211SimulationControl? _simulationControl;
+    internal bool SimulatedSessionRetired => _simulationControl?.Retired == true;
+    internal bool SimulatedRenewalFailed => _simulationControl?.RenewalFailed == true;
     private AwdlLink _link = null!;
     private volatile ServiceAssembler _assembler = null!;
 
@@ -46,6 +44,7 @@ public sealed class T2uTransport : IAirDropTransport
     {
         if (interop && !simulate) throw new ArgumentException("Interop is a simulation only.");
         _mode = interop ? "--interop" : simulate ? "--simulate" : "--t2u";
+        if (_mode == "--simulate") _simulationControl = new();
         var utf8 = new UTF8Encoding(false);
         _child = new Process { StartInfo = new ProcessStartInfo(Path.GetFullPath(helper), _mode)
         {
@@ -131,35 +130,33 @@ public sealed class T2uTransport : IAirDropTransport
 
     // At most one fault per isolated helper. No radio or interop commands.
     internal Task RevokeSimulatedChannelAsync(CancellationToken ct)
-        => InjectAsync("revoke-channel", "channel-revoked", ct);
+        => InjectAsync("revoke-channel", ct);
 
     internal Task LoseSimulatedReplyAsync(CancellationToken ct)
-        => InjectAsync("lose-reply", "reply-loss-armed", ct);
+        => InjectAsync("lose-reply", ct);
 
     internal Task RejectSimulatedRenewalAsync(CancellationToken ct)
-        => InjectAsync("reject-renewal", "renewal-fault-armed", ct);
+        => InjectAsync("reject-renewal", ct);
 
-    private async Task InjectAsync(string op, string expected, CancellationToken ct)
+    private async Task InjectAsync(string op, CancellationToken ct)
     {
-        if (_mode != "--simulate" || _pump is null || RadioStopped)
+        if (_simulationControl is null || _pump is null || RadioStopped)
             throw new InvalidOperationException("Expected a running loopback simulator.");
         ct.ThrowIfCancellationRequested();
-        var ack = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Interlocked.CompareExchange(ref _simulationFault, ack, null) is not null)
-            throw new InvalidOperationException("A simulator fault was already requested.");
+        var ack = _simulationControl.Request(op);
         await WriteAsync(new { op }, ct);
-        await Task.WhenAny(ack.Task, _pump).WaitAsync(TimeSpan.FromSeconds(5), ct);
-        if (!ack.Task.IsCompletedSuccessfully || await ack.Task != expected)
+        await Task.WhenAny(ack, _pump).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        if (!ack.IsCompletedSuccessfully)
             throw new IOException("Simulator did not confirm the requested fault.");
     }
 
     internal async Task<bool> ConfirmReplyExpiryAsync(CancellationToken ct)
     {
-        if (_mode != "--simulate" || _pump is null) return false;
+        if (_simulationControl is null || _pump is null) return false;
         // The data pipe may close before the final control event is read.
         try { await _pump.WaitAsync(TimeSpan.FromSeconds(2), ct); }
         catch (TimeoutException) { return false; }
-        return _replyExpired;
+        return _simulationControl.ReplyExpired;
     }
 
     private async Task PumpAsync()
@@ -172,19 +169,7 @@ public sealed class T2uTransport : IAirDropTransport
             {
                 var e = await NextAsync(ct);
                 string? kind = e.GetProperty("event").GetString();
-                if (_mode == "--simulate" && kind is ("channel-revoked" or "reply-loss-armed" or "renewal-fault-armed") &&
-                    Volatile.Read(ref _simulationFault)?.TrySetResult(kind) == true) continue;
-                if (_mode == "--simulate" && kind == "renewal-failed" &&
-                    Volatile.Read(ref _simulationFault)?.Task is { IsCompletedSuccessfully: true, Result: "renewal-fault-armed" })
-                {
-                    SimulatedRenewalFailed = true;
-                    throw new IOException("The simulated AX211 rejected the replacement queue.");
-                }
-                if (_mode == "--simulate" && kind == "reply-expired")
-                {
-                    _replyExpired = true;
-                    throw new IOException("Simulated AX211 transmit reply expired.");
-                }
+                if (_simulationControl?.Handle(kind) == true) continue;
                 if (kind == "synced")
                 {
                     RefreshBrowse();

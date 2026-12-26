@@ -181,9 +181,11 @@ try {
             $null = Assert-SoftwareLog 'libraries' '^PASS: 28 mixed IRQ scenarios, 65536 sends and 16 ring wraps\. RAM only\.$' 2
             $results.counts.mixedIrqScenariosPerRun = 28
             $results.counts.mixedIrqSequenceSendsPerRun = 65536
-            $null = Assert-SoftwareLog 'libraries' '^PASS: 50 scheduler renewal scenarios, 2031616 sustained sends\. RAM only\.$' 2
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 52 scheduler renewal scenarios, 2031616 sustained sends\. RAM only\.$' 2
             $null = Assert-SoftwareLog 'libraries' '^PASS: 65537 more sends after queue ID exhaustion and a fresh DMA lifetime\. RAM only\.$' 2
-            $results.counts.renewalScenariosPerRun = 50
+            $results.counts.renewalScenariosPerRun = 52
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 2688 single-bit renewal changes, 20 valid alternate assignments\. RAM only\.$' 2
+            $results.counts.renewalBitChangesPerRun = 2688
             $results.counts.renewalResumeSendsPerRun = 65537
             $results.counts.renewalSendsPerRun = 2031616
             $null = Assert-SoftwareLog 'libraries' '^PASS: 128 threaded renewal races, both scheduler commands\. RAM only\.$' 2

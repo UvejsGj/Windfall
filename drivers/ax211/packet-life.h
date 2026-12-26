@@ -290,6 +290,32 @@ static inline int WfLifeCurrent(WF_LIFE *l, WF_PACKET_ID epoch)
     return 0;
 }
 
+// Filtering is identical for a real submission and the frame that asks
+// for a queue change. Only the former may reserve a ticket or slot.
+static inline WF_PACKET_KIND WfLifePlanTx(WF_LIFE *l, const unsigned char *frame,
+                                          size_t length, unsigned channel)
+{
+    WF_TX_PLAN *plan = &l->tx->scratch;
+    unsigned pos = WfQueuePosition(&l->queue, l->nextTx);
+    WF_PACKET_KIND kind = WfPrepareAwdlTx(frame, length, l->sender, channel, pos & 255u, plan);
+    // Multicast discovery shares the simulated link. Unicast belongs
+    // only to the peer selected before queue setup.
+    if ((kind == WfPacketData || kind == WfPacketAction) &&
+        !(frame[4] & 1u) && memcmp(frame + 4, l->peer, 6)) {
+        memset(plan, 0, sizeof(*plan));
+        return WfPacketFiltered;
+    }
+    return kind;
+}
+
+static inline WF_PACKET_KIND WfLifeInspectTx(WF_LIFE *l, const unsigned char *frame,
+                                             size_t length, unsigned channel)
+{
+    WF_PACKET_KIND kind = WfLifePlanTx(l, frame, length, channel);
+    memset(&l->tx->scratch, 0, sizeof(l->tx->scratch));
+    return kind;
+}
+
 // Prepare a private command without releasing it to the transport.
 static inline WF_PACKET_KIND WfLifeStageTx(WF_LIFE *l, WF_PACKET_ID epoch,
                                            const unsigned char *frame, size_t length,
@@ -300,15 +326,8 @@ static inline WF_PACKET_KIND WfLifeStageTx(WF_LIFE *l, WF_PACKET_ID epoch,
     if (!WfLifeCurrent(l, epoch) || l->nextTx == ~0ULL) return WfPacketClosed;
     if (l->queue.renewing || l->pending >= WF_PACKET_WINDOW) return WfPacketFull;
     WF_TX_PLAN *plan = &l->tx->scratch;
-    unsigned pos = WfQueuePosition(&l->queue, l->nextTx);
-    WF_PACKET_KIND kind = WfPrepareAwdlTx(frame, length, l->sender, channel, pos & 255u, plan);
+    WF_PACKET_KIND kind = WfLifePlanTx(l, frame, length, channel);
     if (kind == WfPacketData || kind == WfPacketAction) {
-        // Multicast discovery still shares the simulated link. Unicast
-        // traffic belongs only to the peer selected before queue setup.
-        if (!(frame[4] & 1u) && memcmp(frame + 4, l->peer, 6)) {
-            memset(plan, 0, sizeof(*plan));
-            return WfPacketFiltered;
-        }
         plan->bytes[3] = (unsigned char)l->queue.id;
         if (!WfTxStage(l->tx, &l->queue, l->nextTx, plan) || !WfLifeCurrent(l, epoch)) {
             WfLifeDrain(l);

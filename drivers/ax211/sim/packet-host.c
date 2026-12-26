@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <stdlib.h>
+#define WF_SIM_PACKET_GENERATION 1
 #include "packet-work.h"
 #include "channel.h"
 #include "pnvm-wait.h"
@@ -227,6 +228,17 @@ int WfSimScheduler(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first)
 {
     WF_SIM_PORT *s = (WF_SIM_PORT *)l;
     return WfLifeCurrent(l, epoch) && l->nextTx == first && WfRenewEnable(&s->port, l, epoch);
+}
+
+// Check the triggering frame without reserving it or exposing mapped
+// storage. The actual submission still validates the frame independently.
+unsigned WfSimCheckRenewTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *frame,
+                           size_t length, unsigned channel)
+{
+    WF_PACKET_PORT *p = &((WF_SIM_PORT *)l)->port;
+    if (!WfLifeCurrent(l, epoch) || !WfRenewDue(p, l) || l->pending || l->queue.renewing)
+        return WfPacketClosed;
+    return (unsigned)WfLifeInspectTx(l, frame, length, channel);
 }
 
 // The link mutex owns both endpoints. A copied control command is the

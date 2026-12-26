@@ -52,6 +52,13 @@ const _: () = assert!(
 
 unsafe extern "C" {
     fn WfSimScheduler(state: *mut c_void, epoch: u64, first: u64) -> i32;
+    fn WfSimCheckRenewTx(
+        state: *mut c_void,
+        epoch: u64,
+        frame: *const u8,
+        len: usize,
+        channel: u32,
+    ) -> u32;
     fn WfSimRenew(
         state: *mut c_void,
         epoch: u64,
@@ -136,6 +143,8 @@ impl Scheduler {
         state: NonNull<c_void>,
         ticket: u64,
         now: u64,
+        frame: &[u8],
+        channel: u8,
     ) -> Result<(u8, u16), PhyError> {
         if self.epoch == 0 || ticket != self.issued || ticket < self.first {
             return Err(PhyError::NotReady);
@@ -149,7 +158,22 @@ impl Scheduler {
                 }
                 return Err(PhyError::Busy);
             }
-            self.renew(state, now)?;
+            // SAFETY: the link lock owns the state and frame for the
+            // duration of the call. The check retains no reference.
+            let kind = unsafe {
+                WfSimCheckRenewTx(
+                    state.as_ptr(),
+                    self.epoch,
+                    frame.as_ptr(),
+                    frame.len(),
+                    channel.into(),
+                )
+            };
+            match kind {
+                2 | 3 => self.renew(state, now)?,
+                4 => return Err(PhyError::NotReady),
+                _ => return Err(PhyError::InvalidFrame(frame.len())),
+            }
         }
         Ok((self.queue, START.wrapping_add((ticket - self.first) as u16)))
     }

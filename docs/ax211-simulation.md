@@ -54,6 +54,16 @@ For a longer run with at least 6 GiB of free temporary space, use
 temporary directories. The simulated peer accepts only inside the isolated
 test harness. The Windows app's normal consent behavior is unchanged.
 
+Two optional commands target [queue changes](ax211.md#safe-send-queue-renewal).
+Use the same temporary space allowance for these.
+
+* `dotnet $test --ax211 $sim --reject-renewal` makes the scheduler return
+  an old queue ID during a 160 MiB upload and checks recovery with fresh consent.
+* `dotnet $test --ax211 $sim --sustained` runs five separate 1 GiB file
+  pairs through one pair of simulated radios. Each round generates new
+  data and verifies both files by name and SHA-256. The current pair
+  is removed before the next round starts.
+
 ### Interrupted uploads
 
 The first two [interruption checks](../tests/Windfall.UsbCheck/InterruptedUpload.cs)
@@ -207,7 +217,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 51 Rust tests passed, including malformed sender and payload checks,
+All 52 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -225,6 +235,11 @@ replacement. The driver refuses it. The receiver removes the partial
 copy and Windfall retires the session without rediscovery or replay.
 A new session must respect a decline before a fresh offer can deliver
 the two original files. Both returned names and SHA-256 hashes matched.
+The [control event tests](../tests/Windfall.Protocol.Tests/Ax211SimulationControlTests.cs)
+check that missing, duplicate and out-of-order events cannot turn a queue
+rejection into automatic rediscovery. A closed pipe after the request
+retires that session even when the helper never confirmed the rejection.
+Only a confirmed rejection counts as a successful fault test.
 
 Other tests cover two-way traffic with a full receive
 window, unrelated records and sleep with frames awaiting delivery.

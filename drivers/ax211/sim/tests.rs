@@ -543,6 +543,35 @@ fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
 }
 
 #[test]
+fn invalid_frames_at_a_boundary_cannot_consume_a_queue() {
+    let mut session = Session::new().unwrap();
+    let good = awdl_data();
+    session.start(&LOCAL, 0).unwrap();
+    for ticket in 0..65536 {
+        let (_, request) = transmit::prepare(&mut session, &good, 6, ticket).unwrap();
+        assert_eq!(session.complete(request, true), Some(ticket));
+    }
+    // Arm a refusal. Only the next eligible frame should trigger it.
+    assert!(session.scheduler.reject_next());
+    for (byte, channel) in [(9, 6), (15, 6), (16, 6), (0, 44)] {
+        let mut frame = good.clone();
+        if channel == 6 {
+            frame[byte] ^= 1;
+        }
+        assert!(matches!(
+            transmit::prepare(&mut session, &frame, channel, 65536),
+            Err(PhyError::InvalidFrame(_))
+        ));
+        assert!(session.scheduler.fault_armed() && !session.scheduler.rejected());
+    }
+    assert!(matches!(
+        transmit::prepare(&mut session, &good, 6, 65536),
+        Err(PhyError::NotReady)
+    ));
+    assert!(session.scheduler.rejected() && !session.reply_expired());
+}
+
+#[test]
 fn rejected_queue_stops_both_radios_without_signalling_a_reply_timeout() {
     let (mut a, mut b) = SimRadio::pair().unwrap();
     let control = a.control().unwrap();

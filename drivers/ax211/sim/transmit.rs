@@ -37,7 +37,9 @@ pub(super) fn prepare(
         return Err(PhyError::InvalidFrame(len));
     }
     let now = session.active_ms();
-    let (queue, position) = session.scheduler.prepare(session.ptr, ticket, now)?;
+    let (queue, position) = session
+        .scheduler
+        .prepare(session.ptr, ticket, now, frame, channel)?;
     let index = position as u8;
     let mut storage = std::mem::MaybeUninit::<TxPlan>::uninit();
     let mut record = [0u8; 260];

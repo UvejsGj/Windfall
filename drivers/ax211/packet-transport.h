@@ -172,6 +172,21 @@ static inline int WfDataCheckTx(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID tick
            !memcmp(WfDataBytes(p, slot), l->tx->page[slot] + WF_TX_OFFSET, WF_TX_STRIDE - WF_TX_OFFSET);
 }
 
+// Only the standalone RAM shim keeps an independent generation alongside
+// every reply. Clearing both runtime flags cannot opt KMDF into reuse.
+#if defined(WF_SIM_PACKET_GENERATION) && (defined(_KERNEL_MODE) || defined(WF_RADIO_HOST_TEST))
+#error The interrupt path has no independent packet generation.
+#endif
+static inline int WfDataMayRecycle(const WF_PACKET_PORT *p)
+{
+#ifdef WF_SIM_PACKET_GENERATION
+    return !p->automatic && !p->duplex;
+#else
+    (void)p;
+    return 0;
+#endif
+}
+
 // The scheduler cannot silently change the start of a queue to evade
 // sequence exhaustion. Cross-check the command index and occupied IDs
 // against the original software ticket, including a nonzero boot offset.
@@ -180,12 +195,13 @@ static inline int WfDataQueueIdentity(const WF_PACKET_PORT *p, const WF_LIFE *l)
     const WF_QUEUE *q = &l->queue;
     if (!p->scheduler || !p->queueMask || (p->queueMask & 1u) ||
         !q->id || q->id > 31 || !(p->queueMask & (1u << q->id)) ||
-        p->epoch != l->epoch || p->automatic != p->duplex ||
+        p->epoch != l->epoch ||
+        (!WfDataMayRecycle(p) && (p->automatic != 1 || p->duplex != 1)) ||
         q->first < p->baseTx || q->first > p->endTx || q->initial > 65535u ||
         (q->first - p->baseTx) % WF_QUEUE_SPAN ||
         p->staged != WfQueuePosition(q, p->endTx)) return 0;
     WF_PACKET_ID changes = (q->first - p->baseTx) / WF_QUEUE_SPAN;
-    if ((p->automatic && changes >= 31) ||
+    if ((!WfDataMayRecycle(p) && changes >= 31) ||
         q->requestIndex != (unsigned char)(p->epoch + 2u * changes)) return 0;
     unsigned used = 0;
     for (unsigned bits = p->queueMask; bits; bits &= bits - 1u) ++used;
@@ -208,8 +224,12 @@ static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET
         WF_PACKET_ID span = p->endTx - l->queue.first;
         if (span > WF_QUEUE_SPAN || (p->scheduler && !WfDataQueueIdentity(p, l))) goto fail;
         if (l->queue.renewing || span == WF_QUEUE_SPAN) {
-            if (!p->scheduler || (p->automatic && p->queueMask == 0xfffffffeu))
+            if (!p->scheduler || (!WfDataMayRecycle(p) && p->queueMask == 0xfffffffeu))
                 return WfPacketClosed;
+            if (!l->queue.renewing && !l->pending) {
+                WF_PACKET_KIND eligible = WfLifeInspectTx(l, frame, length, channel);
+                if (eligible != WfPacketData && eligible != WfPacketAction) return eligible;
+            }
             return WfPacketFull;
         }
     }

@@ -21,6 +21,9 @@ public sealed class WindowsAwdlTests
         await using var transport = new T2uTransport("unused-test-helper.exe", simulate, interop);
         await Assert.ThrowsAsync<InvalidOperationException>(() => transport.RevokeSimulatedChannelAsync(default));
         await Assert.ThrowsAsync<InvalidOperationException>(() => transport.LoseSimulatedReplyAsync(default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.RejectSimulatedRenewalAsync(default));
+        Assert.False(transport.SimulatedSessionRetired);
+        Assert.False(transport.SimulatedRenewalFailed);
         Assert.False(await transport.ConfirmReplyExpiryAsync(default));
         Assert.False(transport.RadioStopped);
     }

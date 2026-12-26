@@ -12,7 +12,8 @@ enum {
     RenewClockRollback, RenewMap, RenewTicket, RenewDirty, RenewStaged,
     RenewChanged, RenewWrongPosition, RenewMask, RenewOldIndex, RenewShift,
     RenewPayload, RenewRemoveExtra, RenewAddExtra, RenewLastWrite,
-    RenewDuringScan, RenewDuringRemove, RenewDuringAdd, RenewAckShift, RenewEnd, RenewThread
+    RenewDuringScan, RenewDuringRemove, RenewDuringAdd, RenewAckShift,
+    RenewInvalidRequest, RenewMode, RenewEnd, RenewThread
 };
 static unsigned renewCase;
 enum {
@@ -48,6 +49,40 @@ static void RenewalReply(UCHAR *r, unsigned issue, UCHAR status)
 {
     MixReply(r, issue + scheduler.initial - 0xfff0u, status);
     r[7] = r[44] = r[51] = (UCHAR)scheduler.queue;
+}
+
+// Flip each meaningful bit once. The ADD reply alone may vary its new
+// queue ID and initial write position. Padding is never wire evidence.
+static unsigned renewMutations, renewAlternatives;
+static void RenewalProofBits(const WF_RENEW_COMMAND *cmd, const WF_RENEW_REPLY *reply)
+{
+    WF_QUEUE next;
+    CHECK(WfRenewProof(cmd, cmd, reply, &next));
+    size_t commandBytes = offsetof(WF_RENEW_COMMAND, body) + sizeof(cmd->body);
+    size_t replyBytes = offsetof(WF_RENEW_REPLY, response) + sizeof(reply->response);
+    CHECK(commandBytes == 84 && replyBytes == 84);
+    for (size_t n = 0; n < commandBytes * 8; ++n) {
+        WF_RENEW_COMMAND changed = *cmd;
+        ((UCHAR *)&changed)[n / 8] ^= (UCHAR)(1u << (n % 8));
+        CHECK(!WfRenewProof(cmd, &changed, reply, &next));
+        ++renewMutations;
+    }
+    for (size_t n = 0; n < replyBytes * 8; ++n) {
+        WF_RENEW_REPLY changed = *reply;
+        ((UCHAR *)&changed)[n / 8] ^= (UCHAR)(1u << (n % 8));
+        size_t offset = n / 8;
+        size_t payload = offsetof(WF_RENEW_REPLY, response);
+        int valid = cmd->owner.operation == WfRenewAdd &&
+            (offset == payload + 12 || offset == payload + 13 ||
+             (offset == payload + 8 && changed.response[8] && changed.response[8] <= 31 &&
+              changed.response[8] != cmd->owner.previous));
+        CHECK(WfRenewProof(cmd, cmd, &changed, &next) == valid);
+        if (valid) {
+            CHECK(next.id == changed.response[8] && next.initial == WfDword(changed.response + 12));
+            ++renewAlternatives;
+        }
+        ++renewMutations;
+    }
 }
 
 static NTSTATUS TestScheduler(WDFDEVICE d, const WF_RENEW_COMMAND *cmd,
@@ -133,6 +168,7 @@ static NTSTATUS TestScheduler(WDFDEVICE d, const WF_RENEW_COMMAND *cmd,
         scheduler.boundary += 65536;
         ++scheduler.replacements;
     }
+    if (renewCase == RenewInvalidRequest) RenewalProofBits(cmd, out);
     if (renewRace && raceStep == id->operation) TestRenewPause();
     if ((renewCase == RenewDuringRemove && id->operation == WfRenewRemove) ||
         (renewCase == RenewDuringAdd && id->operation == WfRenewAdd))
@@ -290,6 +326,35 @@ static void RenewalResume(WF_PACKET_ID epoch, WF_PACKET_ID priorScheduler)
     CHECK(!o->life.pending && !o->life.stream->count);
 }
 
+static void RenewalInvalidRequest(WDFDEVICE d, WF_PACKET_ID epoch)
+{
+    WF_OWNER *o = WfOwner(d);
+    UCHAR wire[4096];
+    CHECK(PacketFixture(wire, 8, 0, 0) == 156);
+    for (unsigned i = 0; i < 5; ++i) {
+        WF_PACKET_ID ticket = 1;
+        WF_TX_PLAN plan;
+        memset(&plan, 0xff, sizeof(plan));
+        memcpy(wire + 76, peer, 6);
+        memcpy(wire + 82, sender, 6);
+        if (i == 2) wire[81] ^= 1; // different unicast destination
+        if (i == 3) wire[87] ^= 1; // different source
+        WF_PACKET_KIND kind = rig.packets->tx(d, epoch, i ? wire + 72 : NULL,
+                                              i == 1 ? 1 : 84, i == 4 ? 44 : 6, &ticket, &plan);
+        CHECK(kind == (i < 2 ? WfPacketInvalid : WfPacketFiltered));
+        CHECK(ticket == ~0ULL && WfRenewZero((const UCHAR *)&plan, sizeof(plan)));
+        CHECK(WfRenewZero((const UCHAR *)&o->life.tx->scratch, sizeof(plan)));
+        CHECK(!rig.renewQueued && !o->renewPending && !o->life.queue.waiting &&
+              !o->life.queue.renewing && o->life.nextTx == 65536 && o->data.queueMask == 128);
+    }
+    CHECK(!scheduler.calls);
+    RenewalSwitch(epoch, 65536);
+    RenewalTx(epoch, 65536);
+    RenewalReply(MixPage(0, 1), 0, 1);
+    MixService();
+    MixResult(epoch, WfStreamSent, 65536);
+}
+
 static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
 {
     WF_OWNER *o = WfOwner(d);
@@ -333,6 +398,10 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
     MixService();
     CHECK(!o->life.pending && o->life.stream->count == 1);
     if (renewCase != RenewWithRx) MixResult(epoch, WfStreamSent, 65535);
+    if (renewCase == RenewInvalidRequest) {
+        RenewalInvalidRequest(d, epoch);
+        return;
+    }
     if (renewCase == RenewBacklog || renewCase == RenewDeferred) {
         if (renewCase == RenewDeferred) {
             MixFill();
@@ -357,6 +426,7 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
         o->life.nextTx = p->firstTx = p->endTx = 131072;
     }
     WF_PACKET_ID boundary = o->life.nextTx;
+    if (renewCase == RenewMode) p->automatic = p->duplex = 0;
     if (renewCase == RenewMask) p->queueMask |= 1u << 4;
     if (renewCase == RenewOldIndex) ++o->life.queue.requestIndex;
     if (renewCase == RenewShift) ++o->life.queue.first;
@@ -367,7 +437,7 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
     if (renewCase == RenewMap) p->add[24] ^= 1;
     int immediate = renewCase == RenewTicket || renewCase == RenewDirty || renewCase == RenewStaged ||
                     renewCase == RenewMask || renewCase == RenewOldIndex || renewCase == RenewShift ||
-                    renewCase == RenewPayload;
+                    renewCase == RenewPayload || renewCase == RenewMode;
     MixTx(epoch, immediate ? WfPacketClosed : WfPacketFull, boundary);
     if (!immediate) {
         CHECK(rig.renewQueued && o->life.queue.renewing);

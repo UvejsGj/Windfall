@@ -513,6 +513,8 @@ int wmain(int argc, wchar_t **argv)
     printf("PASS: %u scheduler renewal scenarios, %u sustained sends. RAM only.\n",
            (unsigned)RenewEnd-1, RENEW_SENDS);
     printf("PASS: 65537 more sends after queue ID exhaustion and a fresh DMA lifetime. RAM only.\n");
+    CHECK(renewMutations == 2688 && renewAlternatives == 20);
+    printf("PASS: 2688 single-bit renewal changes, 20 valid alternate assignments. RAM only.\n");
     renewCase = RenewThread;
     for (renewRace = 1; renewRace < RaceEnd; ++renewRace)
         for (raceStep = 1; raceStep <= 2; ++raceStep)

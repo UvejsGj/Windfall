@@ -75,7 +75,7 @@ static inline int WfRenewDrained(WF_PACKET_PORT *p, WF_LIFE *l)
     const WF_QUEUE *q = &l->queue;
     if (!WfRenewDue(p, l) || !p->rx || !WfDataQueueIdentity(p, l) ||
         p->firstTx != p->endTx || p->endTx != l->nextTx || l->pending || q->staged ||
-        (p->automatic && p->queueMask == 0xfffffffeu)) return 0;
+        (!WfDataMayRecycle(p) && p->queueMask == 0xfffffffeu)) return 0;
     p->fence(p->ctx);
     for (unsigned i = 0; i < WF_PACKET_WINDOW; ++i)
         if (p->ticket[i] != ~0ULL || p->earliest[i] || l->tx->used[i] || l->tx->owner[i] ||
@@ -133,6 +133,34 @@ static inline int WfRenewCommand(WF_PACKET_PORT *p, WF_LIFE *l, WF_RENEW_COMMAND
     return 1;
 }
 
+// Validate the normalized provider envelope against the command rebuilt
+// from the locked mapping. Never mutate the live queue during validation.
+static inline int WfRenewProof(const WF_RENEW_COMMAND *expected,
+    const WF_RENEW_COMMAND *issued, const WF_RENEW_REPLY *reply, WF_QUEUE *next)
+{
+    const WF_RENEW_ID *id = &expected->owner;
+    if (!issued || !reply || memcmp(id, &issued->owner, sizeof(*id)) ||
+        memcmp(expected->header, issued->header, sizeof(expected->header)) ||
+        memcmp(expected->body, issued->body, sizeof(expected->body)) ||
+        memcmp(&reply->owner, id, sizeof(*id))) return 0;
+    if (id->operation == WfRenewRemove)
+        return reply->producer == id->boundary && reply->consumer == id->boundary &&
+               reply->stopped == 1 && reply->fenced == 1 && !reply->bytes &&
+               WfRenewZero(reply->response, sizeof(reply->response));
+    const unsigned char *r = reply->response;
+    // This provider returns a canonical 16-byte control record. General
+    // RX flags accepted on the data path do not belong in this envelope.
+    if (id->operation != WfRenewAdd || !next || reply->stopped || reply->fenced ||
+        reply->producer || reply->consumer || reply->bytes != sizeof(reply->response) ||
+        WfDword(r) != 12 || !WfFwRecord(r, reply->bytes) ||
+        memcmp(r + 4, expected->header, 4) || r[8] == id->previous) return 0;
+    memset(next, 0, sizeof(*next));
+    next->phase = WfQueueOpening;
+    next->first = id->boundary;
+    next->requestIndex = expected->header[2];
+    return WfQueueAccept(next, r + 8, 8);
+}
+
 // A provider failure is terminal. The PnP shutdown path remains responsible
 // for the mappings, including after REMOVE succeeded and ADD then failed.
 static inline WF_RENEW_STATE WfRenewAccept(WF_PACKET_PORT *p, WF_LIFE *l,
@@ -142,33 +170,19 @@ static inline WF_RENEW_STATE WfRenewAccept(WF_PACKET_PORT *p, WF_LIFE *l,
         issued->owner.epoch != p->epoch || !WfLifeCurrent(l, p->epoch) ||
         !l->queue.renewing || !WfLifePoll(l, p->epoch, now)) return WfRenewFailed;
     WF_RENEW_COMMAND expected;
-    if (!reply || !WfRenewCommand(p, l, &expected) ||
-        memcmp(&expected.owner, &issued->owner, sizeof(expected.owner)) ||
-        memcmp(expected.header, issued->header, sizeof(expected.header)) ||
-        memcmp(expected.body, issued->body, sizeof(expected.body)) ||
-        memcmp(&reply->owner, &expected.owner, sizeof(expected.owner))) return WfRenewAbort(l);
+    WF_QUEUE next = {0};
+    if (!WfRenewCommand(p, l, &expected) || !WfRenewProof(&expected, issued, reply, &next))
+        return WfRenewAbort(l);
     WF_QUEUE *q = &l->queue;
     if (q->renewing == WfRenewRemove) {
-        if (reply->producer != p->endTx || reply->consumer != p->endTx ||
-            reply->stopped != 1 || reply->fenced != 1 || reply->bytes ||
-            !WfRenewZero(reply->response, sizeof(reply->response))) return WfRenewAbort(l);
         q->renewing = WfRenewAdd;
         return WfRenewIssue;
     }
-    const unsigned char *r = reply->response;
-    WF_QUEUE next = {0};
-    next.phase = WfQueueOpening;
-    next.first = l->nextTx;
-    next.requestIndex = expected.header[2];
     next.lastPoll = q->lastPoll;
-    if (reply->stopped || reply->fenced || reply->producer || reply->consumer ||
-        reply->bytes != sizeof(reply->response) || !WfFwRecord(r, reply->bytes) ||
-        memcmp(r + 4, expected.header, 4) || !WfQueueAccept(&next, r + 8, 8) ||
-        next.id == q->id) return WfRenewAbort(l);
     // Only the RAM simulator retains an independent full generation
     // for each response. The interrupt path never recycles a queue ID.
     unsigned mask = p->queueMask;
-    if (!p->automatic && mask == 0xfffffffeu) mask = 0;
+    if (WfDataMayRecycle(p) && mask == 0xfffffffeu) mask = 0;
     if ((mask & (1u << next.id)) || !WfLifeCurrent(l, p->epoch)) return WfRenewAbort(l);
     p->queueMask = mask | (1u << next.id);
     p->staged = next.initial;
