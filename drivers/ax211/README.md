@@ -16,8 +16,10 @@ firmware stops responding, it can ask Windows to reset just the card.
 If it can't confirm the card has stopped using memory, it keeps that
 memory reserved and blocks another attempt in the same driver session.
 
-These tests simulate the card. The new code is separate from both
-driver builds. No Windfall driver has run on a physical AX211.
+We also ran the [identity probe code](../../docs/ax211.md#test-the-probe-without-a-driver)
+in a regular Windows program. It read simulated card details and handled
+startup failures without installing anything. No Windfall driver has
+run on a physical AX211.
 We made a [test-signed copy of the identity probe](../../docs/ax211.md#offline-lab-package).
 It can only read the chip identity. Windows does not trust the test certificate.
 There is nothing to install. Keep Secure Boot on.

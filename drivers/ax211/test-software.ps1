@@ -140,6 +140,10 @@ try {
             throw 'Unexpected host check count for the selected fixture mode.'
         }
         $null = Assert-SoftwareLog 'libraries' '^PASS: AddressSanitizer host tests'
+        $callbacks = '^PASS: identity probe callbacks, 64 power cycles, 128 simulated reads\. No driver loaded\.$'
+        $null = Assert-SoftwareLog 'baseline' $callbacks
+        $null = Assert-SoftwareLog 'libraries' $callbacks 2
+        $results.counts.probeCallbackCyclesPerRun = 64
         $timerEvidence = '^PASS: passive watchdog, quiet expiry and 128 Windows timer callback races\.$'
         $null = Assert-SoftwareLog 'baseline' $timerEvidence
         $null = Assert-SoftwareLog 'libraries' $timerEvidence 2

@@ -5,6 +5,7 @@ param(
     [string] $SdkVersion = '10.0.26100.0',
     [string] $Output = "$PSScriptRoot\bin",
     [switch] $SanitizeHostTests,
+    [switch] $ProbeCallbacksOnly,
     [switch] $BuildReceiveDriver,
     [switch] $BuildStartupLibrary,
     [switch] $BuildControllerLibrary,
@@ -16,6 +17,11 @@ param(
     [string] $PnvmFixture
 )
 $ErrorActionPreference = 'Stop'
+if ($ProbeCallbacksOnly -and ($BuildReceiveDriver -or $BuildStartupLibrary -or
+    $BuildControllerLibrary -or $BuildPhysicalLibrary -or $BuildLifecycleLibrary -or
+    $PrepareProbeSubmission -or $ProbeLinkRoot -or $FirmwareFixture -or $PnvmFixture)) {
+    throw 'ProbeCallbacksOnly cannot be combined with driver, library, package or fixture options.'
+}
 if ($PnvmFixture -and !$FirmwareFixture) { throw 'Provide the pinned firmware with its calibration fixture.' }
 $wdk = (Resolve-Path $WdkRoot).Path
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -30,9 +36,40 @@ $wdf = "$wdk\Lib\wdf\kmdf\x64\1.33"
 $common = @('/nologo','/std:c17','/W4','/WX','/O2','/GS','/guard:cf','/external:W0',
     "/external:I$vc\include","/external:I$SdkRoot\Include\$SdkVersion\shared",
     "/external:I$SdkRoot\Include\$SdkVersion\ucrt","/external:I$wdk\Include\$SdkVersion\shared")
-$kernel = @('/kernel','/Zl','/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
+$wdkHeaders = @('/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
     '/DNTDDI_VERSION=0x0A00000B','/DKMDF_VERSION_MAJOR=1','/DKMDF_VERSION_MINOR=33',
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
+$userPaths = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
+    "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64")
+
+# This target can run independently of every kernel build and has no SYS input.
+function Test-ProbeCallbacks([switch] $Sanitize) {
+    $name = if ($Sanitize) { 'probe-callbacks-asan' } else { 'probe-callbacks' }
+    $extra = @()
+    $expected = @('KERNEL32.dll')
+    if ($Sanitize) {
+        $extra = @('/fsanitize=address','/Z7')
+        $expected += 'clang_rt.asan_dynamic-x86_64.dll'
+    }
+    & "$tools\cl.exe" @common @wdkHeaders /MT /DWF_PROBE_HOST_TEST /DWDF_EVERYTHING_ALWAYS_AVAILABLE @extra `
+        "$PSScriptRoot\probe-callback-tests.c" "/Fo$bin\$name.obj" "/Fe$bin\$name.exe" /link /WX /incremental:no @userPaths
+    if ($LASTEXITCODE) { throw 'Probe callback test compilation failed.' }
+    $deps = & "$tools\dumpbin.exe" /nologo /dependents "$bin\$name.exe"
+    if ($LASTEXITCODE) { throw 'Cannot inspect callback test dependencies.' }
+    $images = @($deps | Where-Object { $_ -match '^\s+\S+\.(dll|sys|exe)\s*$' } | ForEach-Object { $_.Trim() })
+    if (Compare-Object $expected $images) { throw 'Unexpected callback test dependencies.' }
+    $previousPath = $env:PATH
+    try {
+        if ($Sanitize) { $env:PATH = "$tools;$previousPath" }
+        & "$bin\$name.exe"
+        if ($LASTEXITCODE) { throw 'Probe callback tests failed.' }
+    } finally { $env:PATH = $previousPath }
+}
+Test-ProbeCallbacks
+if ($SanitizeHostTests) { Test-ProbeCallbacks -Sanitize }
+if ($ProbeCallbacksOnly) { return }
+
+$kernel = @('/kernel','/Zl') + $wdkHeaders
 & "$tools\cl.exe" @common @kernel /c "$PSScriptRoot\driver.c" "/Fo$bin\driver.obj"
 if ($LASTEXITCODE) { throw 'KMDF compilation failed.' }
 # Only driver.obj enters the read-only probe. The opt-in RX binary has no INF.
@@ -158,9 +195,7 @@ try {
 }
 
 $user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
-$userLibs = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
-    "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64", 'cfgmgr32.lib', 'bcrypt.lib',
-    'advapi32.lib', 'iphlpapi.lib', 'ole32.lib')
+$userLibs = $userPaths + @('cfgmgr32.lib', 'bcrypt.lib','advapi32.lib', 'iphlpapi.lib', 'ole32.lib')
 foreach ($target in 'check','tests') {
     $name = if ($target -eq 'check') { 'WindfallAx211Check' } else { 'WindfallAx211Tests' }
     & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userLibs
