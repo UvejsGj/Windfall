@@ -16,7 +16,7 @@ static int RecoveryFunction(void *context)
     PHYS_TEST *t = &s->t;
     if (++s->resetCalls != 1 || s->lost || s->c.phase != WfHeld || t->mapped ||
         !t->domain.revoked || !t->stop.timedOut || t->stop.lost || t->domain.dirty ||
-        t->rig.pool.count != 74 || t->bell != 1 || t->ack || t->unmaps != 74 ||
+        t->rig.pool.count != 79 || t->bell != 1 || t->ack || t->unmaps != 79 ||
         powerFixture.resets != 1 || s->c.grantPossible || s->c.queued || s->c.waiting)
         ++s->error;
     if (s->resetCase == ResetUnsupported) return 0;
@@ -61,9 +61,9 @@ static int RecoveryTests(const unsigned char *pci, const unsigned char *fw, size
         }
         int pending = i != ResetUnmapFault && i != ResetFlushFault && i != ResetNoCallback &&
                       i != ResetAccessLost && i != ResetStale;
-        CHECK(WfLifeStop(l) == pending && !s.resetCalls && s.t.rig.pool.count == 74);
+        CHECK(WfLifeStop(l) == pending && !s.resetCalls && s.t.rig.pool.count == 79);
         CHECK(s.c.phase == (pending ? WfResetPending : WfHeld));
-        CHECK(s.t.unmaps == 74 && s.t.rig.revocations == 1);
+        CHECK(s.t.unmaps == 79 && s.t.rig.revocations == 1);
         if (i == ResetFlushFault) CHECK(s.t.flushes == 3 && s.t.domain.dirty);
         switch (i) {
         case ResetLost: s.lost = 1; break;
@@ -79,7 +79,7 @@ static int RecoveryTests(const unsigned char *pci, const unsigned char *fw, size
         CHECK(s.resetCalls == called && !s.error && !s.t.bad && !powerFixture.invalid);
         CHECK(!WfRecoverTimeout(&s.c) && s.resetCalls == called);
         CHECK(WfLifeRelease(l) == (i == ResetOk));
-        CHECK(s.t.rig.pool.count == (i ? 74u : 0u) && s.t.unmaps == 74 && s.stops == 1);
+        CHECK(s.t.rig.pool.count == (i ? 79u : 0u) && s.t.unmaps == 79 && s.stops == 1);
         if (i) CHECK(!WfLifeBind(l));
         while (s.t.rig.pool.count) free(s.t.rig.pool.handles[--s.t.rig.pool.count]);
     }

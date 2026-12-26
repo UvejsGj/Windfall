@@ -38,6 +38,9 @@ typedef struct {
     WF_STREAM_RESULT (*next)(WDFDEVICE, WF_PACKET_ID, WF_PACKET_ID *, WF_PACKET *);
     int (*expired)(WDFDEVICE, WF_PACKET_ID);
     int (*revoke)(WDFDEVICE, WF_PACKET_ID);
+    // The mapped path receives only trusted ownership metadata. Its page
+    // comes from the completion ring. Only the CPU fixture accepts submit.
+    WF_STREAM_RESULT (*receive)(WDFDEVICE, const WF_STREAM_CONTEXT *, unsigned, WF_STREAM_WAKE *);
 } WF_RADIO_PACKETS;
 
 // The caller owns immutable images for the entire device lifetime. Operations

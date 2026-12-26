@@ -223,6 +223,9 @@ impl Session {
         expected[32..40].copy_from_slice(&[0x17, 5, epoch as u8, 0, 36, 0, 0, 3]);
         expected[44] = 1 << 3; // station mask, independent of link ID
         expected[56] = (super::DEPTH.ilog2() - 3) as u8;
+        // Independent check of the private IOVA layout in the RAM device.
+        expected[60..68].copy_from_slice(&0x1040_0000u64.to_le_bytes());
+        expected[68..76].copy_from_slice(&0x1040_1000u64.to_le_bytes());
         let mut reply = [0u8; 16];
         reply[0] = 12;
         reply[4..8].copy_from_slice(&plan[32..36]);

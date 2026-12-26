@@ -68,13 +68,14 @@ pub(super) fn prepare(
     expected[0] = 3;
     expected[256..258].copy_from_slice(&(len as u16).to_le_bytes());
     expected[258..].copy_from_slice(&(slot as u16).to_le_bytes());
-    let mut offset = (slot * 4096 + 64) as u64;
+    let page = 0x1044_0000u64 + (slot / 32 * 0x40000 + slot % 32 * 4096) as u64;
+    let mut offset = page + 64;
     for (tb, size) in expected[2..32].chunks_exact_mut(10).zip(plan.span) {
         tb[..2].copy_from_slice(&(size as u16).to_le_bytes());
         tb[2..].copy_from_slice(&offset.to_le_bytes());
         offset += u64::from(size);
     }
-    if issued != ticket || record != expected || offset > ((slot + 1) * 4096) as u64 {
+    if issued != ticket || record != expected || offset > page + 4096 {
         return Err(PhyError::Transport("AX211 ring descriptor mismatch".into()));
     }
     let bytes = &plan.bytes;

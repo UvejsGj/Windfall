@@ -85,7 +85,7 @@ static inline int HostStagePinned(const unsigned char *data, size_t bytes)
     const WF_REPORT fixture = {32, WF_VERSION, 0x7a708086u, 0x00948086u, 0x11, 0x370, 0x10d000, 0};
     if (WfRxPrepare(&rx, &fixture, &a, HostView) != WfRxOk) return 0;
     int ok = WfStage(&stage, &fixture, &rx, &a, HostView, data, bytes) &&
-             stage.count == 62 && HostCompare(&stage, data, bytes);
+             stage.count == 67 && HostCompare(&stage, data, bytes);
     WfUnstage(&stage, 0, 0);
     WfRxDiscard(&rx, &a);
     return ok && !pool.count && !pool.errors;

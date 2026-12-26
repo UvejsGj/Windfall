@@ -110,7 +110,8 @@ static WF_RADIO_SOURCE source;
 static WF_TRANSPORT mockPort;
 WF_TRANSPORT *WfPhysicalPort(WF_PHYSICAL *p)
 {
-    CHECK(p == (WF_PHYSICAL *)&rig && !rig.locked);
+    CHECK(p == (WF_PHYSICAL *)&rig);
+    CHECK(rig.locked == (WfOwner(rig.device)->life.phase == WfLifeReady));
     return &mockPort;
 }
 static WF_PNVM profiles;
@@ -151,6 +152,7 @@ NTSTATUS WfStartupWait(WDFINTERRUPT irq, WF_ALIVE *alive, WF_REPORT *chip, volat
 NTSTATUS WfStartupRelease(WDFINTERRUPT irq)
 {
     CHECK(irq && !rig.locked && !rig.packets);
+    CHECK(!WfOwner(rig.device)->data.rx && !WfOwner(rig.device)->data.epoch);
     if (source.issue == ControlIssue) CardStop();
     ++rig.stops;
     return STATUS_SUCCESS;
@@ -257,6 +259,8 @@ static void Detach(WDFDEVICE d)
     rig.packets = NULL;
 }
 
+#include "packet-transport-tests.h"
+
 // Traverse the packet entry points handed to the provider, with no direct
 // calls to helpers on the happy path. Leave a TX outstanding for suspend.
 static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
@@ -265,14 +269,25 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
     static const UCHAR station[96] = {3,0,0,0,2,0,0,0,2,0,0,0,0,0,0,0,2};
     WF_QUEUE_PLAN plan;
     WF_PACKET_ID epoch = p->open(d, sender, peer, 6, 20, &plan);
-    CHECK(epoch == expected && p->bind(d, epoch, station, sizeof(station), &plan));
+    CHECK(epoch == expected);
+    if (dataFault == DataMap) ++card.memory.stage.block[WfDataSlab0].logical;
+    int bound = p->bind(d, epoch, station, sizeof(station), &plan);
+    if (dataFault == DataMap) {
+        CHECK(!bound && WfOwner(d)->life.queue.phase == WfQueueOff);
+        return;
+    }
+    CHECK(bound && (!!p->receive == (source.issue == ControlIssue)) && !p->submit == !!p->receive);
     UCHAR control[16] = {12,0,0,0,0x17,5,0,0,7,0,0,0,0xf0,0xff};
     control[6] = (UCHAR)epoch;
     WF_STREAM_CONTEXT origin = {epoch, ~0ULL, ~0ULL, {0}, 1, 0};
     WF_STREAM_WAKE wake;
     WF_PACKET_ID ticket, resolved;
     WF_PACKET packet;
-    CHECK(p->submit(d, &origin, 1, control, sizeof(control), &wake) == WfStreamQueued);
+    if (p->receive) {
+        CHECK(p->receive(d, &origin, 1, &wake) == WfStreamEmpty);
+        memcpy(CardPage(2), control, sizeof(control));
+        CHECK(p->receive(d, &origin, 1, &wake) == WfStreamQueued);
+    } else CHECK(p->submit(d, &origin, 1, control, sizeof(control), &wake) == WfStreamQueued);
     CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamConfigured);
 
     WF_RX_POST post;
@@ -285,14 +300,18 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
     size_t n = PacketFixture(wire, 8, 0, 0);
     memcpy(wire + 76, sender, 6);
     memcpy(wire + 82, peer, 6);
-    CHECK(p->submit(d, &origin, 1, wire, n, &wake) == WfStreamQueued);
+    if (p->receive) {
+        if (!DataIncoming(d, &origin, wire, n)) return;
+    } else CHECK(p->submit(d, &origin, 1, wire, n, &wake) == WfStreamQueued);
     CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamData && resolved == ticket);
     CHECK(packet.length == n - 72 && !memcmp(packet.payload, wire + 72, packet.length));
+    if (p->receive && !DataPressure(d, epoch)) return;
     memcpy(wire + 76, peer, 6);
     memcpy(wire + 82, sender, 6);
     WF_TX_PLAN tx;
     CHECK(p->tx(d, epoch, wire + 72, n - 72, 6, &ticket, &tx) == WfPacketData);
     CHECK(!memcmp(tx.bytes + WF_TX_PREFIX, wire + 72, n - 72));
+    if (p->receive) DataOutgoing(d, epoch, ticket, &tx);
 }
 
 static void Run(int fault, unsigned cycles)
@@ -385,6 +404,9 @@ int wmain(int argc, wchar_t **argv)
     source.attach = Attach;
     source.detach = Detach;
     Run(Normal, 4);
+    for (dataFault = 1; dataFault < DataEnd; ++dataFault) Run(Normal, 1);
+    printf("PASS: mapped packet queues, 4 profiles and %u injected faults. RAM only.\n", (unsigned)DataEnd-1);
+    dataFault = 0;
     for (card.fault = 1; card.fault < PortEnd; ++card.fault) Run(End, 1);
     printf("PASS: PCIe control transport, 4 profiles and %d injected faults. RAM only.\n", PortEnd-1);
     free(pnvm);

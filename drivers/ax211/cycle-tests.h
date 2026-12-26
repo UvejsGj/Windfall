@@ -76,7 +76,7 @@ static int RigPci(void *context, unsigned char *pci)
 static int RigGrant(void *context, const WF_START_MEMORY *m)
 {
     CYCLE_RIG *r = context;
-    if (r->pool.count != 74 || m->stage.published || !m->stage.ready ||
+    if (r->pool.count != 79 || m->stage.published || !m->stage.ready ||
         powerFixture.resets != 1 || r->pci[4] != 2) ++r->invalid;
     ++r->grants;
     r->pci[4] = 6;
@@ -86,7 +86,7 @@ static int RigGrant(void *context, const WF_START_MEMORY *m)
 static int RigRevoke(void *context)
 {
     CYCLE_RIG *r = context;
-    if (!r->grants || r->revocations || r->pool.count != 74) ++r->invalid;
+    if (!r->grants || r->revocations || r->pool.count != 79) ++r->invalid;
     ++r->revocations;
     if (r->fault == RigFailedRevoke) return 0;
     if (r->fault != RigGrantStuck) r->pci[4] = 2;
@@ -97,7 +97,7 @@ static int RigRevoke(void *context)
 static int RigStop(void *context)
 {
     CYCLE_RIG *r = context;
-    if (powerFixture.regs[3] || r->pci[4] != 6 || r->pool.count != 74) ++r->invalid;
+    if (powerFixture.regs[3] || r->pci[4] != 6 || r->pool.count != 79) ++r->invalid;
     ++r->stopCalls;
     if (r->fault != RigBootStuck) powerFixture.regs[0] &= ~2u;
     return r->fault != RigFailedStop;
@@ -106,7 +106,7 @@ static int RigStop(void *context)
 static int RigStatus(void *context, unsigned *cfg, unsigned *status)
 {
     CYCLE_RIG *r = context;
-    if (r->stopCalls != 1 || r->revocations || r->pool.count != 74) ++r->invalid;
+    if (r->stopCalls != 1 || r->revocations || r->pool.count != 79) ++r->invalid;
     ++r->samples;
     *cfg = r->fault == RigConfigOn;
     *status = 0xe0000000u;
@@ -129,7 +129,7 @@ static void RigRelease(void *context, void *handle)
 
 static int CycleTests(const unsigned char *original, const unsigned char *fw, size_t bytes)
 {
-    for (unsigned scenario = 0; scenario < RigCount + 74; ++scenario) {
+    for (unsigned scenario = 0; scenario < RigCount + 79; ++scenario) {
         CYCLE_RIG r = {0};
         WF_CYCLE c = {0};
         PowerDefaults();
@@ -161,7 +161,7 @@ static int CycleTests(const unsigned char *original, const unsigned char *fw, si
         if (scenario == RigPartialGrant || scenario == RigGrantUnreadable) {
             CHECK(!prepared && !r.irq.n && c.phase == WfHeld);
         } else {
-            CHECK(prepared && c.phase == WfPrepared && r.pool.count == 74);
+            CHECK(prepared && c.phase == WfPrepared && r.pool.count == 79);
             CHECK(HostCompare(&c.memory.stage, fw, bytes));
             if (scenario == RigWrongOwner) powerFixture.regs[0] |= 0x02000000u;
             if (scenario == RigWrongOwner || scenario == RigPublishLost) {
@@ -193,12 +193,12 @@ static int CycleTests(const unsigned char *original, const unsigned char *fw, si
                         CHECK(!WfCycleTakeStop(&c) && !WfCycleShutdown(&c));
                         if (scenario == RigDrainExpired) {
                             CHECK(WfCycleAbandon(&c) && WfCycleRevoke(&c));
-                            CHECK(r.pool.count == 74 && !WfCycleAbandon(&c));
+                            CHECK(r.pool.count == 79 && !WfCycleAbandon(&c));
                         }
                         WfCycleDpc(&c, 1);
                         CHECK(c.queued == 1 && !WfCycleTakeStop(&c));
                         WfCycleDpc(&c, 2);
-                        CHECK(!c.queued && !WfCycleTakeStop(&c) && r.pool.count == 74);
+                        CHECK(!c.queued && !WfCycleTakeStop(&c) && r.pool.count == 79);
                         CHECK(WfCyclePoll(&c, 3, &identity) == WfCancelled);
                         CHECK(!r.irq.posted && !identity.sku[0]);
                     } else {
@@ -235,7 +235,7 @@ static int CycleTests(const unsigned char *original, const unsigned char *fw, si
         }
         CHECK(r.revocations == 1 && !r.invalid && !r.pool.errors && !powerFixture.invalid);
         if (scenario > RigNeverEnabled) {
-            CHECK(c.phase == WfHeld && r.pool.count == 74);
+            CHECK(c.phase == WfHeld && r.pool.count == 79);
             CHECK(!WfCycleInterrupt(&c, 0) && !WfCycleEnable(&c) && !WfCycleShutdown(&c));
             if (scenario >= RigBusyFetch && scenario <= RigConfigOn) CHECK(r.samples == 21);
             // Destroy only the fixture's private malloc arena. The driver
@@ -243,7 +243,7 @@ static int CycleTests(const unsigned char *original, const unsigned char *fw, si
             while (r.pool.count) free(r.pool.handles[--r.pool.count]);
         }
     }
-    printf("PASS: %u integrated cycle scenarios and 74 pre-grant allocation failures. Synthetic I/O only.\n",
+    printf("PASS: %u integrated cycle scenarios and 79 pre-grant allocation failures. Synthetic I/O only.\n",
            (unsigned)RigCount);
     return 0;
 }

@@ -160,6 +160,9 @@ try {
             $null = Assert-SoftwareLog 'libraries' '^PASS: PCIe control transport, 4 profiles and 33 injected faults\. RAM only\.$' 2
             $results.counts.controlProfilesPerRun = 4
             $results.counts.controlFaultsPerRun = 33
+            $null = Assert-SoftwareLog 'libraries' '^PASS: mapped packet queues, 4 profiles and 19 injected faults\. RAM only\.$' 2
+            $results.counts.mappedPacketFaultsPerRun = 19
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 158 DMA faults,' 2
             $null = Assert-SoftwareLog 'libraries' '^PASS: 8 pinned calibration payloads and 16 boundary changes\. Memory only\.$' 2
             $results.counts.calibrationPayloads = 8
         }

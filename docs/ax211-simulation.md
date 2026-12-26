@@ -149,6 +149,11 @@ declines. No test resends an interrupted upload automatically.
   functions as the static Windows driver library for send, completion,
   receive and shutdown. It uses memory-only callbacks in place of Windows
   device events. A restart requires new sessions on both ends.
+  The [mapped packet path](ax211.md#mapped-packet-queues) translates
+  software offsets into a fixed set of invented device addresses.
+  Rust checks those addresses independently, including the gaps between
+  frame buffers. The simulated receiver fills the descriptor-selected
+  page and advances a 4,096-entry completion ring before C decodes it.
   The [queue setup](ax211.md#channel-and-queue-configuration-in-memory)
   check assigns queue 7 and starts at position 65,520. The 16th accepted
   command crosses the 16-bit boundary. A simulated firmware response
@@ -224,7 +229,7 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The C host suite with both fixtures passed 431,499 checks in the regular
+The C host suite with both fixtures passed 431,599 checks in the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.
 The two SYS files exclude them. Handoff, health checks and deferred

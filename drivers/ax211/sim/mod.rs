@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Software-only RadioPhy backend with TX plans and synthetic RX notifications.
-//! The queues model ownership, not hardware DMA layout.
+//! The shared driver queues use invented DMA addresses backed by private RAM.
 mod decoder;
 mod firmware;
 mod session;

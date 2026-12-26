@@ -89,7 +89,7 @@ static int StartupTests(const unsigned char *pci)
     WF_REPORT report;
     CHECK(WfReport(pci, WF_PCI_BYTES, 0x370, 0x10d000, &report));
     CHECK(WfRxPrepare(&rx, &report, &a, HostView) == WfRxOk);
-    for (unsigned i = 0; i < 62; ++i) {
+    for (unsigned i = 0; i < 67; ++i) {
         pool.failAt = WfRxBlockCount + i;
         CHECK(!WfStage(&s, &report, &rx, &a, HostView, fw, n));
         CHECK(!s.count && !s.ready && !pool.errors && pool.count == WfRxBlockCount);
@@ -144,7 +144,7 @@ static int StartupTests(const unsigned char *pci)
             CHECK(f.n == 8 && !memcmp(f.writes, offsets, sizeof(offsets)));
             CHECK(f.values[2] == 1 && f.values[4] == 1 && f.values[5] == 13944);
             CHECK(f.mask == WF_START_MASK && f.ctrl == 0x400002 && f.fences == 2);
-            CHECK(!WfUnstage(&s, 0, 1) && !WfUnstage(&s, 1, 0) && s.count == 62);
+            CHECK(!WfUnstage(&s, 0, 1) && !WfUnstage(&s, 1, 0) && s.count == 67);
             f.cause = 1u << 26;
             CHECK(!WfCapture(&q, 0) && f.mask == WF_START_MASK);
             f.cause |= WF_CAUSE_ALIVE;
@@ -193,7 +193,7 @@ static int StartupTests(const unsigned char *pci)
     WfRxDiscard(&rx, &a);
     CHECK(!pool.count && !pool.errors);
     WF_START_MEMORY memory = {0};
-    pool.failAt = 73;
+    pool.failAt = 78;
     CHECK(!WfPrepareMemory(&memory, &report, &a, HostView, fw, n));
     CHECK(!memory.rx.count && !memory.stage.count && !pool.errors && !pool.count);
     pool.failAt = ~0u;
@@ -218,10 +218,10 @@ static int StartupTests(const unsigned char *pci)
                           scenario == 5 ? WfIdentified : WfFault));
         CHECK(q.identity.sku[0] == (scenario == 5 ? 42u : 0u));
         CHECK(!WfReleaseMemory(&memory, 0, 1) && !WfReleaseMemory(&memory, 1, 0));
-        CHECK(pool.count == 74 && !f.invalid && memory.rx.count == 12);
+        CHECK(pool.count == 79 && !f.invalid && memory.rx.count == 12);
         CHECK(WfReleaseMemory(&memory, 1, 1) && WfReleaseMemory(&memory, 1, 1));
         CHECK(!pool.count && !pool.errors);
     }
-    puts("PASS: 62 startup allocation failures, 12 failed register accesses and simulated IRQ delivery.");
+    puts("PASS: 67 startup allocation failures, 12 failed register accesses and simulated IRQ delivery.");
     return 0;
 }

@@ -9,9 +9,11 @@
 #include "startup-kmdf.h"
 #include "physical-kmdf.h"
 #include "lifecycle.h"
+#include "packet-transport.h"
 
 typedef struct {
     WF_LIFE life;
+    WF_PACKET_PORT data;
     WDFDEVICE device;
     WDFINTERRUPT irq;
     WDFWAITLOCK packetLock;
@@ -285,6 +287,9 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
         WfWatchStop(&o->watch);
         WfWorkCancel(&o->pendingWork);
         WfLifeDrain(&o->life);
+        // Forget views under the same lock before the mapping is revoked.
+        // The DMA owner alone clears mapped pages after shutdown.
+        RtlSecureZeroMemory(&o->data, sizeof(o->data));
     }
     WdfWaitLockRelease(o->packetLock);
     // The closed gate prevents enqueue after cancellation. Never flush
@@ -382,6 +387,14 @@ int WfLifecycleBindStation(WDFDEVICE device, WF_PACKET_ID epoch, const unsigned 
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
     int bound = WfLifeBindStation(o->packetAccess ? &o->life : NULL, epoch, body, bytes, plan);
+    if (bound && o->source.issue == ControlIssue) {
+        WF_TRANSPORT *t = WfPhysicalPort(o->physical);
+        bound = t && t->phase == WfPortDone && t->consumed == t->observed &&
+                WfDataOpen(&o->data, &o->life, epoch, plan, &t->io.memory->rx,
+                           &t->io.memory->stage.block[WfDataTables], t->io.view,
+                           t->consumed, t->used, t->io.fence, t->io.ctx);
+        if (!bound) WfLifeDrain(&o->life);
+    }
     PacketLeave(o);
     return bound;
 }
@@ -455,8 +468,11 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
 {
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
-    WF_PACKET_KIND kind = WfLifeTx(o->packetAccess ? &o->life : NULL, epoch,
-                                  frame, length, channel, ticket, plan);
+    WF_LIFE *l = o->packetAccess ? &o->life : NULL;
+    WF_TX_RECORD record;
+    WF_PACKET_KIND kind = o->source.issue == ControlIssue ?
+        WfDataSend(&o->data, l, epoch, NULL, frame, length, channel, ticket, plan, &record) :
+        WfLifeTx(l, epoch, frame, length, channel, ticket, plan);
     PacketLeave(o);
     return kind;
 }
@@ -557,6 +573,13 @@ WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
     WF_STREAM_RESULT result = WfLifeNext(o->packetAccess ? &o->life : NULL, epoch, resolved, packet);
+    if ((result == WfStreamSent || result == WfStreamDropped) &&
+        o->source.issue == ControlIssue && !WfDataRetire(&o->data, &o->life)) {
+        WfLifeDrain(&o->life);
+        *resolved = ~0ULL;
+        RtlZeroMemory(packet, sizeof(*packet));
+        result = WfStreamClosed;
+    }
     PacketLeave(o);
     return result;
 }
@@ -603,6 +626,23 @@ static NTSTATUS Enter(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     return Result(o, WfLifeEnter(&o->life));
 }
 
+_IRQL_requires_(PASSIVE_LEVEL)
+static WF_STREAM_RESULT ReceiveMapped(WDFDEVICE device, const WF_STREAM_CONTEXT *origins,
+                                      unsigned records, WF_STREAM_WAKE *wake)
+{
+    if (!wake) return WfStreamInvalid;
+    RtlZeroMemory(wake, sizeof(*wake));
+    WF_OWNER *o = WfOwner(device);
+    PacketEnter(o, 0);
+    WF_LIFE *l = o->packetAccess ? &o->life : NULL;
+    WF_STREAM_RESULT result = l && !Lost(o) ?
+        WfDataReceive(&o->data, l, origins, records, 0) : WfStreamClosed;
+    if ((result == WfStreamQueued || result == WfStreamFull) &&
+        WfLifeWake(l, o->data.epoch, wake) == WfServiceClosed) result = WfStreamClosed;
+    PacketLeave(o);
+    return result;
+}
+
 _Use_decl_annotations_
 static NTSTATUS Post(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
@@ -610,14 +650,19 @@ static NTSTATUS Post(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     static const WF_RADIO_PACKETS packets = {
         WfLifecycleOpenWatched, WfLifecycleBindStation, WfLifecycleTx,
         WfLifecyclePostRx, WfLifecycleSubmitPage, WfLifecycleNext,
-        WfLifecycleReplyExpired, WfLifecycleRevokeChannel
+        WfLifecycleReplyExpired, WfLifecycleRevokeChannel, NULL
+    };
+    static const WF_RADIO_PACKETS mapped = {
+        WfLifecycleOpenWatched, WfLifecycleBindStation, WfLifecycleTx,
+        WfLifecyclePostRx, NULL, WfLifecycleNext,
+        WfLifecycleReplyExpired, WfLifecycleRevokeChannel, ReceiveMapped
     };
     WF_OWNER *o = WfOwner(device);
     if (!WfLifeIdentify(&o->life)) return Result(o, 0);
     PacketAccess(o, TRUE);
     if (!Lost(o)) {
         o->attached = TRUE;
-        NTSTATUS status = o->source.attach(device, &packets);
+        NTSTATUS status = o->source.attach(device, o->source.issue == ControlIssue ? &mapped : &packets);
         if (status == STATUS_SUCCESS && !Lost(o)) return Result(o, 1);
         Record(o, NT_SUCCESS(status) ? STATUS_DEVICE_PROTOCOL_ERROR : status);
     }

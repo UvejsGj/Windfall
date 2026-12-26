@@ -7,6 +7,12 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+The [AirDrop simulator now uses the driver's packet buffers](../../docs/ax211.md#mapped-packet-queues).
+It copies outgoing frames into those buffers and reads incoming frames
+back from them. We tested what happens if a packet arrives twice, a
+queue fills up, or a reply changes while waiting. All tests ran on the
+PC without taking control of Wi-Fi.
+
 Windfall now has code to [send startup commands to the AX211](../../docs/ax211.md#pcie-startup-transport)
 and check its replies. We tested four calibration profiles and 33 ways
 startup can go wrong on a simulated card. The real card still needs
@@ -14,7 +20,7 @@ testing, and sending or receiving files through it stays disabled.
 There is no driver to install for this test.
 
 We tested [Windows startup, sleep and removal](../../docs/ax211.md#windows-device-lifecycle)
-in software. The [combined startup and file transfer tests](../../docs/ax211.md#integrated-driver-check)
+in software. The [combined startup and packet tests](../../docs/ax211.md#integrated-driver-check)
 covered 64 power cycles and 24 startup failures.
 
 Windfall now recovers memory after an interrupted startup. If the

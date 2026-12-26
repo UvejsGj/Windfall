@@ -1,0 +1,296 @@
+// Serialized packet handoff shared by the KMDF lab and RadioPhy harness.
+// Only host-owned mappings and byte copies. No register writes, command
+// submission, radio permission or user-provided addresses.
+#pragma once
+#include "startup.h"
+#include "capture.h"
+
+typedef char WF_TX_LAYOUT_FITS[
+    WF_PACKET_WINDOW * WF_TX_STRIDE == WF_DATA_SLABS * WF_DATA_SLAB_BYTES &&
+    WF_RX_PAGE + WF_PACKET_WINDOW * WF_TFH_BYTES == WF_DATA_TABLE_BYTES &&
+    WF_PACKET_WINDOW == WF_RX_SEED && WF_RX_COPY_BYTES == WF_RX_PAGE ? 1 : -1];
+
+typedef struct {
+    const WF_RX *rx;
+    unsigned char *tables, *slab[WF_DATA_SLABS];
+    void *ctx;
+    void (*fence)(void *);
+    WF_PACKET_ID epoch, taken, posted, observed, firstTx, endTx;
+    // Slot metadata is host-owned. The NIC can only return a short tag.
+    WF_PACKET_ID posting[WF_RX_SEED], ticket[WF_PACKET_WINDOW];
+    unsigned tag[WF_RX_SEED], staged;
+    // A full stream leaves the page owned by the producer. Only the
+    // identical page and the same issue cutoffs may be retried.
+    unsigned held, heldTag;
+    WF_PACKET_ID issuedTx, issuedRx;
+    WF_STREAM_CONTEXT origins[WF_PAGE_RECORDS];
+    unsigned char add[36], copy[WF_RX_PAGE];
+} WF_PACKET_PORT;
+
+static inline WF_U64 WfDataAddress(unsigned slot)
+{
+    return WfDmaAddress(WfRxBlockCount + WfDataSlab0 + slot / 32u) +
+           (slot % 32u) * WF_TX_STRIDE + WF_TX_OFFSET;
+}
+
+static inline unsigned char *WfDataBytes(WF_PACKET_PORT *p, unsigned slot)
+{
+    return p->slab[slot / 32u] + (slot % 32u) * WF_TX_STRIDE + WF_TX_OFFSET;
+}
+
+static inline unsigned char *WfDataRxBytes(const WF_RX *rx, unsigned slot)
+{
+    return rx->cpu[WfSlab0 + slot / WF_RX_SLAB_PAGES] +
+           (slot % WF_RX_SLAB_PAGES) * WF_RX_PAGE;
+}
+
+static inline WF_RX_TD WfDataTd(const WF_RX *rx, unsigned slot, unsigned tag)
+{
+    WF_RX_TD td = {0};
+    td.id = (unsigned short)tag;
+    td.address = rx->blocks[WfSlab0 + slot / WF_RX_SLAB_PAGES].logical +
+                 (slot % WF_RX_SLAB_PAGES) * WF_RX_PAGE;
+    return td;
+}
+
+// Keep a full host serial per buffer. Rotate the nonzero completion tag
+// on reuse so an immediate duplicate cannot claim the replacement page.
+// The producer is staged in groups of eight and never published to MMIO.
+static inline void WfDataRecycle(WF_PACKET_PORT *p, unsigned slot)
+{
+    unsigned tag = (p->tag[slot] - 1u + WF_RX_SEED) % WF_RX_SLOTS + 1u;
+    WF_RX_TD *td = (WF_RX_TD *)p->rx->cpu[WfTransfers];
+    memset(WfDataRxBytes(p->rx, slot), 0, WF_RX_PAGE);
+    td[p->posted % WF_RX_SLOTS] = WfDataTd(p->rx, slot, tag);
+    p->tag[slot] = tag;
+    p->posting[slot] = p->posted++;
+    p->fence(p->ctx);
+}
+
+static inline int WfDataHead(WF_PACKET_PORT *p)
+{
+    unsigned wire = *(const volatile unsigned short *)p->rx->cpu[WfHeads];
+    p->fence(p->ctx);
+    if (wire >= WF_RX_SLOTS || p->posted < p->taken ||
+        p->posted - p->taken != WF_RX_SEED) return 0;
+    unsigned ahead = (wire + WF_RX_SLOTS - (unsigned)(p->taken % WF_RX_SLOTS)) % WF_RX_SLOTS;
+    if (ahead > (p->posted & ~7ULL) - p->taken || p->taken + ahead < p->observed) return 0;
+    p->observed = p->taken + ahead;
+    return 1;
+}
+
+// Inherit the boot queue without starting over at entry zero. The boot
+// consumer may have received arbitrary tags. Only those are recyclable.
+static inline int WfDataOpen(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID epoch,
+    const WF_QUEUE_PLAN *plan, const WF_RX *rx, const WF_BLOCK *data, WF_CPU_VIEW view,
+    unsigned consumed, const unsigned char *used, void (*fence)(void *), void *ctx)
+{
+    if (!p || p->rx || !plan || !rx || !data || !view || !fence || !used ||
+        !WfLifePacketReady(l) || !epoch || epoch != l->epoch || l->stationEpoch != epoch ||
+        l->queue.phase != WfQueueOpening || l->pending || !l->stream ||
+        rx->count != WfRxBlockCount || rx->prepared != WF_RX_SEED || consumed > WF_RX_SEED)
+        return 0;
+    unsigned count = 0;
+    for (unsigned i = 0; i < WfRxBlockCount; ++i) {
+        const WF_BLOCK *b = &rx->blocks[i];
+        if (!b->handle || b->logical != WfDmaAddress(i) || b->size != WfRxBytes(i) ||
+            !rx->cpu[i] || ((size_t)rx->cpu[i] & 7u) || view(b->handle) != rx->cpu[i]) return 0;
+    }
+    for (unsigned i = 0; i <= WF_DATA_SLABS; ++i) {
+        const WF_BLOCK *b = &data[i];
+        if (!b->handle || b->logical != WfDmaAddress(WfRxBlockCount + WfDataTables + i) ||
+            b->size != (i ? WF_DATA_SLAB_BYTES : WF_DATA_TABLE_BYTES)) return 0;
+        unsigned char *cpu = view(b->handle);
+        if (!cpu || ((size_t)cpu & 7u)) return 0;
+        if (i) p->slab[i - 1] = cpu;
+        else p->tables = cpu;
+    }
+    const WF_RX_TD *td = (const WF_RX_TD *)rx->cpu[WfTransfers];
+    for (unsigned i = 0; i < WF_RX_SEED; ++i) {
+        WF_RX_TD expected = WfDataTd(rx, i, i + 1u);
+        if (used[i] > 1 || memcmp(&td[i], &expected, sizeof(expected))) return 0;
+        count += used[i];
+        p->posting[i] = i;
+        p->tag[i] = i + 1u;
+        p->ticket[i] = ~0ULL;
+    }
+    if (count != consumed || (consumed && (!rx->aliveSeen || rx->aliveSeen > WF_RX_SEED ||
+        !used[rx->aliveSeen - 1u])) ||
+        *(const volatile unsigned short *)rx->cpu[WfHeads] != consumed) return 0;
+    p->ctx = ctx;
+    p->fence = fence;
+    p->rx = rx;
+    p->taken = p->observed = consumed;
+    p->posted = WF_RX_SEED;
+    p->firstTx = p->endTx = l->nextTx;
+    memcpy(p->add, plan->add, sizeof(p->add));
+    WfStore64(p->add + 20, data->logical);
+    WfStore64(p->add + 28, data->logical + WF_RX_PAGE);
+    for (unsigned i = 0; i < WF_RX_SEED; ++i)
+        if (used[i]) WfDataRecycle(p, i);
+    if (!WfDataHead(p) || p->observed != p->taken || !WfLifePacketReady(l)) return 0;
+    p->epoch = epoch;
+    return 1;
+}
+
+// Validate the software descriptor, then derive each IOVA independently.
+// No address in a completion or transfer descriptor becomes a CPU pointer.
+static inline int WfDataDescribe(const WF_LIFE *l, WF_PACKET_ID ticket, WF_TX_RECORD *r)
+{
+    if (!WfTxInspect(l->tx, &l->queue, ticket, r, NULL)) return 0;
+    unsigned slot = WfTxGet16(r->slot);
+    if (slot >= WF_PACKET_WINDOW) return 0;
+    WF_U64 address = WfDataAddress(slot);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned char *tb = r->descriptor + 2 + i * 10;
+        WfStore64(tb + 2, address);
+        address += WfTxGet16(tb);
+    }
+    return address <= WfDataAddress(slot) + WF_TX_STRIDE - WF_TX_OFFSET;
+}
+
+static inline int WfDataCheckTx(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID ticket)
+{
+    WF_TX_RECORD expected;
+    if (ticket < p->firstTx || ticket >= p->endTx || !WfDataDescribe(l, ticket, &expected)) return 0;
+    unsigned slot = WfTxGet16(expected.slot);
+    return p->ticket[slot] == ticket &&
+           !memcmp(p->tables + 2u * slot, expected.count, 2) &&
+           !memcmp(p->tables + WF_RX_PAGE + slot * WF_TFH_BYTES, expected.descriptor, WF_TFH_BYTES) &&
+           !memcmp(WfDataBytes(p, slot), l->tx->page[slot] + WF_TX_OFFSET, WF_TX_STRIDE - WF_TX_OFFSET);
+}
+
+static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID epoch,
+    const WF_PACKET_ID *now, const unsigned char *frame, size_t length, unsigned channel,
+    WF_PACKET_ID *ticket, WF_TX_PLAN *plan, WF_TX_RECORD *record)
+{
+    if (ticket) *ticket = ~0ULL;
+    if (plan) memset(plan, 0, sizeof(*plan));
+    if (record) memset(record, 0, sizeof(*record));
+    if (!ticket || !plan || !record || !l || !epoch || epoch != p->epoch ||
+        !WfLifeCurrent(l, epoch)) return WfPacketClosed;
+    if (p->endTx != l->nextTx || p->firstTx != l->nextTx - l->pending) goto fail;
+    if (!WfDataHead(p)) goto fail;
+    if (p->observed != p->taken) return WfPacketFull;
+    WF_PACKET_KIND kind = WfLifeTxOne(l, epoch, now, frame, length, channel, ticket, plan, record);
+    if (kind != WfPacketAction && kind != WfPacketData) return kind;
+    if (*ticket != p->endTx || !WfDataDescribe(l, *ticket, record)) goto fail;
+    unsigned slot = WfTxGet16(record->slot);
+    if (p->ticket[slot] != ~0ULL) goto fail;
+    unsigned char *bytes = WfDataBytes(p, slot);
+    memcpy(bytes, plan->bytes, sizeof(plan->bytes));
+    memcpy(p->tables + WF_RX_PAGE + slot * WF_TFH_BYTES, record->descriptor, WF_TFH_BYTES);
+    memcpy(p->tables + 2u * slot, record->count, 2);
+    p->ticket[slot] = p->endTx++;
+    p->fence(p->ctx);
+    if (!WfDataCheckTx(p, l, *ticket) || !WfDataHead(p) || p->observed != p->taken ||
+        !WfLifeCurrent(l, epoch)) goto fail;
+    // The harness delivers from the mapped copy, not the original frame.
+    memcpy(plan->bytes, bytes, sizeof(plan->bytes));
+    p->staged = WfQueuePosition(&l->queue, p->endTx);
+    return kind;
+fail:
+    *ticket = ~0ULL;
+    memset(plan, 0, sizeof(*plan));
+    memset(record, 0, sizeof(*record));
+    WfLifeDrain(l);
+    return WfPacketClosed;
+}
+
+// Reclaim only a prefix retired by the existing owner/ticket
+// checks. On a failed device leave the pages intact for domain revocation.
+static inline int WfDataRetire(WF_PACKET_PORT *p, WF_LIFE *l)
+{
+    if (!WfLifeCurrent(l, p->epoch) || p->endTx != l->nextTx ||
+        p->firstTx > p->endTx || p->endTx - p->firstTx > WF_PACKET_WINDOW ||
+        p->endTx - p->firstTx < l->pending) return 0;
+    while (p->firstTx < p->endTx - l->pending) {
+        unsigned slot = WfTxSlot(WfQueuePosition(&l->queue, p->firstTx));
+        if (p->ticket[slot] != p->firstTx) return 0;
+        memset(WfDataBytes(p, slot), 0, WF_TX_STRIDE - WF_TX_OFFSET);
+        memset(p->tables + WF_RX_PAGE + slot * WF_TFH_BYTES, 0, WF_TFH_BYTES);
+        memset(p->tables + 2u * slot, 0, 2);
+        p->ticket[slot] = ~0ULL;
+        ++p->firstTx;
+    }
+    return 1;
+}
+
+// Accept the exact count supplied by the trusted completion producer.
+// Ownership information is captured separately from wire bytes. Do not
+// assign the current TX generation to a delayed or ambiguous reply.
+static inline WF_STREAM_RESULT WfDataReceive(WF_PACKET_PORT *p, WF_LIFE *l,
+    const WF_STREAM_CONTEXT *origin, unsigned records, int capture)
+{
+    if (!l || !origin || !records || records > WF_PAGE_RECORDS) return WfStreamInvalid;
+    if (!p->epoch || origin->epoch != p->epoch || !WfStreamCurrent(l, p->epoch))
+        return WfStreamClosed;
+    if (p->posted == ~0ULL || !WfDataHead(p)) goto fail;
+    if (p->observed == p->taken) return WfStreamEmpty;
+    const volatile WF_RX_CD *cd = (const volatile WF_RX_CD *)p->rx->cpu[WfCompletions] +
+                                  (p->taken % WF_RX_SLOTS);
+    unsigned tag = cd->id;
+    if (!tag || tag > WF_RX_SLOTS || cd->flags) goto fail;
+    unsigned slot = (tag - 1u) % WF_RX_SEED;
+    if (p->tag[slot] != tag || p->posting[slot] >= (p->posted & ~7ULL)) goto fail;
+    const WF_RX_TD *td = (const WF_RX_TD *)p->rx->cpu[WfTransfers];
+    WF_RX_TD expected = WfDataTd(p->rx, slot, tag);
+    if (memcmp(td + (p->posting[slot] % WF_RX_SLOTS), &expected, sizeof(expected))) goto fail;
+    p->fence(p->ctx);
+    if (p->held) {
+        if (p->held != records || p->heldTag != tag ||
+            p->issuedTx != l->nextTx - l->queue.staged || p->issuedRx != l->rx->next ||
+            memcmp(p->origins, origin, records * sizeof(*origin)) ||
+            memcmp(p->copy, WfDataRxBytes(p->rx, slot), sizeof(p->copy))) goto fail;
+    } else {
+        memcpy(p->copy, WfDataRxBytes(p->rx, slot), sizeof(p->copy));
+    }
+    p->fence(p->ctx);
+    if (cd->id != tag || cd->flags || !WfDataHead(p)) goto fail;
+    unsigned bytes = 0;
+    for (unsigned i = 0; i < records; ++i) {
+        unsigned offset = WfStreamAlign(bytes);
+        if (offset + WF_FW_PREFIX > WF_RX_PAGE || origin[i].epoch != p->epoch) goto fail;
+        const unsigned char *r = p->copy + offset;
+        unsigned n = 4u + (WfDword(r) & 0x3fffu);
+        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) ||
+            (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[4] == 0xfe && r[5] == 12))
+            goto fail;
+        if (WfStreamClass(r) == WfRecordTx) {
+            WF_PACKET_ID ticket = p->ticket[WfTxSlot(r[6])];
+            if (ticket != ~0ULL && !WfDataCheckTx(p, l, ticket)) goto fail;
+        }
+        bytes = offset + n;
+    }
+    unsigned tail = WfStreamAlign(bytes);
+    if (tail < WF_RX_PAGE && WfDword(p->copy + tail) != 0x55550000u) {
+        for (unsigned j = tail; j < WF_RX_PAGE; ++j)
+            if (p->copy[j]) goto fail;
+    }
+    WF_STREAM_RESULT result;
+    if (capture) {
+        WF_CAPTURE_OWNER owner = WfCaptureOwner(p->epoch, l->stream->capture.submitted);
+        result = WfLifeCapture(l, &owner, origin, records, p->copy, bytes);
+    } else result = WfLifeSubmitPage(l, origin, records, p->copy, bytes);
+    if (result == WfStreamFull) {
+        p->held = records;
+        p->heldTag = tag;
+        p->issuedTx = l->nextTx - l->queue.staged;
+        p->issuedRx = l->rx->next;
+        memcpy(p->origins, origin, records * sizeof(*origin));
+        return result;
+    }
+    memset(p->copy, 0, sizeof(p->copy));
+    if (p->held) memset(p->origins, 0, sizeof(p->origins));
+    p->held = 0;
+    if (result != WfStreamQueued) goto fail;
+    ++p->taken;
+    WfDataRecycle(p, slot);
+    return result;
+fail:
+    memset(p->copy, 0, sizeof(p->copy));
+    memset(p->origins, 0, sizeof(p->origins));
+    p->held = 0;
+    WfLifeDrain(l);
+    return WfStreamClosed;
+}

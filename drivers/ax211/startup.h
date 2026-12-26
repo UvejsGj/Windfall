@@ -15,8 +15,22 @@
 #define WF_FRAGMENT_BYTES (4u * WF_RX_PAGE)
 #define WF_SCRATCH_ALLOC (2u * WF_RX_PAGE + 2u * WF_FRAGMENT_BYTES)
 #define WF_COMMAND_ALLOC (WF_COMMAND_BYTES + WF_RX_PAGE)
-enum { WfContextV2, WfScratch, WfCommands, WfLoader, WfFirstSection,
+// Data queue storage lives through the same grant and shutdown as RX.
+// The first page is the byte-count table, followed by 128 x 256-byte TFDs.
+#define WF_DATA_TABLE_BYTES (9u * WF_RX_PAGE)
+#define WF_DATA_SLAB_BYTES (32u * WF_RX_PAGE)
+#define WF_DATA_SLABS 4u
+enum { WfContextV2, WfScratch, WfCommands, WfLoader, WfDataTables, WfDataSlab0,
+       WfFirstSection = WfDataSlab0 + WF_DATA_SLABS,
        WfStageLimit = WfFirstSection + WfGroups * WF_GROUP_LIMIT };
+
+#define WF_DMA_SLOTS (WfRxBlockCount + WfFirstSection + 58u)
+#define WF_DMA_BASE 0x10000000ULL
+#define WF_DMA_STEP 0x40000u
+static inline WF_U64 WfDmaAddress(unsigned slot)
+{
+    return WF_DMA_BASE + slot * WF_DMA_STEP;
+}
 
 typedef struct {
     WF_BLOCK block[WfStageLimit];
@@ -98,6 +112,9 @@ static inline int WfStage(WF_STAGE *s, const WF_REPORT *r, const WF_RX *rx,
     if (!scratch || !WfNewBlock(s, rx, view, WF_COMMAND_ALLOC)) goto fail;
     unsigned char *loader = WfNewBlock(s, rx, view, WF_IML_BYTES);
     if (!loader) goto fail;
+    if (!WfNewBlock(s, rx, view, WF_DATA_TABLE_BYTES)) goto fail;
+    for (unsigned i = 0; i < WF_DATA_SLABS; ++i)
+        if (!WfNewBlock(s, rx, view, WF_DATA_SLAB_BYTES)) goto fail;
 
     WF_CURSOR cursor = {image + 88, bytes - 88};
     WF_TLV tlv;

@@ -3,16 +3,8 @@
 #pragma once
 #include "cycle.h"
 
-#define WF_DMA_SLOTS 74u
-#define WF_DMA_BASE 0x10000000ULL
-#define WF_DMA_STEP 0x40000u
 #define WF_DEVICE_READ 1u
 #define WF_DEVICE_WRITE 2u
-
-static inline WF_U64 WfDmaAddress(unsigned slot)
-{
-    return WF_DMA_BASE + slot * WF_DMA_STEP;
-}
 
 static inline unsigned WfDmaSpan(unsigned bytes)
 {

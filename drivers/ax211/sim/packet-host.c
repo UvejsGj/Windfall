@@ -7,6 +7,7 @@
 #include "packet-work.h"
 #include "channel.h"
 #include "pnvm-wait.h"
+#include "packet-transport.h"
 
 _Static_assert(sizeof(WF_PNVM_WAIT) == 40 && offsetof(WF_PNVM_WAIT, request) == 8 &&
                offsetof(WF_PNVM_WAIT, record) == 28, "Check Rust calibration layout");
@@ -38,10 +39,58 @@ static int RamOk(void *p) { return p != NULL; }
 static int RamLost(void *p) { (void)p; return 0; }
 static int RamOffline(void *p, int powered) { (void)powered; return RamOk(p); }
 
+// The opaque Rust handle points to the first member. The remaining fields
+// emulate the data mappings of a new device, with no firmware or BAR.
+typedef struct {
+    WF_LIFE life;
+    WF_PACKET_PORT port;
+    WF_RX rx;
+    WF_BLOCK data[1 + WF_DATA_SLABS];
+    unsigned next;
+} WF_SIM_PORT;
+
+static int SimAllocate(void *ctx, unsigned bytes, WF_BLOCK *b)
+{
+    WF_SIM_PORT *s = ctx;
+    b->logical = WfDmaAddress(s->next++);
+    b->size = bytes;
+    b->handle = calloc(1, bytes);
+    return b->handle != NULL;
+}
+
+static void SimFree(void *ctx, void *handle) { (void)ctx; free(handle); }
+static void SimFence(void *ctx) { (void)ctx; } // link mutex serializes both roles
+static unsigned char *SimView(void *handle) { return handle; }
+
+static void SimRelease(WF_SIM_PORT *s)
+{
+    WF_ALLOCATOR a = {s, SimAllocate, SimFree, 0xffffffffu, WF_RX_PAGE};
+    memset(&s->port, 0, sizeof(s->port));
+    for (unsigned i = 0; i <= WF_DATA_SLABS; ++i) free(s->data[i].handle);
+    memset(s->data, 0, sizeof(s->data));
+    WfRxDiscard(&s->rx, &a);
+    s->next = 0;
+}
+
+static int SimOpen(WF_SIM_PORT *s, WF_PACKET_ID epoch, WF_QUEUE_PLAN *plan)
+{
+    static const unsigned char used[WF_RX_SEED] = {0};
+    const WF_REPORT chip = {32, WF_VERSION, 0x7a708086u, 0x00948086u, 0x11, 0x370, 0x10d000, 0};
+    WF_ALLOCATOR a = {s, SimAllocate, SimFree, 0xffffffffu, WF_RX_PAGE};
+    if (WfRxPrepare(&s->rx, &chip, &a, SimView) != WfRxOk) return 0;
+    s->next = WfRxBlockCount + WfDataTables;
+    for (unsigned i = 0; i <= WF_DATA_SLABS; ++i)
+        if (!SimAllocate(s, i ? WF_DATA_SLAB_BYTES : WF_DATA_TABLE_BYTES, &s->data[i])) return 0;
+    if (!WfDataOpen(&s->port, &s->life, epoch, plan, &s->rx, s->data, SimView,
+                    0, used, SimFence, s)) return 0;
+    memcpy(plan->add, s->port.add, sizeof(plan->add));
+    return 1;
+}
+
 WF_LIFE *WfSimCreate(void)
 {
     static const WF_LIFE_OPS ops = {RamLost, RamOk, RamOk, RamOk, RamOk, RamOffline, RamOk};
-    WF_LIFE *l = calloc(1, sizeof(*l));
+    WF_LIFE *l = calloc(1, sizeof(WF_SIM_PORT));
     if (!l) return NULL;
     l->ops = &ops;
     l->owner = l;
@@ -87,7 +136,8 @@ WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], const unsigned
 {
     if (!WfLifeEnter(l) || !WfLifeIdentify(l) || !SimChannelMatches(channel)) return 0;
     WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, peer, 6, 20, plan);
-    return epoch && WfLifeBindStation(l, epoch, station, WF_STATION_V1_BYTES, plan) ? epoch : 0;
+    return epoch && WfLifeBindStation(l, epoch, station, WF_STATION_V1_BYTES, plan) &&
+           SimOpen((WF_SIM_PORT *)l, epoch, plan) ? epoch : 0;
 }
 
 // A refresh can leave the current session alone or withdraw it. There is
@@ -119,8 +169,25 @@ unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
                       const unsigned char *wire, size_t bytes)
 {
     WF_CAPTURE_RING *ring = &l->stream->capture;
-    WF_CAPTURE_OWNER owner = WfCaptureOwner(origin->epoch, ring->submitted);
-    WF_STREAM_RESULT result = WfLifeCapture(l, &owner, origin, 1, wire, bytes);
+    WF_SIM_PORT *s = (WF_SIM_PORT *)l;
+    WF_PACKET_PORT *p = &s->port;
+    if (!WfStreamCurrent(l, origin->epoch) || p->epoch != origin->epoch) return WfStreamClosed;
+    if (!WfFwRecord(wire, bytes)) return WfStreamInvalid;
+    // Reserve capacity before moving the emulated producer. A retry of
+    // the same input must not create a second device completion.
+    WF_RECORD_KIND kind = WfStreamClass(wire);
+    if (l->stream->count == WF_STREAM_DEPTH || (l->stream->count == WF_STREAM_DEPTH - 1 &&
+        (kind == WfRecordRx || kind == WfRecordUnknown))) return WfStreamFull;
+    unsigned index = (unsigned)(p->taken % WF_RX_SLOTS);
+    unsigned slot = index % WF_RX_SEED;
+    const WF_RX_TD *td = (const WF_RX_TD *)s->rx.cpu[WfTransfers] + index;
+    WF_RX_CD *cd = (WF_RX_CD *)s->rx.cpu[WfCompletions] + index;
+    if (td->id != index + 1u || td->address != WfDmaAddress(WfSlab0 + slot / 16u) +
+        (slot % 16u) * WF_RX_PAGE) return WfStreamClosed;
+    memcpy(s->rx.cpu[WfSlab0 + slot / 16u] + (slot % 16u) * WF_RX_PAGE, wire, bytes);
+    cd->id = td->id;
+    *(unsigned short *)s->rx.cpu[WfHeads] = (unsigned short)((index + 1u) % WF_RX_SLOTS);
+    WF_STREAM_RESULT result = WfDataReceive(p, l, origin, 1, 1);
     if (result == WfStreamQueued && ring->submitted - ring->taken == WF_CAPTURE_DEPTH) {
         WF_STREAM_WAKE wake;
         if (SimFlush(l, origin->epoch, &wake) != WfServiceMore) return WfStreamClosed;
@@ -143,6 +210,7 @@ void WfSimStop(WF_LIFE *l)
     if (!l->session) return;
     WfLifeStop(l);
     WfLifeExit(l, 1);
+    SimRelease((WF_SIM_PORT *)l);
 }
 
 void WfSimDestroy(WF_LIFE *l)
@@ -164,7 +232,8 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs, cons
                         size_t length, unsigned channel, WF_PACKET_ID *issued,
                         WF_TX_PLAN *out, WF_TX_RECORD *record)
 {
-    return (unsigned)WfLifeTxOne(l, epoch, &nowMs, frame, length, channel, issued, out, record);
+    return (unsigned)WfDataSend(&((WF_SIM_PORT *)l)->port, l, epoch, &nowMs,
+                                frame, length, channel, issued, out, record);
 }
 
 _Static_assert(sizeof(WF_DELIVERY) == 2384 && offsetof(WF_DELIVERY, resolved) == 8 &&
@@ -177,6 +246,10 @@ unsigned WfSimService(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs,
     unsigned written = 0;
     if (SimFlush(l, epoch, &wake) == WfServiceMore)
         WfLifeServiceAt(l, wake, nowMs, out, budget, &written, &next);
+    if (written && l->queue.phase == WfQueueReady && !WfDataRetire(&((WF_SIM_PORT *)l)->port, l)) {
+        WfLifeDrain(l);
+        return 0;
+    }
     return written;
 }
 

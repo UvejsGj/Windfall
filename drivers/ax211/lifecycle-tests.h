@@ -359,7 +359,7 @@ static int LifeScenarios(const unsigned char *pci, const unsigned char *fw, size
             CHECK(WfLifeRelease(l) && s.opens == 2 && s.closes == 2 && !s.error);
             CHECK(!s.t.rig.pool.count && !s.t.mapped && !s.t.bad);
         }
-        if (s.t.rig.pool.count) CHECK(held && s.t.rig.pool.count == 74);
+        if (s.t.rig.pool.count) CHECK(held && s.t.rig.pool.count == 79);
         while (s.t.rig.pool.count) free(s.t.rig.pool.handles[--s.t.rig.pool.count]);
     }
     printf("PASS: %d lifecycle scenarios including 64 D0 cycles in one binding. RAM only.\n", LifeCases);

@@ -45,7 +45,7 @@ static int SimMapSlot(void *context, unsigned index, const WF_BLOCK *b, unsigned
 static int SimUnmapSlot(void *context, unsigned index)
 {
     PHYS_TEST *t = context;
-    if (index + 1 != t->mapped || t->rig.pool.count != 74) ++t->bad;
+    if (index + 1 != t->mapped || t->rig.pool.count != 79) ++t->bad;
     ++t->unmaps;
     --t->mapped;
     return index != t->failUnmap;
@@ -235,7 +235,7 @@ static int PhysicalCycles(const unsigned char *original, const unsigned char *fw
         }
         if (scenario == 3 || scenario == 4) CHECK(!ok && !t.rig.irq.n);
         else {
-            CHECK(ok && t.mapped == 74 && WfCycleEnable(&c));
+            CHECK(ok && t.mapped == 79 && WfCycleEnable(&c));
             t.rig.irq.cause = 0x80000001;
             RxFixture(c.memory.rx.cpu[WfSlab0]);
             ((WF_RX_CD *)c.memory.rx.cpu[WfCompletions])[0].id = 1;
@@ -254,13 +254,13 @@ static int PhysicalCycles(const unsigned char *original, const unsigned char *fw
         CHECK(!powerFixture.invalid && t.rig.revocations == 1 && !t.mapped);
         if (recovered) {
             CHECK(c.phase == WfReleased && !t.rig.pool.count && powerFixture.resets == 2);
-            CHECK(t.unmaps == (scenario == 3 ? 71u : 74u));
+            CHECK(t.unmaps == (scenario == 3 ? 71u : 79u));
             CHECK(t.flushes == scenario - 2);
         } else if (!scenario) {
-            CHECK(t.ack == 1 && t.bell == 1 && !t.config && t.unmaps == 74);
+            CHECK(t.ack == 1 && t.bell == 1 && !t.config && t.unmaps == 79);
             CHECK(c.phase == WfReleased && t.rig.pool.count == 0 && powerFixture.resets == 2);
         } else {
-            CHECK(c.phase == WfHeld && t.rig.pool.count == 74 && powerFixture.resets == 1);
+            CHECK(c.phase == WfHeld && t.rig.pool.count == 79 && powerFixture.resets == 1);
             // Simulated device and translations end with the fixture.
             while (t.rig.pool.count) free(t.rig.pool.handles[--t.rig.pool.count]);
         }
@@ -278,17 +278,17 @@ static int PhysicalTests(const unsigned char *pci, const unsigned char *fw, size
     WF_ALLOCATOR a = {&t, SimDmaTake, SimDmaReturn, 0xffffffffu, WF_RX_PAGE};
     CHECK(WfReport(pci, WF_PCI_BYTES, 0x371, 0x10d000, &r));
     CHECK(WfPrepareMemory(&m, &r, &a, HostView, fw, bytes));
-    for (unsigned i = 0; i < 148; ++i) {
+    for (unsigned i = 0; i < 158; ++i) {
         WF_REMAP d = t.domain;
-        t.failMap = i < 74 ? i : ~0u;
-        t.failUnmap = i >= 74 ? i - 74 : ~0u;
+        t.failMap = i < 79 ? i : ~0u;
+        t.failUnmap = i >= 79 ? i - 79 : ~0u;
         t.unmaps = t.flushes = 0;
-        CHECK(WfGrantPages(&d, &m) == (i >= 74));
+        CHECK(WfGrantPages(&d, &m) == (i >= 79));
         CHECK(!WfGrantPages(&d, &m));
-        CHECK(WfRevokePages(&d) == (i < 74));
-        CHECK(WfRevokePages(&d) == (i < 74));
-        CHECK(!t.bad && t.unmaps == (i < 74 ? i : 74) && !t.mapped);
-        CHECK((d.dirty != 0) == (i >= 74));
+        CHECK(WfRevokePages(&d) == (i < 79));
+        CHECK(WfRevokePages(&d) == (i < 79));
+        CHECK(!t.bad && t.unmaps == (i < 79 ? i : 79) && !t.mapped);
+        CHECK((d.dirty != 0) == (i >= 79));
     }
     CHECK(WfReleaseMemory(&m, 0, 1) && !t.rig.pool.count && !t.bad);
     unsigned points = 0;
@@ -328,6 +328,6 @@ static int PhysicalTests(const unsigned char *pci, const unsigned char *fw, size
         }
     }
     CHECK(PhysicalCycles(pci, fw, bytes) == 0);
-    printf("PASS: 148 DMA faults, %u shutdown access failures and 16 translated cycles. RAM only.\n", points);
+    printf("PASS: 158 DMA faults, %u shutdown access failures and 16 translated cycles. RAM only.\n", points);
     return 0;
 }
