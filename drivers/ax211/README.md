@@ -95,7 +95,8 @@ A late reply from an earlier run cannot make either card appear ready.
 
 Two virtual radios on one PC completed 50 consecutive round trips
 and separate tests with 10, 50 and 100 MiB files. Every file came back intact.
-The new packet queues also passed a separate test with 500 MiB and 1 GiB files.
+They also returned a 500 MiB file and completed five 1 GiB round trips
+without restarting. Every file matched the original.
 When the simulated card rejected a new queue during an upload, Windfall
 removed the partial copy. It waited for a new offer and permission
 before sending the files again.

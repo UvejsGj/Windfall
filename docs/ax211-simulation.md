@@ -217,7 +217,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 52 Rust tests passed, including malformed sender and payload checks,
+All 53 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -227,6 +227,13 @@ before it retires a queue. A second test issues 2,031,617 commands and
 replays the first reply when even the queue number repeats. Its original
 generation cannot release the new send. The [Windows interrupt path](ax211.md#safe-send-queue-renewal)
 has no such generation on the wire and refuses to reuse the number.
+
+The control index wraps separately from the send sequence. A follow-up
+[regression test](../drivers/ax211/sim/tests.rs) starts and stops the
+same simulated device 257 times, preserving the host ticket. The index
+wraps to zero on ADD in session 254, REMOVE in session 255 and initial
+setup in session 256. Both replacements start from unaligned host tickets.
+Replaying the first session's identity cannot confirm a later send.
 
 The [upload fault test](../tests/Windfall.UsbCheck/InterruptedUpload.cs)
 arms a queue rejection after the receiver stages a partial file. The

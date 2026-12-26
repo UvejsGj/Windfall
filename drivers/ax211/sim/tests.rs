@@ -543,6 +543,42 @@ fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
 }
 
 #[test]
+fn control_index_zero_is_valid_for_remove_add_and_fresh_setup() {
+    // A session starts its control index at the low byte of its epoch.
+    // Use actual restarts so ADD wraps on epoch 254 and REMOVE on 255.
+    // Neither queue begins on an aligned 64K software ticket.
+    let mut session = Session::new().unwrap();
+    let good = awdl_data();
+    let mut ticket = 0;
+    for epoch in 1..=257 {
+        session.start(&LOCAL, ticket).unwrap();
+        assert_eq!(session.epoch, epoch);
+        let count = match epoch {
+            1 => 17,
+            254 | 255 => 65537,
+            256 | 257 => 1,
+            _ => 0,
+        };
+        for offset in 0..count {
+            let (_, request) = transmit::prepare(&mut session, &good, 6, ticket).unwrap();
+            assert_eq!(request.header[3], if offset == 65536 { 8 } else { 7 });
+            assert_eq!(request.generation, ticket >> 16);
+            if offset == 65536 || epoch == 257 {
+                let stale = TxRequest {
+                    epoch: 1,
+                    ..request
+                };
+                assert_eq!(session.complete(stale, true), None);
+            }
+            assert_eq!(session.complete(request, true), Some(ticket));
+            ticket += 1;
+        }
+        session.stop();
+    }
+    assert_eq!(ticket, 131093);
+}
+
+#[test]
 fn invalid_frames_at_a_boundary_cannot_consume_a_queue() {
     let mut session = Session::new().unwrap();
     let good = awdl_data();
