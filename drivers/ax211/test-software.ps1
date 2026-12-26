@@ -163,6 +163,9 @@ try {
             $null = Assert-SoftwareLog 'libraries' '^PASS: mapped packet queues, 4 profiles and 19 injected faults\. RAM only\.$' 2
             $results.counts.mappedPacketFaultsPerRun = 19
             $null = Assert-SoftwareLog 'libraries' '^PASS: 19 receive IRQ scenarios, 8200 frames and two ring wraps\. RAM only\.$' 2
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 28 mixed IRQ scenarios, 65536 sends and 16 ring wraps\. RAM only\.$' 2
+            $results.counts.mixedIrqScenariosPerRun = 28
+            $results.counts.mixedIrqSequenceSendsPerRun = 65536
             $results.counts.receiveIrqScenariosPerRun = 19
             $results.counts.receiveIrqFramesPerRun = 8200
             $null = Assert-SoftwareLog 'libraries' '^PASS: 158 DMA faults,' 2

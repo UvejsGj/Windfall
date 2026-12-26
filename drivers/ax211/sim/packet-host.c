@@ -166,7 +166,7 @@ static WF_SERVICE_RESULT SimFlush(WF_LIFE *l, WF_PACKET_ID epoch, WF_STREAM_WAKE
 }
 
 unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
-                      const unsigned char *wire, size_t bytes)
+                      const unsigned char *wire, size_t bytes, WF_PACKET_ID nowMs)
 {
     WF_CAPTURE_RING *ring = &l->stream->capture;
     WF_SIM_PORT *s = (WF_SIM_PORT *)l;
@@ -178,6 +178,21 @@ unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
     WF_RECORD_KIND kind = WfStreamClass(wire);
     if (l->stream->count == WF_STREAM_DEPTH || (l->stream->count == WF_STREAM_DEPTH - 1 &&
         (kind == WfRecordRx || kind == WfRecordUnknown))) return WfStreamFull;
+    WF_STREAM_CONTEXT checked = *origin;
+    WF_PACKET_ID end = p->firstTx;
+    if (kind == WfRecordTx) {
+        // The simulated producer retains its issue-time generation, even
+        // after 65536 sends. Require that proof in addition to the same
+        // queue, sequence and descriptor checks as the interrupt worker.
+        if (!WfLifeCurrent(l, origin->epoch) || !WfLifePoll(l, origin->epoch, nowMs))
+            return WfStreamClosed;
+        checked.generation = ~0ULL;
+        if (origin->rxTicket == ~0ULL && origin->generation == (end >> 16) &&
+            !WfDataMatch(p, l, &end, &checked, wire, (unsigned)bytes)) {
+            WfLifeDrain(l);
+            return WfStreamClosed;
+        }
+    }
     unsigned index = (unsigned)(p->taken % WF_RX_SLOTS);
     unsigned slot = index % WF_RX_SEED;
     const WF_RX_TD *td = (const WF_RX_TD *)s->rx.cpu[WfTransfers] + index;
@@ -187,10 +202,17 @@ unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
     memcpy(s->rx.cpu[WfSlab0 + slot / 16u] + (slot % 16u) * WF_RX_PAGE, wire, bytes);
     cd->id = td->id;
     *(unsigned short *)s->rx.cpu[WfHeads] = (unsigned short)((index + 1u) % WF_RX_SLOTS);
-    WF_STREAM_RESULT result = WfDataReceive(p, l, origin, 1, 1);
-    if (result == WfStreamQueued && ring->submitted - ring->taken == WF_CAPTURE_DEPTH) {
+    WF_STREAM_RESULT result = WfDataReceive(p, l, &checked, 1, 1);
+    if (result == WfStreamQueued && (kind == WfRecordTx || ring->submitted - ring->taken == WF_CAPTURE_DEPTH)) {
         WF_STREAM_WAKE wake;
         if (SimFlush(l, origin->epoch, &wake) != WfServiceMore) return WfStreamClosed;
+        // Never retire an unsignalled capture. Publish the immutable
+        // prefix first, then account for progress before returning.
+        if (end != p->firstTx && (!WfDataConfirm(p, l, 1, end) ||
+            !WfLifePoll(l, origin->epoch, nowMs))) {
+            WfLifeDrain(l);
+            return WfStreamClosed;
+        }
     }
     return (unsigned)result;
 }

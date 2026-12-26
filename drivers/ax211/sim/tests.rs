@@ -457,6 +457,50 @@ fn deferred_reply_observes_deadline_without_any_health_poll() {
 }
 
 #[test]
+fn confirmed_sends_survive_a_slow_reader_and_deferred_frames() {
+    let (a, mut b) = SimRadio::pair().unwrap();
+    let good = awdl_data();
+    let mut back = good.clone();
+    back[4..10].copy_from_slice(&LOCAL);
+    back[10..16].copy_from_slice(&PEER);
+    for seq in 0..40 {
+        *back.last_mut().unwrap() = seq;
+        b.tx(&back, RATE).unwrap();
+    }
+    let mut link = a.active().unwrap();
+    let session = &mut link.ports[0].session;
+    let (_, first) = transmit::prepare(session, &good, 6, 0).unwrap();
+    let (_, second) = transmit::prepare(session, &good, 6, 1).unwrap();
+    assert!(session.advance(4999));
+    assert!(session.queue_reply(first, true));
+    assert!(session.advance(4999) && session.poll());
+    assert!(session.queue_reply(second, false));
+    assert!(session.advance(6000) && session.poll());
+    assert_eq!(session.read_reply(true), Some(0));
+    assert_eq!(session.read_reply(false), Some(1));
+    for seq in 0..40 {
+        assert_eq!(session.receive(seq).unwrap().0, session::DATA);
+    }
+    assert!(!session.reply_expired());
+}
+
+#[test]
+fn reading_a_saved_confirmation_does_not_extend_the_next_deadline() {
+    let mut session = Session::new().unwrap();
+    session.start(&LOCAL, 0).unwrap();
+    let good = awdl_data();
+    let (_, first) = transmit::prepare(&mut session, &good, 6, 0).unwrap();
+    let (_, second) = transmit::prepare(&mut session, &good, 6, 1).unwrap();
+    assert!(session.queue_reply(first, true));
+    assert!(session.advance(4999));
+    assert_eq!(session.read_reply(true), Some(0));
+    assert!(session.queue_reply(first, true)); // replay never counts as progress
+    assert!(session.advance(1));
+    assert!(!session.queue_reply(second, true));
+    assert!(session.reply_expired());
+}
+
+#[test]
 fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
     let mut session = Session::new().unwrap();
     session.start(&LOCAL, 0).unwrap();

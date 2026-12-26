@@ -207,7 +207,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 46 Rust tests passed, including malformed sender and payload checks,
+All 48 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -229,9 +229,14 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
-The [Windows interrupt harness](ax211.md#receive-interrupts-and-automatic-refill)
+The [Windows interrupt harness](ax211.md#send-confirmations-and-incoming-packets)
 separately tests automatic receive credits in groups of eight. The file
-transfer simulator continues to supply its own completion metadata.
+transfer simulator supplies the original session and generation for each
+send. It shares the driver's matching and retirement code. A send response
+triggers publication of the waiting records before the simulator confirms
+the result. One test holds 40 incoming frames ahead of two confirmations
+and delays reading them for six seconds. Another verifies that reading a
+saved result and replaying a duplicate cannot extend the next send's wait.
 The C host suite with both fixtures passed 431,599 checks in the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.

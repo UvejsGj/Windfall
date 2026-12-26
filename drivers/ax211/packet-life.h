@@ -17,6 +17,10 @@ typedef struct {
     WF_STREAM_CONTEXT origin;
     WF_PACKET_ID issuedTx, issuedRx;
     unsigned offset, length, last, bound;
+    // Only the serialized mapped consumer can set these. A confirmed
+    // slot may already be reused when the provider reads the result.
+    WF_TX_RESULT completion;
+    WF_PACKET_ID completed;
 } WF_STREAM_ITEM;
 
 // Private completion descriptors for CPU snapshots. The 16 pending

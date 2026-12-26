@@ -128,6 +128,7 @@ unsafe extern "C" {
         origin: *const Origin,
         wire: *const u8,
         bytes: usize,
+        now_ms: u64,
     ) -> u32;
     fn WfSimService(
         state: *mut c_void,
@@ -303,8 +304,15 @@ impl Session {
         // Up to one prefetched budget can precede the full stream.
         for _ in 0..BUDGET + 3 {
             // SAFETY: C copies both inputs synchronously and retains no pointers.
-            let result =
-                unsafe { WfSimEnqueue(self.ptr.as_ptr(), origin, wire.as_ptr(), wire.len()) };
+            let result = unsafe {
+                WfSimEnqueue(
+                    self.ptr.as_ptr(),
+                    origin,
+                    wire.as_ptr(),
+                    wire.len(),
+                    self.active_ms,
+                )
+            };
             if result != FULL {
                 return result == QUEUED;
             }
@@ -371,7 +379,7 @@ impl Session {
         START.wrapping_add(ticket.wrapping_sub(self.first) as u16)
     }
 
-    pub(super) fn complete(&mut self, request: TxRequest, delivered: bool) -> Option<u64> {
+    pub(super) fn queue_reply(&mut self, request: TxRequest, delivered: bool) -> bool {
         let mut reply = [0u8; 56];
         reply[0] = 52;
         reply[4..8].copy_from_slice(&request.header);
@@ -383,9 +391,15 @@ impl Session {
         body[44..46].copy_from_slice(&request.next.to_le_bytes());
         let mut origin = Origin::new(request.epoch);
         origin.generation = request.generation;
-        if !self.enqueue(&origin, &reply) {
-            return None;
-        }
+        self.enqueue(&origin, &reply)
+    }
+
+    pub(super) fn complete(&mut self, request: TxRequest, delivered: bool) -> Option<u64> {
+        self.queue_reply(request, delivered)
+            .then(|| self.read_reply(delivered))?
+    }
+
+    pub(super) fn read_reply(&mut self, delivered: bool) -> Option<u64> {
         let expected = if delivered { SENT } else { DROPPED };
         // The peer may have sent frames before our local TX completed.
         // Route them in FIFO order, without consuming them on behalf of the app.

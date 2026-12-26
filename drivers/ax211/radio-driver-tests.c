@@ -39,6 +39,7 @@ static struct {
     WDF_INTERRUPT_CONFIG interrupts;
     int inIsr, irqLock, irqQueued;
     unsigned work, timers, rxCause, rxMask, rxWrites;
+    WDFTIMER lastTimer;
     CM_PARTIAL_RESOURCE_DESCRIPTOR resource;
     const WF_RADIO_PACKETS *packets;
 } rig;
@@ -103,8 +104,8 @@ static void Lock(int acquire)
 #define WdfWorkItemEnqueue(w) do { CHECK(rig.locked); ++rig.work; } while (0)
 #define WdfWorkItemGetParentObject(w) ((void)(w), rig.device)
 #define WdfTimerGetParentObject(t) ((void)(t), rig.device)
-#define WdfTimerCreate(c,a,t) ((void)(a), *(t) = (WDFTIMER)&rig, STATUS_SUCCESS)
-#define WdfTimerStart(t,d) do { CHECK(rig.locked); ++rig.timers; } while (0)
+#define WdfTimerCreate(c,a,t) ((void)(a), *(t) = (WDFTIMER)(t), STATUS_SUCCESS)
+#define WdfTimerStart(t,d) do { CHECK(rig.locked); rig.lastTimer = (t); ++rig.timers; } while (0)
 #define WdfTimerStop(t,w) CHECK(!rig.locked)
 static NTSTATUS TestInterruptCreate(WDFDEVICE d, const WDF_INTERRUPT_CONFIG *cfg, WDFINTERRUPT *out);
 static void TestInterruptLock(int take)
@@ -180,6 +181,8 @@ NTSTATUS WfStartupOffline(WDFINTERRUPT irq, int powered)
 {
     CHECK(irq && !rig.locked && !rig.packets);
     CHECK(powered == !Lost(WfOwner(rig.device)));
+    // Mirror the successful disconnect boundary in startup-kmdf.c.
+    memset(&irqStub, 0, FIELD_OFFSET(WF_KM_START, wake));
     return STATUS_SUCCESS;
 }
 NTSTATUS WfPhysicalSleep(WF_PHYSICAL *p) { CHECK(p); return STATUS_SUCCESS; }
@@ -280,6 +283,7 @@ static void Detach(WDFDEVICE d)
 
 #include "packet-transport-tests.h"
 #include "receive-irq-tests.h"
+#include "mixed-irq-tests.h"
 
 // Traverse the packet entry points handed to the provider, with no direct
 // calls to helpers on the happy path. Leave a TX outstanding for suspend.
@@ -310,7 +314,8 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
     } else CHECK(p->submit(d, &origin, 1, control, sizeof(control), &wake) == WfStreamQueued);
     CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamConfigured);
     if (irqCase) {
-        RuntimeTest(d, epoch);
+        if (mixCase) MixTest(d, epoch);
+        else RuntimeTest(d, epoch);
         return;
     }
 
@@ -352,6 +357,7 @@ static void Run(int fault, unsigned cycles)
     WDFCMRESLIST list = (WDFCMRESLIST)&rig.resource;
     CHECK(rig.power.EvtDevicePrepareHardware(d, list, list) == STATUS_SUCCESS);
     WF_OWNER *o = WfOwner(d);
+    if (mixCase == MixRestart) o->life.nextTx = 65535;
     for (unsigned i = 0; i < cycles; ++i) {
         rig.profile = i % WF_PNVM_SKUS;
         CHECK(rig.power.EvtDeviceD0Entry(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
@@ -381,6 +387,8 @@ static void Run(int fault, unsigned cycles)
             CHECK(!irqStub.runtime.active && !o->receiving);
             CHECK(rig.interrupts.EvtInterruptDisable(o->irq, d) == STATUS_SUCCESS);
             rig.interrupts.EvtInterruptWorkItem(o->irq, (WDFOBJECT)d); // after unmap
+            CheckDeadline(o->packetTimer);
+            CheckLag(o->lagTimer);
             CHECK(!FireInterrupt(0) && accesses == hw.reads + hw.writes && !rig.irqLock);
         }
         CHECK(!o->packetAccess && !o->life.pending && !rig.packets && rig.stops == i+1);
@@ -440,6 +448,9 @@ int wmain(int argc, wchar_t **argv)
     dataFault = 0;
     for (irqCase = 1; irqCase < IrqEnd; ++irqCase) Run(Normal, 1);
     printf("PASS: %u receive IRQ scenarios, 8200 frames and two ring wraps. RAM only.\n", (unsigned)IrqEnd-1);
+    for (mixCase = 1; mixCase < MixEnd; ++mixCase) Run(Normal, mixCase == MixRestart ? 2 : 1);
+    printf("PASS: %u mixed IRQ scenarios, 65536 sends and 16 ring wraps. RAM only.\n", (unsigned)MixEnd-1);
+    mixCase = 0;
     irqCase = 0;
     for (card.fault = 1; card.fault < PortEnd; ++card.fault) Run(End, 1);
     printf("PASS: PCIe control transport, 4 profiles and %d injected faults. RAM only.\n", PortEnd-1);

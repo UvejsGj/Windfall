@@ -43,6 +43,9 @@ typedef struct {
     WF_STREAM_RESULT (*receive)(WDFDEVICE, const WF_STREAM_CONTEXT *, unsigned, WF_STREAM_WAKE *);
     // After the queue handshake only. Exclusive receive mode until D0 exit.
     int (*startRx)(WDFDEVICE, WF_PACKET_ID);
+    // Mapped lab only. Stage sends and consume their in-order responses
+    // on queue zero. No radio TX doorbell is provided by this interface.
+    int (*startDuplex)(WDFDEVICE, WF_PACKET_ID);
 } WF_RADIO_PACKETS;
 
 // The caller owns immutable images for the entire device lifetime. Operations

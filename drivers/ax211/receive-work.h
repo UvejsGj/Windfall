@@ -28,7 +28,7 @@ static void ContinueReceive(WF_OWNER *o, WF_RX_EVENT event, int lagging)
         // DMA status sometimes follows its cause. Recheck without spinning
         // and never let an interrupt storm create an unbounded retry loop.
         if (++o->lag > 4) FailReceive(o);
-        else WdfTimerStart(o->packetTimer, WDF_REL_TIMEOUT_IN_MS(1));
+        else WdfTimerStart(o->lagTimer, WDF_REL_TIMEOUT_IN_MS(1));
     } else o->lag = 0;
 }
 
@@ -38,7 +38,9 @@ static void ServiceReceive(WF_OWNER *o)
     if (!o->packetAccess || !o->receiving) return;
     WF_PACKET_PORT *p = &o->data;
     if (!WfLifeCurrent(&o->life, p->epoch)) {
-        FailReceive(o);
+        // PacketEnter may just have expired this send. Do not drain
+        // again and erase the evidence needed by the recovery owner.
+        CloseReceive(o);
         return;
     }
     WF_RX_EVENT begin = RxStep(o, WfRxBegin);
@@ -49,6 +51,15 @@ static void ServiceReceive(WF_OWNER *o)
     o->pressure = FALSE;
     unsigned pages = 0;
     while (pages < WF_RX_BUDGET) {
+        if (p->duplex) {
+            // Treat each page as one operation. Only the oldest command's
+            // terminal status can reset its deadline. Timeout wins ties.
+            WfWatchBegin(&o->watch, &o->life, KeQueryInterruptTime() / 10000ULL, 0);
+            if (o->watch.epoch != p->epoch) {
+                CloseReceive(o);
+                return;
+            }
+        }
         WF_STREAM_RESULT result = WfDataReceive(p, &o->life, NULL, 0, 0);
         if (result == WfStreamEmpty) break;
         if (result == WfStreamFull) {
@@ -76,7 +87,7 @@ static void WakeReceive(WDFDEVICE device)
 // Explicit opt-in by a mapped provider after the station / queue handshake.
 // Do not mix manual receive credits or unresolved sends with automatic RX.
 // The link-check provider refuses attachment and can never request this.
-static int StartReceive(WDFDEVICE device, WF_PACKET_ID epoch)
+static int StartReceiveMode(WDFDEVICE device, WF_PACKET_ID epoch, unsigned duplex)
 {
     WF_OWNER *o = WfOwner(device);
     WF_PACKET_PORT *p = &o->data;
@@ -84,9 +95,12 @@ static int StartReceive(WDFDEVICE device, WF_PACKET_ID epoch)
     int ok = 0;
     if (o->packetAccess && !o->receiving && !p->automatic && p->rx &&
         p->epoch == epoch && WfLifeCurrent(&o->life, epoch) && !p->held &&
+        (!duplex || (o->watch.epoch == epoch && p->firstTx == o->life.queue.first &&
+                     p->endTx == p->firstTx && p->endTx == o->life.nextTx)) &&
         !o->life.pending && !o->life.rx->pending && !o->life.stream->count &&
         o->life.stream->capture.submitted == o->life.stream->capture.taken) {
         p->automatic = 1;
+        p->duplex = duplex;
         p->published = WF_RX_SEED;
         if (p->taken > WF_RX_SEED || !WfDataHead(p) || p->observed != p->taken) {
             FailReceive(o);
@@ -98,4 +112,14 @@ static int StartReceive(WDFDEVICE device, WF_PACKET_ID epoch)
     }
     PacketLeave(o);
     return ok;
+}
+
+static int StartReceive(WDFDEVICE device, WF_PACKET_ID epoch)
+{
+    return StartReceiveMode(device, epoch, 0);
+}
+
+static int StartDuplex(WDFDEVICE device, WF_PACKET_ID epoch)
+{
+    return StartReceiveMode(device, epoch, 1);
 }

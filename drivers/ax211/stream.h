@@ -132,6 +132,8 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
     for (unsigned i = 0; i < records; ++i) {
         WF_STREAM_ITEM *item = &s->items[(s->head + s->count + i) % WF_STREAM_DEPTH];
         item->origin = origins[i];
+        item->completion = WfTxRejected;
+        item->completed = ~0ULL;
         // A delayed record may never match a request made after its arrival.
         item->issuedTx = l->nextTx - l->queue.staged;
         item->issuedRx = l->rx->next;
@@ -182,6 +184,20 @@ static inline WF_STREAM_RESULT WfStreamDispatch(WF_LIFE *l, const WF_STREAM_ITEM
         return WfLifeConfigure(l, o->epoch, (int)o->phyAccepted, p, n) ?
                WfStreamConfigured : WfStreamIgnored;
     case WfRecordTx: {
+        if (item->completion != WfTxRejected) {
+            // Already retired by the interrupt consumer. Never complete
+            // a second time, even if another command owns this slot now.
+            WF_PACKET_ID ticket = item->completed;
+            if (ticket >= item->issuedTx || ticket >= l->nextTx - l->pending ||
+                (ticket >> 16) != o->generation || o->rxTicket != ~0ULL ||
+                p[7] != l->queue.id || p[6] != (WfQueuePosition(&l->queue, ticket) & 255u) ||
+                WfQueueResult(&l->queue, ticket, p + WF_FW_PREFIX, n - WF_FW_PREFIX) != item->completion) {
+                WfLifeDrain(l);
+                return WfStreamClosed;
+            }
+            *resolved = ticket;
+            return item->completion == WfTxSent ? WfStreamSent : WfStreamDropped;
+        }
         if (o->rxTicket != ~0ULL || !l->pending ||
             l->nextTx - l->pending >= item->issuedTx) return WfStreamIgnored;
         WF_TX_RESULT result = WfLifeComplete(l, o->epoch, o->generation, p, n, resolved);

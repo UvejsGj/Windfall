@@ -147,10 +147,8 @@ static void RuntimePacket(WF_PACKET_ID epoch, unsigned expected)
     CHECK(resolved == expected && packet.deviceTime == expected && packet.length == 84);
 }
 
-static void RuntimeTest(WDFDEVICE d, WF_PACKET_ID epoch)
+static void SetupRuntime(void)
 {
-    WF_OWNER *o = WfOwner(d);
-    const WF_RADIO_PACKETS *p = rig.packets;
     memset(&hw, 0, sizeof(hw));
     hw.published = WF_RX_SEED;
     irqStub.enabled = TRUE;
@@ -159,6 +157,13 @@ static void RuntimeTest(WDFDEVICE d, WF_PACKET_ID epoch)
     irqStub.cycle.irq.rx = &card.memory.rx;
     irqStub.cycle.irq.state = WfIdentified;
     rig.rxCause = WF_CAUSE_RX; // residual interrupt from the polled boot
+}
+
+static void RuntimeTest(WDFDEVICE d, WF_PACKET_ID epoch)
+{
+    WF_OWNER *o = WfOwner(d);
+    const WF_RADIO_PACKETS *p = rig.packets;
+    SetupRuntime();
     CHECK(p->startRx && !p->startRx(d, epoch - 1u) && p->startRx(d, epoch));
     CHECK(!p->startRx(d, epoch) && rig.rxMask == WF_RUNTIME_MASK && !o->lag);
     WF_RX_POST post;
@@ -188,7 +193,7 @@ static void RuntimeTest(WDFDEVICE d, WF_PACKET_ID epoch)
         RunInterruptWork(d);
         CHECK(o->lag == 1 && rig.timers == old + 1);
         if (irqCase == IrqLate) InjectRx(0);
-        for (unsigned i = 0; i < 4 && o->lag; ++i) CheckDeadline(o->packetTimer);
+        for (unsigned i = 0; i < 4 && o->lag; ++i) CheckLag(o->lagTimer);
         CHECK(!o->lag && o->receiving && rig.rxMask == WF_RUNTIME_MASK);
         if (irqCase == IrqLate) RuntimePacket(epoch, 0);
         return;

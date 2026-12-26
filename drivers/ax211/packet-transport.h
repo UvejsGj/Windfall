@@ -18,9 +18,12 @@ typedef struct {
     WF_PACKET_ID epoch, taken, posted, observed, firstTx, endTx;
     // In interrupt mode, only a completed producer write grants credit.
     WF_PACKET_ID published;
-    unsigned automatic;
+    unsigned automatic, duplex;
     // Slot metadata is host-owned. The NIC can only return a short tag.
     WF_PACKET_ID posting[WF_RX_SEED], ticket[WF_PACKET_WINDOW];
+    // A page already visible when a descriptor was staged cannot
+    // acknowledge that command, even if the worker processes it later.
+    WF_PACKET_ID earliest[WF_PACKET_WINDOW];
     unsigned tag[WF_RX_SEED], staged;
     // A full stream leaves the page owned by the producer. Only the
     // identical page and the same issue cutoffs may be retried.
@@ -172,9 +175,13 @@ static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET
     if (ticket) *ticket = ~0ULL;
     if (plan) memset(plan, 0, sizeof(*plan));
     if (record) memset(record, 0, sizeof(*record));
-    if (!ticket || !plan || !record || !l || !epoch || p->automatic || epoch != p->epoch ||
+    if (!ticket || !plan || !record || !l || !epoch || (p->automatic && !p->duplex) || epoch != p->epoch ||
         !WfLifeCurrent(l, epoch)) return WfPacketClosed;
     if (p->endTx != l->nextTx || p->firstTx != l->nextTx - l->pending) goto fail;
+    // Wire-only responses cannot prove ownership after both the command
+    // index and scheduler SSN repeat. Finish draining, then require a
+    // fresh mapped session. This counts issues, not the initial SSN.
+    if (p->duplex && p->endTx - l->queue.first >= 65536ULL) return WfPacketClosed;
     if (!WfDataHead(p)) goto fail;
     if (p->observed != p->taken) return WfPacketFull;
     WF_PACKET_KIND kind = WfLifeTxOne(l, epoch, now, frame, length, channel, ticket, plan, record);
@@ -188,8 +195,9 @@ static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET
     memcpy(p->tables + 2u * slot, record->count, 2);
     p->ticket[slot] = p->endTx++;
     p->fence(p->ctx);
-    if (!WfDataCheckTx(p, l, *ticket) || !WfDataHead(p) || p->observed != p->taken ||
+    if (!WfDataCheckTx(p, l, *ticket) || !WfDataHead(p) || (!p->duplex && p->observed != p->taken) ||
         !WfLifeCurrent(l, epoch)) goto fail;
+    p->earliest[slot] = p->observed;
     // The harness delivers from the mapped copy, not the original frame.
     memcpy(plan->bytes, bytes, sizeof(plan->bytes));
     p->staged = WfQueuePosition(&l->queue, p->endTx);
@@ -216,6 +224,7 @@ static inline int WfDataRetire(WF_PACKET_PORT *p, WF_LIFE *l)
         memset(p->tables + WF_RX_PAGE + slot * WF_TFH_BYTES, 0, WF_TFH_BYTES);
         memset(p->tables + 2u * slot, 0, 2);
         p->ticket[slot] = ~0ULL;
+        p->earliest[slot] = 0;
         ++p->firstTx;
     }
     return 1;
@@ -241,14 +250,67 @@ static inline int WfDataRefillReady(const WF_PACKET_PORT *p)
     return 1;
 }
 
-// The interrupt consumer has no trusted send or station cookie. Accept
-// unsolicited notifications only. Reserve one software ticket per MPDU,
-// independently of the single hardware page carrying the records.
+// Match only a contiguous prefix of the host-owned queue. A stale,
+// postponed or out-of-order response keeps the invalid generation, so
+// it cannot become eligible when earlier records are delivered later.
+static inline int WfDataMatch(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID *next,
+    WF_STREAM_CONTEXT *o, const unsigned char *r, unsigned n)
+{
+    if (*next == p->endTx || r[7] != l->queue.id ||
+        r[6] != (WfQueuePosition(&l->queue, *next) & 255u) ||
+        WfQueueResult(&l->queue, *next, r + WF_FW_PREFIX, n - WF_FW_PREFIX) == WfTxRejected)
+        return 1;
+    unsigned slot = WfTxSlot(r[6]);
+    if (p->taken < p->earliest[slot]) return 1;
+    if (!WfDataCheckTx(p, l, *next)) return 0;
+    o->generation = *next >> 16;
+    ++*next;
+    return 1;
+}
+
+// Only commit after the entire page fits and its immutable copy is in
+// the stream. Record progress now, not when the provider eventually
+// dequeues it. The packet lock prevents observation of a partial batch.
+static inline int WfDataConfirm(WF_PACKET_PORT *p, WF_LIFE *l, unsigned records, WF_PACKET_ID end)
+{
+    WF_STREAM *s = l->stream;
+    if (!records || records > s->visible || s->visible != s->count || !s->pages ||
+        p->firstTx >= end || end > p->endTx) return 0;
+    unsigned first = (s->head + s->count - records) % WF_STREAM_DEPTH;
+    // The most recent admission occupies one page or the free suffix
+    // of that page. Resolve the checked copy, never the producer's page.
+    const unsigned char *page = s->wire[(s->pageHead + s->pages - 1u) % WF_STREAM_DEPTH];
+    WF_PACKET_ID next = p->firstTx;
+    for (unsigned i = 0; i < records; ++i) {
+        WF_STREAM_ITEM *item = &s->items[(first + i) % WF_STREAM_DEPTH];
+        if (item->origin.generation == ~0ULL) continue;
+        if (next >= end || item->offset >= WF_RX_COPY_BYTES || item->length > WF_RX_COPY_BYTES - item->offset ||
+            item->completion != WfTxRejected || item->origin.epoch != p->epoch ||
+            item->origin.rxTicket != ~0ULL || next >= item->issuedTx ||
+            !WfDataCheckTx(p, l, next)) return 0;
+        WF_PACKET_ID ticket;
+        WF_TX_RESULT result = WfLifeComplete(l, p->epoch, item->origin.generation,
+                                             page + item->offset, item->length, &ticket);
+        if (result == WfTxRejected || ticket != next) return 0;
+        item->completed = ticket;
+        item->completion = result;
+        ++next;
+    }
+    return next == end && WfDataRetire(p, l) && p->firstTx == end;
+}
+
+// Reserve one software ticket per MPDU, independently of the single
+// hardware page carrying the records. Only duplex admits solicited TX.
 static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
                                                unsigned *count, unsigned *bytes)
 {
     unsigned frames = 0;
     *count = *bytes = 0;
+    if (!WfLifeCurrent(l, p->epoch) || l->queue.staged || (!p->duplex && l->pending) ||
+        p->endTx != l->nextTx || p->firstTx != l->nextTx - l->pending ||
+        l->rx->pending > WF_PACKET_WINDOW || l->stream->count > WF_STREAM_DEPTH ||
+        l->stream->capture.taken != l->stream->capture.submitted) return WfStreamClosed;
+    WF_PACKET_ID next = p->firstTx;
     for (unsigned offset = 0; offset < WF_RX_PAGE; offset = WfStreamAlign(*bytes)) {
         const unsigned char *r = p->copy + offset;
         unsigned word = WfDword(r);
@@ -259,24 +321,26 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
             break;
         }
         unsigned n = 4u + (word & 0x3fffu);
-        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) || !(r[7] & 0x80u) ||
+        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) ||
             (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[4] == 0xfe && r[5] == 12) ||
             *count == WF_PAGE_RECORDS) return WfStreamClosed;
         WF_STREAM_CONTEXT *o = &p->origins[(*count)++];
         memset(o, 0, sizeof(*o));
         o->epoch = p->epoch;
         o->generation = o->rxTicket = ~0ULL;
-        if (WfStreamClass(r) == WfRecordRx) {
+        if (!(r[7] & 0x80u)) {
+            if (!p->duplex || WfStreamClass(r) != WfRecordTx ||
+                !WfDataMatch(p, l, &next, o, r, n)) return WfStreamClosed;
+        } else if (WfStreamClass(r) == WfRecordRx) {
             ++frames;
             o->rxTicket = 0; // reserve after checking the complete page
         }
         *bytes = offset + n;
     }
-    if (!*count || !WfLifeCurrent(l, p->epoch) || l->pending ||
-        l->rx->pending > WF_PACKET_WINDOW || l->stream->count >= WF_STREAM_DEPTH ||
-        l->stream->capture.taken != l->stream->capture.submitted) return WfStreamClosed;
-    if (frames > WF_PACKET_WINDOW - l->rx->pending ||
-        *count >= WF_STREAM_DEPTH - l->stream->count) return WfStreamFull;
+    if (!*count) return WfStreamClosed;
+    unsigned space = WF_STREAM_DEPTH - l->stream->count;
+    if (frames > WF_PACKET_WINDOW - l->rx->pending || *count > space ||
+        (*count == space && p->origins[*count - 1].generation == ~0ULL)) return WfStreamFull;
     for (unsigned i = 0; i < *count; ++i) {
         WF_STREAM_CONTEXT *o = &p->origins[i];
         if (o->rxTicket == ~0ULL) continue;
@@ -286,7 +350,9 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
         o->cd[4] = post.bytes[0];
     }
     WF_STREAM_RESULT result = WfLifeSubmitPage(l, p->origins, *count, p->copy, *bytes);
-    return result == WfStreamQueued ? result : WfStreamClosed;
+    if (result != WfStreamQueued ||
+        (next != p->firstTx && !WfDataConfirm(p, l, *count, next))) return WfStreamClosed;
+    return result;
 }
 
 // Manual mode accepts the exact count supplied by the trusted producer.
