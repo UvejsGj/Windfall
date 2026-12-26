@@ -14,7 +14,7 @@ internal sealed class Ax211Simulation(Func<string> helperPath, AirDropServiceRec
     private readonly SemaphoreSlim _gate = new(1);
     private readonly CancellationTokenSource _shutdown = new();
     private volatile Link? _link;
-    private bool _revoked;
+    private bool _retired;
 
     internal string? InstanceId => _link?.Radio.InstanceId;
 
@@ -28,7 +28,7 @@ internal sealed class Ax211Simulation(Func<string> helperPath, AirDropServiceRec
         try
         {
             ObjectDisposedException.ThrowIf(_shutdown.IsCancellationRequested, this);
-            if (_revoked) throw new InvalidOperationException("The simulated channel was withdrawn.");
+            if (_retired) throw new InvalidOperationException("The simulated radio session was retired.");
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
             var token = lifetime.Token;
             var link = _link ?? await DiscoverAsync(token);
@@ -93,7 +93,7 @@ internal sealed class Ax211Simulation(Func<string> helperPath, AirDropServiceRec
     {
         if (_link is not { } link) return;
         _link = null;
-        _revoked |= link.Radio.SimulatedChannelRevoked;
+        _retired |= link.Radio.SimulatedChannelRevoked || link.Radio.SimulatedRenewalFailed;
         await ReleaseAsync(link.Advertisement, link.Radio);
     }
 

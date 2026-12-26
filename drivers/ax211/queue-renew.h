@@ -38,7 +38,8 @@ static inline int WfRenewEnable(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID sche
     p->scheduler = scheduler;
     p->baseTx = l->nextTx;
     p->queueMask = 1u << l->queue.id;
-    return 1;
+    p->staged = l->queue.initial;
+    return WfDataQueueIdentity(p, l);
 }
 
 static inline int WfRenewDue(const WF_PACKET_PORT *p, const WF_LIFE *l)
@@ -62,24 +63,27 @@ static inline int WfRenewLayout(const WF_PACKET_PORT *p, WF_QUEUE_PLAN *plan)
     return !memcmp(p->add, plan->add, sizeof(p->add));
 }
 
+static inline int WfRenewZero(const unsigned char *p, size_t length)
+{
+    for (size_t i = 0; i < length; ++i)
+        if (p[i]) return 0;
+    return 1;
+}
+
 static inline int WfRenewDrained(WF_PACKET_PORT *p, WF_LIFE *l)
 {
     const WF_QUEUE *q = &l->queue;
-    if (!WfRenewDue(p, l) || !p->rx || p->automatic != p->duplex ||
+    if (!WfRenewDue(p, l) || !p->rx || !WfDataQueueIdentity(p, l) ||
         p->firstTx != p->endTx || p->endTx != l->nextTx || l->pending || q->staged ||
-        q->first < p->baseTx || (q->first - p->baseTx) % WF_QUEUE_SPAN ||
-        !q->id || q->id > 31 || !(p->queueMask & (1u << q->id)) || (p->queueMask & 1u) ||
-        (p->automatic && p->queueMask == 0xfffffffeu) ||
-        p->staged != WfQueuePosition(q, p->endTx)) return 0;
+        (p->automatic && p->queueMask == 0xfffffffeu)) return 0;
     p->fence(p->ctx);
     for (unsigned i = 0; i < WF_PACKET_WINDOW; ++i)
-        if (p->ticket[i] != ~0ULL || p->earliest[i] || l->tx->used[i] || l->tx->owner[i])
+        if (p->ticket[i] != ~0ULL || p->earliest[i] || l->tx->used[i] || l->tx->owner[i] ||
+            !WfRenewZero(WfDataBytes(p, i), WF_TX_STRIDE - WF_TX_OFFSET))
             return 0;
     // The whole table is private to this queue and was zeroed on open.
     // A mismatch is an ownership fault, never a reason to clear it here.
-    for (unsigned i = 0; i < WF_DATA_TABLE_BYTES; ++i)
-        if (p->tables[i]) return 0;
-    return 1;
+    return WfRenewZero(p->tables, WF_DATA_TABLE_BYTES);
 }
 
 // Start only when a caller needs another send. Nothing consumes or
@@ -139,12 +143,15 @@ static inline WF_RENEW_STATE WfRenewAccept(WF_PACKET_PORT *p, WF_LIFE *l,
         !l->queue.renewing || !WfLifePoll(l, p->epoch, now)) return WfRenewFailed;
     WF_RENEW_COMMAND expected;
     if (!reply || !WfRenewCommand(p, l, &expected) ||
-        memcmp(&expected, issued, sizeof(expected)) ||
+        memcmp(&expected.owner, &issued->owner, sizeof(expected.owner)) ||
+        memcmp(expected.header, issued->header, sizeof(expected.header)) ||
+        memcmp(expected.body, issued->body, sizeof(expected.body)) ||
         memcmp(&reply->owner, &expected.owner, sizeof(expected.owner))) return WfRenewAbort(l);
     WF_QUEUE *q = &l->queue;
     if (q->renewing == WfRenewRemove) {
         if (reply->producer != p->endTx || reply->consumer != p->endTx ||
-            reply->stopped != 1 || reply->fenced != 1 || reply->bytes) return WfRenewAbort(l);
+            reply->stopped != 1 || reply->fenced != 1 || reply->bytes ||
+            !WfRenewZero(reply->response, sizeof(reply->response))) return WfRenewAbort(l);
         q->renewing = WfRenewAdd;
         return WfRenewIssue;
     }
@@ -154,7 +161,8 @@ static inline WF_RENEW_STATE WfRenewAccept(WF_PACKET_PORT *p, WF_LIFE *l,
     next.first = l->nextTx;
     next.requestIndex = expected.header[2];
     next.lastPoll = q->lastPoll;
-    if (reply->bytes != sizeof(reply->response) || !WfFwRecord(r, reply->bytes) ||
+    if (reply->stopped || reply->fenced || reply->producer || reply->consumer ||
+        reply->bytes != sizeof(reply->response) || !WfFwRecord(r, reply->bytes) ||
         memcmp(r + 4, expected.header, 4) || !WfQueueAccept(&next, r + 8, 8) ||
         next.id == q->id) return WfRenewAbort(l);
     // Only the RAM simulator retains an independent full generation
@@ -166,5 +174,5 @@ static inline WF_RENEW_STATE WfRenewAccept(WF_PACKET_PORT *p, WF_LIFE *l,
     p->staged = next.initial;
     l->stationQueue = next.id;
     *q = next;
-    return WfRenewDone;
+    return WfDataQueueIdentity(p, l) ? WfRenewDone : WfRenewAbort(l);
 }

@@ -207,7 +207,7 @@ missing final response. Both must report failure and allow rediscovery.
 
 ### Transmit and receive verification on Windows x64
 
-All 50 Rust tests passed, including malformed sender and payload checks,
+All 51 Rust tests passed, including malformed sender and payload checks,
 queue saturation, retry, command index wraparound, sleep and stale
 completions. One test submits 65,537 commands in one session and replays
 an old response when the slot, short command index and 16-bit scheduler
@@ -217,6 +217,15 @@ before it retires a queue. A second test issues 2,031,617 commands and
 replays the first reply when even the queue number repeats. Its original
 generation cannot release the new send. The [Windows interrupt path](ax211.md#safe-send-queue-renewal)
 has no such generation on the wire and refuses to reuse the number.
+
+The [upload fault test](../tests/Windfall.UsbCheck/InterruptedUpload.cs)
+arms a queue rejection after the receiver stages a partial file. The
+virtual scheduler stops the old queue, then proposes its old ID for the
+replacement. The driver refuses it. The receiver removes the partial
+copy and Windfall retires the session without rediscovery or replay.
+A new session must respect a decline before a fresh offer can deliver
+the two original files. Both returned names and SHA-256 hashes matched.
+
 Other tests cover two-way traffic with a full receive
 window, unrelated records and sleep with frames awaiting delivery.
 Startup tests change 14 byte positions independently on each endpoint.

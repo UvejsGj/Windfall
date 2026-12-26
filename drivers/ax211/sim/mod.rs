@@ -89,6 +89,7 @@ impl Port {
 struct Link {
     ports: [Port; 2],
     reply_timeout: Arc<AtomicBool>,
+    renewal_failure: Arc<AtomicBool>,
     clock_us: u64,
     started: std::time::Instant,
     sampled_ms: u64,
@@ -154,6 +155,7 @@ impl Link {
             return Err("Expected two idle simulated endpoints".into());
         }
         self.reply_timeout = Arc::default();
+        self.renewal_failure = Arc::default();
         self.sampled_ms = self.started.elapsed().as_millis() as u64;
         for (side, sender) in [LOCAL, PEER].into_iter().enumerate() {
             let port = &mut self.ports[side];
@@ -178,6 +180,7 @@ impl Link {
 
     fn stop(&mut self, side: usize) {
         let expired = self.ports[side].session.reply_expired();
+        let rejected = self.ports[side].session.scheduler.rejected();
         self.ports[side].firmware.stop();
         // Both directions belong to the same session. Nothing queued before
         // a disconnect may surface in a later transfer.
@@ -192,7 +195,9 @@ impl Link {
             port.tx.clear();
             port.rx.clear();
         }
-        if expired {
+        if rejected {
+            self.renewal_failure.store(true, Ordering::Release);
+        } else if expired {
             self.reply_timeout.store(true, Ordering::Release);
         }
     }
@@ -302,6 +307,7 @@ pub struct SimulationControl {
     side: usize,
     epoch: u64,
     reply_timeout: Arc<AtomicBool>,
+    renewal_failure: Arc<AtomicBool>,
 }
 
 impl SimulationControl {
@@ -309,7 +315,10 @@ impl SimulationControl {
         let link = self.link.upgrade().ok_or("Simulated link dropped")?;
         let mut link = link.lock().map_err(|_| "Simulated link unavailable")?;
         let port = &mut link.ports[self.side];
-        if port.session.epoch != self.epoch || port.lose_reply {
+        if port.session.epoch != self.epoch
+            || port.lose_reply
+            || port.session.scheduler.fault_armed()
+        {
             return Err("Stale or repeated AX211 reply loss".into());
         }
         port.lose_reply = true;
@@ -318,6 +327,23 @@ impl SimulationControl {
 
     pub fn reply_timed_out(&self) -> bool {
         self.reply_timeout.load(Ordering::Acquire)
+    }
+
+    pub fn reject_renewal(&self) -> Result<(), String> {
+        let link = self.link.upgrade().ok_or("Simulated link dropped")?;
+        let mut link = link.lock().map_err(|_| "Simulated link unavailable")?;
+        let port = &mut link.ports[self.side];
+        if port.session.epoch != self.epoch
+            || port.lose_reply
+            || !port.session.scheduler.reject_next()
+        {
+            return Err("Stale or repeated AX211 renewal fault".into());
+        }
+        Ok(())
+    }
+
+    pub fn renewal_failed(&self) -> bool {
+        self.renewal_failure.load(Ordering::Acquire)
     }
 
     pub fn revoke(&self) -> Result<(), String> {
@@ -352,6 +378,7 @@ impl SimRadio {
         Ok(SimulationControl {
             link: Arc::downgrade(&self.link),
             reply_timeout: link.reply_timeout.clone(),
+            renewal_failure: link.renewal_failure.clone(),
             side: self.side,
             epoch: link.ports[self.side].session.epoch,
         })
@@ -361,6 +388,7 @@ impl SimRadio {
         let mut link = Link {
             ports: [Port::new()?, Port::new()?],
             reply_timeout: Arc::default(),
+            renewal_failure: Arc::default(),
             clock_us: 0,
             started: std::time::Instant::now(),
             sampled_ms: 0,

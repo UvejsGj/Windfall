@@ -37,6 +37,7 @@ public sealed class T2uTransport : IAirDropTransport
     private volatile bool _replyExpired;
     internal bool SimulatedChannelRevoked =>
         Volatile.Read(ref _simulationFault)?.Task is { IsCompletedSuccessfully: true, Result: "channel-revoked" };
+    internal bool SimulatedRenewalFailed { get; private set; }
     private AwdlLink _link = null!;
     private volatile ServiceAssembler _assembler = null!;
 
@@ -135,6 +136,9 @@ public sealed class T2uTransport : IAirDropTransport
     internal Task LoseSimulatedReplyAsync(CancellationToken ct)
         => InjectAsync("lose-reply", "reply-loss-armed", ct);
 
+    internal Task RejectSimulatedRenewalAsync(CancellationToken ct)
+        => InjectAsync("reject-renewal", "renewal-fault-armed", ct);
+
     private async Task InjectAsync(string op, string expected, CancellationToken ct)
     {
         if (_mode != "--simulate" || _pump is null || RadioStopped)
@@ -168,8 +172,14 @@ public sealed class T2uTransport : IAirDropTransport
             {
                 var e = await NextAsync(ct);
                 string? kind = e.GetProperty("event").GetString();
-                if (_mode == "--simulate" && kind is ("channel-revoked" or "reply-loss-armed") &&
+                if (_mode == "--simulate" && kind is ("channel-revoked" or "reply-loss-armed" or "renewal-fault-armed") &&
                     Volatile.Read(ref _simulationFault)?.TrySetResult(kind) == true) continue;
+                if (_mode == "--simulate" && kind == "renewal-failed" &&
+                    Volatile.Read(ref _simulationFault)?.Task is { IsCompletedSuccessfully: true, Result: "renewal-fault-armed" })
+                {
+                    SimulatedRenewalFailed = true;
+                    throw new IOException("The simulated AX211 rejected the replacement queue.");
+                }
                 if (_mode == "--simulate" && kind == "reply-expired")
                 {
                     _replyExpired = true;

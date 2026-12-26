@@ -1,6 +1,6 @@
 // Independent in-memory scheduler. Exercise the real registered worker
 // and control callback without enabling the link target or touching a NIC.
-#define RENEW_SENDS (3u * 65536u + 32u)
+#define RENEW_SENDS (31u * 65536u)
 enum {
     RenewSustained = 1, RenewBacklog, RenewBusy, RenewStopQueued, RenewWithRx,
     RenewDeferred, RenewRemoveFailed, RenewRemovePending, RenewRemoveLate,
@@ -10,9 +10,16 @@ enum {
     RenewAddBody, RenewRepeatId, RenewPriorId, RenewQueueZero, RenewQueueHigh,
     RenewRevoke, RenewRemoveGone, RenewAddGone, RenewFatal, RenewLateWorker,
     RenewClockRollback, RenewMap, RenewTicket, RenewDirty, RenewStaged,
-    RenewChanged, RenewWrongPosition, RenewExhausted, RenewEnd
+    RenewChanged, RenewWrongPosition, RenewMask, RenewOldIndex, RenewShift,
+    RenewPayload, RenewRemoveExtra, RenewAddExtra, RenewLastWrite,
+    RenewDuringScan, RenewDuringRemove, RenewDuringAdd, RenewAckShift, RenewEnd, RenewThread
 };
 static unsigned renewCase;
+enum {
+    RacePower = 1, RaceExpire, RaceWithdraw, RaceRemove, RaceFatal, RaceStale,
+    RacePressure, RaceReceive, RaceEnd
+};
+static unsigned renewRace, raceStep;
 static struct {
     WF_PACKET_ID boundary, epoch, scheduler;
     unsigned calls, queue, initial, serial, replacements, stopped;
@@ -27,7 +34,11 @@ static void RenewalTx(WF_PACKET_ID epoch, WF_PACKET_ID issue)
     WF_TX_PLAN tx;
     WF_PACKET_ID ticket;
     CHECK(!scheduler.stopped);
-    CHECK(rig.packets->tx(rig.device, epoch, wire + 72, 84, 6, &ticket, &tx) == WfPacketData);
+    WF_PACKET_KIND kind = rig.packets->tx(rig.device, epoch, wire + 72, 84, 6, &ticket, &tx);
+    if (kind != WfPacketData)
+        fprintf(stderr, "Renewal case %u, queue %u, issue %llu, result %u\n",
+                renewCase, scheduler.queue, issue, (unsigned)kind);
+    CHECK(kind == WfPacketData);
     CHECK(ticket == issue && tx.bytes[3] == scheduler.queue);
     CHECK(tx.bytes[2] == (UCHAR)(scheduler.initial + issue));
     CHECK(!memcmp(tx.bytes + WF_TX_PREFIX, wire + 72, 84));
@@ -75,6 +86,7 @@ static NTSTATUS TestScheduler(WDFDEVICE d, const WF_RENEW_COMMAND *cmd,
         if (renewCase == RenewAddLate) rig.time = deadline - 10000ULL;
         out->producer = out->consumer = scheduler.boundary;
         out->stopped = out->fenced = 1;
+        if (renewCase == RenewRemoveExtra) out->response[4] = 0x17;
         if (renewCase == RenewNotStopped) out->stopped = 0;
         if (renewCase == RenewNotFenced) out->fenced = 0;
         if (renewCase == RenewOldProducer) out->producer -= 65536;
@@ -101,7 +113,7 @@ static NTSTATUS TestScheduler(WDFDEVICE d, const WF_RENEW_COMMAND *cmd,
         // First renewal deliberately reuses the old write pointer.
         // Later ones change it to expose any dependency on the old base.
         scheduler.initial = scheduler.replacements ? 0x1234u + scheduler.replacements : 0xfff0u;
-        ++scheduler.queue;
+        scheduler.queue = scheduler.queue % 31u + 1u;
         out->bytes = 16;
         UCHAR *r = out->response;
         CardRecord(r, 8, 0x17, 5, (UCHAR)id->index, 0);
@@ -112,14 +124,82 @@ static NTSTATUS TestScheduler(WDFDEVICE d, const WF_RENEW_COMMAND *cmd,
         if (renewCase == RenewAddFlags) r[7] = 128;
         if (renewCase == RenewAddBody) r[10] = 1;
         if (renewCase == RenewRepeatId) r[8] = (UCHAR)id->previous;
-        if (renewCase == RenewPriorId) r[8] = 4;
+        if (renewCase == RenewPriorId && scheduler.replacements) r[8] = 7;
+        if (renewCase == RenewAddExtra) out->stopped = 1;
+        if (renewCase == RenewLastWrite) WfDataBytes(&WfOwner(d)->data, 21)[100] = 0x73;
         if (renewCase == RenewQueueZero) r[8] = 0;
         if (renewCase == RenewQueueHigh) r[8] = 32;
         scheduler.stopped = 0;
         scheduler.boundary += 65536;
         ++scheduler.replacements;
     }
+    if (renewRace && raceStep == id->operation) TestRenewPause();
+    if ((renewCase == RenewDuringRemove && id->operation == WfRenewRemove) ||
+        (renewCase == RenewDuringAdd && id->operation == WfRenewAdd))
+        rig.afterSample = deadline;
     return STATUS_SUCCESS;
+}
+
+// Suspend a real pool thread just before the provider returns. The
+// foreground thread can now enter the normal IRQ, timer or power path.
+static void RunRenewRace(WDFDEVICE d, WF_PACKET_ID epoch)
+{
+    WF_OWNER *o = WfOwner(d);
+    TestRenewLaunch(RunRenewWorker);
+    CHECK(!rig.locked && !rig.irqLock && !rig.renewQueued && scheduler.calls == raceStep);
+    CHECK(o->life.queue.renewing == raceStep && o->life.queue.waiting);
+    MixTx(epoch, WfPacketFull, 65536);
+    if (renewRace == RacePower) return; // Pre must join before detach
+    if (renewRace == RaceExpire) {
+        rig.time += 50000000;
+        CheckDeadline(o->packetTimer);
+    }
+    if (renewRace == RaceWithdraw) CHECK(rig.packets->revoke(d, epoch));
+    if (renewRace == RaceRemove) rig.power.EvtDeviceSurpriseRemoval(d);
+    if (renewRace == RaceFatal) RuntimeSignal(WF_CAUSE_FATAL);
+    if (renewRace == RaceStale) {
+        MixPage(0, 1);
+        MixService();
+    }
+    if (renewRace == RacePressure) {
+        MixFill();
+        InjectRx(128);
+        MixService();
+        CHECK(o->pressure && o->data.held);
+    }
+    if (renewRace == RaceReceive) {
+        InjectRx(0);
+        MixService();
+        RuntimePacket(epoch, 0);
+    }
+    CHECK(TestRenewJoin() && !rig.renewQueued && !o->renewPending);
+    if (renewRace >= RaceStale) {
+        CHECK(o->receiving && !o->life.queue.renewing && scheduler.calls == 2);
+        if (renewRace == RacePressure) {
+            // No new send may move the frozen page's issue cutoff.
+            MixTx(epoch, WfPacketFull, 65536);
+            RuntimePacket(epoch, 0);
+            RuntimeDrain();
+            for (unsigned i = 1; i <= 128; ++i) RuntimePacket(epoch, i);
+        }
+        RenewalTx(epoch, 65536);
+        if (renewRace == RaceStale) MixResult(epoch, WfStreamIgnored, ~0ULL);
+        RenewalReply(MixPage(0, 1), 0, 1);
+        MixService();
+        MixResult(epoch, WfStreamSent, 65536);
+    } else {
+        CHECK(!o->receiving && !o->life.queue.phase && scheduler.calls == raceStep);
+        CHECK(!rig.packets->expired(d, epoch));
+        MixTx(epoch, WfPacketClosed, 65536);
+    }
+}
+
+static void CheckRenewRace(WDFDEVICE d)
+{
+    WF_OWNER *o = WfOwner(d);
+    CHECK(!o->packetAccess && !o->data.rx && !o->renewPending && !o->watch.epoch);
+    CHECK(rig.joined == (unsigned)(renewRace == RacePower) && !TestRenewJoin());
+    if (renewRace == RacePower) CHECK(scheduler.calls == raceStep && o->life.nextTx == 65536);
 }
 
 static void RenewalSwitch(WF_PACKET_ID epoch, unsigned boundary)
@@ -160,11 +240,54 @@ static void RenewalSustained(WF_PACKET_ID epoch)
         RuntimePacket(epoch, i / 32);
         if (i && !(i % 65536)) MixResult(epoch, WfStreamIgnored, ~0ULL);
         CHECK(!o->life.pending && o->data.firstTx == i + 32);
-        if ((i + 32) % 65536)
+        if ((i + 32) % 65536 || i + 32 == RENEW_SENDS)
             for (unsigned j = 0; j < 32; ++j) MixResult(epoch, WfStreamSent, i + j);
     }
-    CHECK(scheduler.calls == 6 && scheduler.replacements == 3 && !o->life.stream->count);
+    CHECK(scheduler.calls == 60 && scheduler.replacements == 30 && !o->life.stream->count);
     CHECK(o->life.nextTx == RENEW_SENDS && hw.injected == RENEW_SENDS / 32);
+    CHECK(o->data.queueMask == 0xfffffffeu && scheduler.queue == 6);
+    MixTx(epoch, WfPacketClosed, RENEW_SENDS);
+    CHECK(!rig.renewQueued && !o->life.queue.renewing && o->receiving);
+    MixPage(0, 1);
+    InjectRx(RENEW_SENDS / 32);
+    MixService();
+    MixResult(epoch, WfStreamIgnored, ~0ULL);
+    RuntimePacket(epoch, RENEW_SENDS / 32);
+    CHECK(!o->life.pending && !o->life.stream->count && o->life.nextTx == RENEW_SENDS);
+}
+
+// The previous power cycle used up every short ID. Start from the
+// retained host ticket, with a fresh mapping and scheduler identity.
+static void RenewalResume(WF_PACKET_ID epoch, WF_PACKET_ID priorScheduler)
+{
+    WF_OWNER *o = WfOwner(rig.device);
+    CHECK(epoch == 2 && priorScheduler && priorScheduler != o->data.scheduler);
+    CHECK(o->data.baseTx == RENEW_SENDS && o->life.nextTx == RENEW_SENDS);
+    CHECK(o->life.queue.first == RENEW_SENDS && !rig.renewQueued && !o->renewPending);
+    CHECK(!o->life.pending && !o->life.stream->count && !o->life.queue.renewing);
+    scheduler.boundary = RENEW_SENDS + 65536;
+    for (unsigned i = 0; i < 65536; i += 32) {
+        for (unsigned j = 0; j < 32; ++j) RenewalTx(epoch, RENEW_SENDS + i + j);
+        if (!i) {
+            // Neither an old call nor a wake without pending work can
+            // resolve anything in the new stream.
+            MixTx(epoch - 1, WfPacketClosed, RENEW_SENDS);
+            MixResult(epoch - 1, WfStreamClosed, ~0ULL);
+            rig.worker[1]((WDFWORKITEM)&rig.worker[1]);
+            CHECK(o->life.pending == 32 && !scheduler.calls);
+        }
+        UCHAR *page = MixPage(i, 1);
+        for (unsigned j = 1; j < 32; ++j) RenewalReply(page + j * 64, i + j, 1);
+        MixService();
+        for (unsigned j = 0; j < 32; ++j) MixResult(epoch, WfStreamSent, RENEW_SENDS + i + j);
+    }
+    RenewalSwitch(epoch, RENEW_SENDS + 65536);
+    CHECK(scheduler.calls == 2 && o->data.queueMask == (128 | 256));
+    RenewalTx(epoch, RENEW_SENDS + 65536);
+    RenewalReply(MixPage(0, 1), 0, 1);
+    MixService();
+    MixResult(epoch, WfStreamSent, RENEW_SENDS + 65536);
+    CHECK(!o->life.pending && !o->life.stream->count);
 }
 
 static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
@@ -173,6 +296,7 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
     WF_PACKET_PORT *p = &o->data;
     const WF_RADIO_PACKETS *ops = rig.packets;
     SetupRuntime();
+    WF_PACKET_ID priorScheduler = scheduler.scheduler;
     memset(&scheduler, 0, sizeof(scheduler));
     scheduler.boundary = 65536;
     scheduler.epoch = scheduler.serial = (unsigned)epoch;
@@ -180,12 +304,14 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
     scheduler.initial = 0xfff0;
     CHECK(ops->startDuplex(d, epoch) && p->scheduler && p->queueMask == 128);
     if (renewCase == RenewSustained) {
-        RenewalSustained(epoch);
+        if (epoch == 1) RenewalSustained(epoch);
+        else RenewalResume(epoch, priorScheduler);
         return;
     }
     // All remaining cases start one command before the boundary,
     // instead of replaying the entire prefix for each injected fault.
     o->life.nextTx = p->firstTx = p->endTx = 65535;
+    p->staged = 0xffef; // one position before the initial write pointer
     RenewalTx(epoch, 65535);
     MixTx(epoch, WfPacketFull, 65536);
     CHECK(!rig.renewQueued && o->life.pending == 1);
@@ -193,6 +319,14 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
         rig.time += 50000000;
         CheckDeadline(o->packetTimer);
         CHECK(ops->expired(d, epoch) && !o->receiving && !scheduler.calls);
+        return;
+    }
+    if (renewCase == RenewAckShift) {
+        ++o->life.queue.requestIndex;
+        MixPage(65535, 1);
+        MixService();
+        CHECK(!o->receiving && !o->life.queue.phase && !scheduler.calls);
+        MixResult(epoch, WfStreamClosed, ~0ULL);
         return;
     }
     MixPage(65535, 1);
@@ -218,26 +352,32 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
         } else RuntimePacket(epoch, 0);
         return;
     }
-    if (renewCase == RenewExhausted) {
-        p->queueMask = 0xfffffffeu;
-        MixTx(epoch, WfPacketClosed, 65536);
-        CHECK(!rig.renewQueued && !scheduler.calls && o->receiving);
-        InjectRx(0);
-        MixService();
-        RuntimePacket(epoch, 0);
-        return;
+    if (renewCase == RenewPriorId) {
+        RenewalSwitch(epoch, 65536);
+        o->life.nextTx = p->firstTx = p->endTx = 131072;
     }
-    if (renewCase == RenewPriorId) p->queueMask |= 1u << 4;
+    WF_PACKET_ID boundary = o->life.nextTx;
+    if (renewCase == RenewMask) p->queueMask |= 1u << 4;
+    if (renewCase == RenewOldIndex) ++o->life.queue.requestIndex;
+    if (renewCase == RenewShift) ++o->life.queue.first;
+    if (renewCase == RenewPayload) WfDataBytes(p, 97)[0] = 1;
     if (renewCase == RenewTicket) p->ticket[122] = 3;
     if (renewCase == RenewDirty) p->tables[WF_DATA_TABLE_BYTES - 1] = 0x11;
     if (renewCase == RenewStaged) ++p->staged;
     if (renewCase == RenewMap) p->add[24] ^= 1;
-    int immediate = renewCase == RenewTicket || renewCase == RenewDirty || renewCase == RenewStaged;
-    MixTx(epoch, immediate ? WfPacketClosed : WfPacketFull, 65536);
+    int immediate = renewCase == RenewTicket || renewCase == RenewDirty || renewCase == RenewStaged ||
+                    renewCase == RenewMask || renewCase == RenewOldIndex || renewCase == RenewShift ||
+                    renewCase == RenewPayload;
+    MixTx(epoch, immediate ? WfPacketClosed : WfPacketFull, boundary);
     if (!immediate) {
         CHECK(rig.renewQueued && o->life.queue.renewing);
+        if (renewRace) {
+            RunRenewRace(d, epoch);
+            return;
+        }
         if (renewCase == RenewStopQueued) return;
         if (renewCase == RenewLateWorker) rig.time += 50000000;
+        if (renewCase == RenewDuringScan) rig.afterSample = rig.time + 50000000;
         if (renewCase == RenewWrongPosition) ++p->staged;
         RunRenewWorker();
     }
@@ -256,11 +396,15 @@ static void TestRenewal(WDFDEVICE d, WF_PACKET_ID epoch)
     }
     CHECK(!o->receiving && !o->life.queue.phase && !ops->expired(d, epoch));
     CHECK(!rig.renewQueued && !o->renewPending && !o->watch.epoch);
-    CHECK(o->life.nextTx == 65536 && p->firstTx == 65536 && p->endTx == 65536);
+    CHECK(o->life.nextTx == boundary && p->firstTx == boundary && p->endTx == boundary);
     if (immediate || renewCase == RenewLateWorker || renewCase == RenewMap ||
-        renewCase == RenewWrongPosition) CHECK(!scheduler.calls);
+        renewCase == RenewWrongPosition || renewCase == RenewDuringScan) CHECK(!scheduler.calls);
+    if (renewCase == RenewDuringRemove) CHECK(scheduler.calls == 1);
+    if (renewCase == RenewDuringAdd) CHECK(scheduler.calls == 2);
     if (renewCase == RenewChanged) CHECK(p->tables[10] && scheduler.calls == 1);
     if (renewCase == RenewDirty) CHECK(p->tables[WF_DATA_TABLE_BYTES - 1] == 0x11);
+    if (renewCase == RenewPriorId) CHECK(scheduler.calls == 4);
+    if (renewCase == RenewLastWrite) CHECK(WfDataBytes(p, 21)[100] == 0x73);
     MixTx(epoch, WfPacketClosed, 65536);
     MixResult(epoch, WfStreamClosed, ~0ULL);
 }

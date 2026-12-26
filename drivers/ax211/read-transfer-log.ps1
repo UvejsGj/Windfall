@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Log,
-    [Parameter(Mandatory)][ValidateSet('repeated','large','stress')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('repeated','large','stress','sustained')][string]$Mode,
     [ValidateRange(1,50)][int]$Rounds
 )
 $ErrorActionPreference = 'Stop'
@@ -14,6 +14,7 @@ $lengths = @(switch ($Mode) {
     repeated { @(3MB + 19) * $Rounds }
     large    { 10MB; 50MB; 100MB }
     stress   { 100MB; 500MB; 1GB }
+    sustained { @(1GB) * 5 }
 })
 $lines = @(Get-Content -LiteralPath $Log | Where-Object { $_ -cmatch '^(PASS:|Round )' })
 $index = 0

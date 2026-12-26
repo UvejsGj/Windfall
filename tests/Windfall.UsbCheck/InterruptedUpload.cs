@@ -9,7 +9,7 @@ using Windfall.Protocol.Tls;
 // code over two isolated radios. Only the simulator accepts these faults.
 internal static class InterruptedUpload
 {
-    private enum Step { Withdraw, LoseReply, LoseConfirmation, Decline, Deliver }
+    private enum Step { Withdraw, RejectRenewal, LoseReply, LoseConfirmation, Decline, Deliver }
     private const AirDropReceiverFlags Flags =
         AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
 
@@ -23,7 +23,21 @@ internal static class InterruptedUpload
                 .Select(name => new AirDropOutgoingFile(Path.Combine(folder.FullName, name), name))
                 .ToArray();
             await File.WriteAllBytesAsync(files[0].LocalPath, RandomNumberGenerator.GetBytes(65537), ct);
-            await File.WriteAllBytesAsync(files[1].LocalPath, RandomNumberGenerator.GetBytes(4 << 20), ct);
+            bool rejectRenewal = mode == "--reject-renewal";
+            // Cross the real sequence boundary with synthetic payloads.
+            // Never move a live queue pointer just to trigger the fault.
+            int sizeMiB = rejectRenewal ? 160 : 4;
+            if (rejectRenewal && new DriveInfo(folder.FullName).AvailableFreeSpace < 6L * sizeMiB * 1024 * 1024)
+                throw new IOException("Insufficient temporary space for the queue renewal check.");
+            await using (var content = File.Create(files[1].LocalPath))
+            {
+                var block = new byte[1 << 20];
+                for (int i = 0; i < sizeMiB; ++i)
+                {
+                    RandomNumberGenerator.Fill(block);
+                    await content.WriteAsync(block, ct);
+                }
+            }
             var ad = new AirDropServiceRecord("Test-PC", 8770, Flags);
             if (mode == "--recovery")
             {
@@ -75,12 +89,13 @@ internal static class InterruptedUpload
             }
             else
             {
-                // Channel withdrawal must never cause an automatic restart.
+                // Neither channel withdrawal nor a failed scheduler
+                // handoff may trigger automatic discovery or replay.
                 await using var revoked = new Ax211Simulation(helper, ad);
                 try
                 {
-                    await OfferAsync(revoked, Step.Withdraw);
-                    throw new InvalidOperationException("Channel withdrawal was treated as recoverable.");
+                    await OfferAsync(revoked, rejectRenewal ? Step.RejectRenewal : Step.Withdraw);
+                    throw new InvalidOperationException("The retired session was treated as recoverable.");
                 }
                 catch (Exception ex) when (verifiedInterruption && ex is IOException or AirDropHttpException) { }
                 try
@@ -90,11 +105,16 @@ internal static class InterruptedUpload
                 }
                 catch (InvalidOperationException) when (attempts == 1) { }
                 if (attempts != 1 || revoked.InstanceId is not null || inbox.EnumerateFileSystemInfos().Any())
-                    throw new IOException("Unexpected files or automatic restart after withdrawal.");
-                Console.WriteLine("PASS: Confirmed channel withdrawal during upload. No files retained.");
+                    throw new IOException("Unexpected files or automatic restart after retirement.");
+                Console.WriteLine(rejectRenewal
+                    ? "PASS: Queue renewal rejected during upload. Clean inbox, no rediscovery and no replay."
+                    : "PASS: Confirmed channel withdrawal during upload. No files retained.");
+                if (rejectRenewal && (await OfferAsync(session, Step.Decline) != Ax211Simulation.Outcome.Completed ||
+                    session.InstanceId is null || session.InstanceId == original || attempts != 2 || inbox.EnumerateFileSystemInfos().Any()))
+                    throw new IOException("Fresh queue reused consent after a rejected handoff.");
             }
             if (!afterCommit && (await OfferAsync(session, Step.Deliver) != Ax211Simulation.Outcome.Completed ||
-                attempts != (mode == "--lose-reply" ? 3 : 2))) throw new IOException("Fresh transfer did not finish.");
+                attempts != (mode == "--lose-reply" || rejectRenewal ? 3 : 2))) throw new IOException("Fresh transfer did not finish.");
             if (inbox.EnumerateFileSystemInfos().Count() != files.Length)
                 throw new IOException("Unexpected retry output.");
             foreach (var file in files)
@@ -114,7 +134,7 @@ internal static class InterruptedUpload
     private static async Task TransferAsync(T2uTransport radio, AirDropPeer peer, AirDropOutgoingFile[] files,
         DirectoryInfo inbox, Step step, Action verifiedInterruption, CancellationToken ct)
     {
-        bool interrupt = step is Step.LoseReply or Step.Withdraw;
+        bool interrupt = step is Step.LoseReply or Step.Withdraw or Step.RejectRenewal;
         if (radio.CanReachAppleDevices) throw new InvalidOperationException("Expected isolation.");
         using var client = AirDropCertificate.CreateSelfSigned("Test-Sender");
         using var server = AirDropCertificate.CreateSelfSigned("Test-Receiver");
@@ -177,6 +197,7 @@ internal static class InterruptedUpload
                 await Task.Delay(10, wait.Token);
             }
             if (step == Step.LoseReply) await radio.LoseSimulatedReplyAsync(ct);
+            else if (step == Step.RejectRenewal) await radio.RejectSimulatedRenewalAsync(ct);
             else await radio.RevokeSimulatedChannelAsync(ct);
             confirmed = true;
         }
@@ -216,6 +237,8 @@ internal static class InterruptedUpload
                 throw new InvalidOperationException("Expected a partially written upload.", ex);
             if (await receiving.WaitAsync(ct) is not null || asks != 1 || inbox.EnumerateFileSystemInfos().Any())
                 throw new InvalidOperationException("Receiver kept an interrupted transfer.");
+            if (step == Step.RejectRenewal && (await radio.ConfirmReplyExpiryAsync(ct) || !radio.SimulatedRenewalFailed))
+                throw new InvalidOperationException("Missing queue rejection or unexpected TX timeout.", ex);
             verifiedInterruption();
             throw;
         }

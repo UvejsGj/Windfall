@@ -172,6 +172,26 @@ static inline int WfDataCheckTx(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID tick
            !memcmp(WfDataBytes(p, slot), l->tx->page[slot] + WF_TX_OFFSET, WF_TX_STRIDE - WF_TX_OFFSET);
 }
 
+// The scheduler cannot silently change the start of a queue to evade
+// sequence exhaustion. Cross-check the command index and occupied IDs
+// against the original software ticket, including a nonzero boot offset.
+static inline int WfDataQueueIdentity(const WF_PACKET_PORT *p, const WF_LIFE *l)
+{
+    const WF_QUEUE *q = &l->queue;
+    if (!p->scheduler || !p->queueMask || (p->queueMask & 1u) ||
+        !q->id || q->id > 31 || !(p->queueMask & (1u << q->id)) ||
+        p->epoch != l->epoch || p->automatic != p->duplex ||
+        q->first < p->baseTx || q->first > p->endTx || q->initial > 65535u ||
+        (q->first - p->baseTx) % WF_QUEUE_SPAN ||
+        p->staged != WfQueuePosition(q, p->endTx)) return 0;
+    WF_PACKET_ID changes = (q->first - p->baseTx) / WF_QUEUE_SPAN;
+    if ((p->automatic && changes >= 31) ||
+        q->requestIndex != (unsigned char)(p->epoch + 2u * changes)) return 0;
+    unsigned used = 0;
+    for (unsigned bits = p->queueMask; bits; bits &= bits - 1u) ++used;
+    return used == changes % 31u + 1u;
+}
+
 static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET_ID epoch,
     const WF_PACKET_ID *now, const unsigned char *frame, size_t length, unsigned channel,
     WF_PACKET_ID *ticket, WF_TX_PLAN *plan, WF_TX_RECORD *record)
@@ -186,7 +206,7 @@ static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET
     // frame. Full never transfers ownership of the caller's frame.
     if (p->duplex || p->scheduler) {
         WF_PACKET_ID span = p->endTx - l->queue.first;
-        if (span > WF_QUEUE_SPAN) goto fail;
+        if (span > WF_QUEUE_SPAN || (p->scheduler && !WfDataQueueIdentity(p, l))) goto fail;
         if (l->queue.renewing || span == WF_QUEUE_SPAN) {
             if (!p->scheduler || (p->automatic && p->queueMask == 0xfffffffeu))
                 return WfPacketClosed;
@@ -320,6 +340,7 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
     unsigned frames = 0;
     *count = *bytes = 0;
     if (!WfLifeCurrent(l, p->epoch) || l->queue.staged || (!p->duplex && l->pending) ||
+        (p->scheduler && !WfDataQueueIdentity(p, l)) ||
         p->endTx != l->nextTx || p->firstTx != l->nextTx - l->pending ||
         l->rx->pending > WF_PACKET_WINDOW || l->stream->count > WF_STREAM_DEPTH ||
         l->stream->capture.taken != l->stream->capture.submitted) return WfStreamClosed;

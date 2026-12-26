@@ -7,11 +7,11 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-In a Windows test, Windfall kept sending while the simulated card
-[switched to a fresh queue](../../docs/ax211.md#safe-send-queue-renewal)
-three times. It processed 196,640 outgoing packets and kept incoming
-packets in order. If the old queue can't be stopped safely, Windfall
-stops the session. We still need to verify this on a physical card.
+In one Windows test, Windfall sent over two million packets while
+keeping incoming packets in order. It [switched send queues](../../docs/ax211.md#safe-send-queue-renewal)
+30 times. When it ran out of safe choices, it stopped sending and
+kept receiving. After the simulated card restarted, sending worked
+again. We still need to verify this on a physical card.
 
 The Windows test driver now [handles send results alongside incoming packets](../../docs/ax211.md#send-confirmations-and-incoming-packets).
 When the simulated card confirms a send, Windfall can stop waiting
@@ -96,7 +96,9 @@ A late reply from an earlier run cannot make either card appear ready.
 Two virtual radios on one PC completed 50 consecutive round trips
 and separate tests with 10, 50 and 100 MiB files. Every file came back intact.
 The new packet queues also passed a separate test with 500 MiB and 1 GiB files.
-When we interrupted a transfer, Windfall removed the partial copy.
+When the simulated card rejected a new queue during an upload, Windfall
+removed the partial copy. It waited for a new offer and permission
+before sending the files again.
 These results don't predict real Wi-Fi speed.
 
 The [startup tests](../../docs/ax211.md#startup-memory-and-events) also

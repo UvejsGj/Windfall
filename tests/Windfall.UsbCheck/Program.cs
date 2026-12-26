@@ -8,9 +8,10 @@ using Windfall.Protocol.Tls;
 if (args is ["--simulate"]) return await RecoveryCheck.RunChildAsync();
 bool ax211 = args is ["--ax211", ..];
 if (ax211) args = args[1..];
-if (ax211 && args is [var helper, "--revoke" or "--lose-reply" or "--lose-confirmation" or "--recovery"])
+if (ax211 && args is [var helper, "--revoke" or "--lose-reply" or "--lose-confirmation" or "--recovery" or "--reject-renewal"])
 {
-    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(args[1] == "--recovery" ? 120 : 60));
+    int seconds = args[1] switch { "--recovery" => 120, "--reject-renewal" => 300, _ => 60 };
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
     await InterruptedUpload.RunAsync(helper, args[1], timeout.Token);
     return 0;
 }
@@ -19,6 +20,9 @@ int[]? sizesMiB = args.Length == 2 ? args[1] switch
 {
     "--large" => [10, 50, 100],
     "--stress" => [100, 500, 1024],
+    // The RAM scheduler can prove generation even after all 31 IDs
+    // have been used. Keep both endpoints alive across the entire lap.
+    "--sustained" when ax211 => [1024, 1024, 1024, 1024, 1024],
     _ => null
 } : null;
 if (sizesMiB is not null) rounds = sizesMiB.Length;
@@ -26,7 +30,8 @@ else if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
     || !int.TryParse(args[2], out rounds) || rounds is < 1 or > 50))
 {
     Console.Error.WriteLine("Usage: Windfall.UsbCheck [--ax211] <helper.exe> [--rounds 1..50 | --large | --stress]");
-    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --revoke | --lose-reply | --lose-confirmation | --recovery");
+    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --revoke | --lose-reply | --lose-confirmation | --recovery | --reject-renewal");
+    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --sustained");
     return 2;
 }
 if (sizesMiB is not null)

@@ -63,6 +63,15 @@ function Test-DriverCallbacks([switch] $Sanitize, [switch] $Radio) {
         $extra = @('/fsanitize=address','/Z7')
         $expected += 'clang_rt.asan_dynamic-x86_64.dll'
     }
+    if ($Radio) {
+        # SDK synchronization for the user-mode harness only. Keep its
+        # headers and linked object out of the driver and static libraries.
+        $thread = "$bin\$name-thread.obj"
+        & "$tools\cl.exe" @common /MT /c $define @extra "/external:I$SdkRoot\Include\$SdkVersion\um" `
+            "$PSScriptRoot\renewal-thread.c" "/Fo$thread"
+        if ($LASTEXITCODE) { throw "$name worker compilation failed." }
+        $libs += $thread
+    }
     & "$tools\cl.exe" @common @wdkHeaders /MT $define /DWDF_EVERYTHING_ALWAYS_AVAILABLE @extra `
         "$PSScriptRoot\$unit" "/Fo$bin\$name.obj" "/Fe$bin\$name.exe" /link /WX /incremental:no @userPaths @libs
     if ($LASTEXITCODE) { throw "$name compilation failed." }

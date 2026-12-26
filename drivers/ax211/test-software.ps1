@@ -8,7 +8,8 @@ param(
     [string]$FirmwareFixture,
     [string]$PnvmFixture,
     [ValidateRange(1,50)][int]$Rounds = 10,
-    [switch]$Stress
+    [switch]$Stress,
+    [switch]$Sustained
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -42,11 +43,13 @@ $results = [ordered]@{
     status = 'running'
     fixtures = [bool]$FirmwareFixture
     stress = [bool]$Stress
+    sustained = [bool]$Sustained
     rounds = $Rounds
     startedUtc = [DateTime]::UtcNow.ToString('o')
     stages = [ordered]@{}
     counts = [ordered]@{}
     transfers = [ordered]@{}
+    renewals = [ordered]@{}
     sha256 = [ordered]@{}
 }
 function Save-SoftwareReport {
@@ -90,8 +93,20 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             if ($Name -eq 'repeated') { $parameters.Rounds = $Expected }
             $measurements = @(& "$PSScriptRoot/read-transfer-log.ps1" -Log "$run/$Name.log" -Mode $Name @parameters)
             if ($measurements.Count -ne $Expected) { throw "Incomplete $Name run." }
+            # Conservative lower bound using only the random member and
+            # the maximum frame size. Both endpoints send each pair once.
+            $randomBytes = ($measurements | Measure-Object -Property pairBytes -Sum).Sum - (200001L * $Expected)
+            $minimum = [int][Math]::Floor(($randomBytes - 1) / (2346L * 65536L))
+            if ($Name -eq 'sustained' -and $minimum -lt 31) {
+                throw 'Sustained transfer must exhaust all queue IDs on both RAM endpoints.'
+            }
+            $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum
             $results.transfers[$Name] = $measurements
             $results.counts[$Name] = $Expected
+        } elseif ($Name -eq 'rejected-renewal') {
+            $null = Assert-SoftwareLog $Name '^PASS: Queue renewal rejected during upload\. Clean inbox, no rediscovery and no replay\.$'
+            $null = Assert-SoftwareLog $Name '^PASS: Fresh discovery and consent\. Both original names and hashes matched\.$'
+            $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum 1
         } elseif ($Name -eq 'recovery') {
             $faults = 'Missing','BeforeReady','Exit','Cancel','Close','Connect','Timeout'
             foreach ($fault in $faults) {
@@ -166,9 +181,13 @@ try {
             $null = Assert-SoftwareLog 'libraries' '^PASS: 28 mixed IRQ scenarios, 65536 sends and 16 ring wraps\. RAM only\.$' 2
             $results.counts.mixedIrqScenariosPerRun = 28
             $results.counts.mixedIrqSequenceSendsPerRun = 65536
-            $null = Assert-SoftwareLog 'libraries' '^PASS: 40 scheduler renewal scenarios, 196640 sustained sends\. RAM only\.$' 2
-            $results.counts.renewalScenariosPerRun = 40
-            $results.counts.renewalSendsPerRun = 196640
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 50 scheduler renewal scenarios, 2031616 sustained sends\. RAM only\.$' 2
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 65537 more sends after queue ID exhaustion and a fresh DMA lifetime\. RAM only\.$' 2
+            $results.counts.renewalScenariosPerRun = 50
+            $results.counts.renewalResumeSendsPerRun = 65537
+            $results.counts.renewalSendsPerRun = 2031616
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 128 threaded renewal races, both scheduler commands\. RAM only\.$' 2
+            $results.counts.renewalRacesPerRun = 128
             $results.counts.receiveIrqScenariosPerRun = 19
             $results.counts.receiveIrqFramesPerRun = 8200
             $null = Assert-SoftwareLog 'libraries' '^PASS: 158 DMA faults,' 2
@@ -200,6 +219,9 @@ try {
             $pair = Assert-SoftwareLog 'pinned-pair' '^PASS: ([1-9]\d*) offline checker cases\.'
             $results.counts.pair = [int]$pair.Groups[1].Value
         }
+    }
+    Invoke-SoftwareStep 'renewal-log' {
+        & "$PSScriptRoot/test-renewal-log.ps1" -Output "$run/renewal-samples"
     }
     Invoke-SoftwareStep 'simulator' {
         & "$PSScriptRoot/build-sim.ps1" -RadioSource $radio -Stage "$run/radio"
@@ -235,7 +257,11 @@ try {
     Invoke-SimulatedTransfers 'recovery' @('--recovery') 0
     Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds
     Invoke-SimulatedTransfers 'large' @('--large') 3
-    if ($Stress) { Invoke-SimulatedTransfers 'stress' @('--stress') 3 }
+    if ($Stress) {
+        Invoke-SimulatedTransfers 'rejected-renewal' @('--reject-renewal') 0
+        Invoke-SimulatedTransfers 'stress' @('--stress') 3
+    }
+    if ($Sustained) { Invoke-SimulatedTransfers 'sustained' @('--sustained') 5 }
     $results.status = 'passed'
 } finally {
     Pop-Location

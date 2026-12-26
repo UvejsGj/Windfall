@@ -163,12 +163,12 @@ index b9c8d95..bab1043 100644
      };
      emit(
          json!({"event":"ready","protocol":2,"address":radio.link_local().to_string(),"mode":mode}),
-@@ -383,14 +315,23 @@
+@@ -383,14 +315,27 @@
              }
          }
      });
 -    'main: while radio.is_running() {
-+    'main: while radio.is_running() && !control.reply_timed_out() {
++    'main: while radio.is_running() && !control.reply_timed_out() && !control.renewal_failed() {
          for _ in 0..32 {
              let cmd = match commands.try_recv() {
                  Ok(v) => v,
@@ -180,6 +180,10 @@ index b9c8d95..bab1043 100644
 +                    control.lose_reply()?;
 +                    emit(json!({"event":"reply-loss-armed"}));
 +                }
++                Some("reject-renewal") if mode == "--simulate" => {
++                    control.reject_renewal()?;
++                    emit(json!({"event":"renewal-fault-armed"}));
++                }
 +                Some("revoke-channel") if mode == "--simulate" => {
 +                    control.revoke()?;
 +                    emit(json!({"event":"channel-revoked"}));
@@ -188,11 +192,13 @@ index b9c8d95..bab1043 100644
                  Some("advertise") => {
                      let name = cmd["name"]
                          .as_str()
-@@ -444,6 +385,9 @@
+@@ -444,6 +389,11 @@
              Err(_) => break,
          }
      }
-+    if mode == "--simulate" && control.reply_timed_out() {
++    if mode == "--simulate" && control.renewal_failed() {
++        emit(json!({"event":"renewal-failed"}));
++    } else if mode == "--simulate" && control.reply_timed_out() {
 +        emit(json!({"event":"reply-expired"}));
 +    }
      radio.stop().map_err(|e| e.to_string())?;

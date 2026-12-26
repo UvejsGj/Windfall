@@ -9,6 +9,7 @@ use std::{ffi::c_void, io::Write, ptr::NonNull};
 const SPAN: u64 = 1 << 16;
 const ISSUE: u32 = 2;
 const DONE: u32 = 3;
+const FAILED: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -63,26 +64,55 @@ unsafe extern "C" {
 
 #[derive(Default)]
 pub(super) struct Scheduler {
+    endpoint: u8,
     epoch: u64,
     first: u64,
     issued: u64,
     retired: u64,
     queue: u8,
     serial: u8,
+    repeat_id: bool,
+    rejected: bool,
 }
 
 impl Scheduler {
-    pub(super) fn start(state: NonNull<c_void>, epoch: u64, first: u64) -> Option<Self> {
+    pub(super) fn start(
+        state: NonNull<c_void>,
+        epoch: u64,
+        first: u64,
+        endpoint: u8,
+    ) -> Option<Self> {
         // SAFETY: Session owns the live allocation. The C call retains no
         // pointers. It checks the same full ticket and active epoch.
         (unsafe { WfSimScheduler(state.as_ptr(), epoch, first) } == 1).then_some(Self {
+            endpoint,
             epoch,
             first,
             issued: first,
             retired: first,
             queue: QUEUE,
             serial: epoch as u8,
+            repeat_id: false,
+            rejected: false,
         })
+    }
+
+    // Isolated loopback fault. Make the allocation return the same
+    // queue after a successful stop. The C driver must reject it.
+    pub(super) fn reject_next(&mut self) -> bool {
+        if self.epoch == 0 || self.repeat_id {
+            return false;
+        }
+        self.repeat_id = true;
+        true
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        self.rejected
+    }
+
+    pub(super) fn fault_armed(&self) -> bool {
+        self.repeat_id
     }
 
     pub(super) fn submitted(&mut self, ticket: u64) -> Result<(), PhyError> {
@@ -181,7 +211,7 @@ impl Scheduler {
                 reply.bytes = 16;
                 reply.response[0] = 12;
                 reply.response[4..8].copy_from_slice(&command.header[..4]);
-                reply.response[8] = next;
+                reply.response[8] = if self.repeat_id { self.queue } else { next };
                 reply.response[12..14].copy_from_slice(&START.to_le_bytes());
             }
             if command.body != body {
@@ -189,15 +219,23 @@ impl Scheduler {
             }
             status = exchange(Some(&reply), &mut command);
         }
+        if self.repeat_id {
+            // SAFETY: same exclusively owned allocation as exchange.
+            self.rejected =
+                status == FAILED && unsafe { WfSimPoll(state.as_ptr(), self.epoch, now) } == 0;
+            return Err(PhyError::NotReady);
+        }
         if status != DONE {
             return Err(PhyError::NotReady);
         }
         let _ = writeln!(
             std::io::stderr(),
-            "AX211 simulator renewed queue {} -> {} at ticket {}",
+            "AX211 renewal endpoint={} epoch={} ticket={} old={} new={}",
+            self.endpoint,
+            self.epoch,
+            self.issued,
             self.queue,
-            next,
-            self.issued
+            next
         );
         self.first = self.issued;
         self.queue = next;

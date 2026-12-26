@@ -244,7 +244,8 @@ impl Session {
             self.stop();
             return Err("AX211 simulated channel or queue configuration refused".into());
         }
-        let Some(scheduler) = Scheduler::start(self.ptr, epoch, first) else {
+        let endpoint = u8::from(*sender == super::PEER);
+        let Some(scheduler) = Scheduler::start(self.ptr, epoch, first, endpoint) else {
             self.stop();
             return Err("AX211 simulated scheduler refused the initial queue".into());
         };

@@ -12,6 +12,7 @@
 #include "physical-kmdf.h"
 #include "startup-kmdf.h"
 #include "packet-fixture.h"
+#include "renewal-thread.h"
 
 static void Require(int ok, int line, const char *expr)
 {
@@ -31,7 +32,7 @@ static struct {
     int fault, locked;
     unsigned allocations, reads, stops, attaches, detaches, profile;
     PVOID pool[5];
-    ULONGLONG time, deadline;
+    ULONGLONG time, deadline, afterSample;
     WF_PNVM_ID request;
     WDFDEVICE device;
     PFN_WDF_DRIVER_DEVICE_ADD add;
@@ -39,7 +40,7 @@ static struct {
     WDF_INTERRUPT_CONFIG interrupts;
     int inIsr, irqLock, irqQueued;
     unsigned work, timers, rxCause, rxMask, rxWrites;
-    unsigned workers, renewQueued, renewFlushes;
+    unsigned workers, renewQueued, renewFlushes, joined;
     PFN_WDF_WORKITEM worker[2];
     WDFTIMER lastTimer;
     CM_PARTIAL_RESOURCE_DESCRIPTOR resource;
@@ -84,12 +85,23 @@ static NTSTATUS Bus(PINTERFACE result)
 
 static void Lock(int acquire)
 {
+    if (acquire) TestPacketLock(1);
     CHECK(acquire != rig.locked);
     rig.locked = acquire;
+    if (!acquire) TestPacketLock(0);
 }
 
+static ULONGLONG TestInterruptTime(void)
+{
+    ULONGLONG sample = rig.time;
+    if (rig.afterSample) {
+        rig.time = rig.afterSample;
+        rig.afterSample = 0;
+    }
+    return sample;
+}
 #undef KeQueryInterruptTime
-#define KeQueryInterruptTime() rig.time
+#define KeQueryInterruptTime() TestInterruptTime()
 #define WdfDriverCreate(d,p,a,c,h) ((void)(d), (void)(p), rig.add = (c)->EvtDriverDeviceAdd, STATUS_SUCCESS)
 #define WdfObjectGetTypedContextWorker(h,t) ((PVOID)(h))
 #define WdfDeviceInitSetPnpPowerEventCallbacks(i,p) (rig.power = *(p))
@@ -131,6 +143,10 @@ static void TestFlush(WDFWORKITEM work)
     CHECK(!rig.locked);
     if (work == (WDFWORKITEM)&rig.worker[1]) {
         if (rig.renewQueued) RunRenewWorker();
+        if (TestRenewJoin()) {
+            CHECK(rig.packets && !rig.locked);
+            ++rig.joined;
+        }
         ++rig.renewFlushes;
     }
 }
@@ -421,6 +437,7 @@ static void Run(int fault, unsigned cycles)
             if (fault == ChangedPnvm) CHECK(result == STATUS_INVALID_IMAGE_HASH);
         }
         CHECK(rig.power.EvtDeviceD0ExitPreInterruptsDisabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        if (renewRace) CheckRenewRace(d);
         if (irqCase) {
             unsigned accesses = hw.reads + hw.writes;
             CHECK(!irqStub.runtime.active && !o->receiving);
@@ -491,9 +508,18 @@ int wmain(int argc, wchar_t **argv)
     printf("PASS: %u mixed IRQ scenarios, 65536 sends and 16 ring wraps. RAM only.\n", (unsigned)MixEnd-1);
     mixCase = 0;
     source.renew = TestScheduler;
-    for (renewCase = 1; renewCase < RenewEnd; ++renewCase) Run(Normal, 1);
+    for (renewCase = 1; renewCase < RenewEnd; ++renewCase)
+        Run(Normal, renewCase == RenewSustained ? 2 : 1);
     printf("PASS: %u scheduler renewal scenarios, %u sustained sends. RAM only.\n",
            (unsigned)RenewEnd-1, RENEW_SENDS);
+    printf("PASS: 65537 more sends after queue ID exhaustion and a fresh DMA lifetime. RAM only.\n");
+    renewCase = RenewThread;
+    for (renewRace = 1; renewRace < RaceEnd; ++renewRace)
+        for (raceStep = 1; raceStep <= 2; ++raceStep)
+            for (unsigned repeat = 0; repeat < 8; ++repeat) Run(Normal, 1);
+    printf("PASS: %u threaded renewal races, both scheduler commands. RAM only.\n",
+           ((unsigned)RaceEnd - 1) * 16);
+    renewRace = 0;
     source.renew = NULL;
     renewCase = 0;
     irqCase = 0;

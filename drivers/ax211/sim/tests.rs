@@ -543,6 +543,39 @@ fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
 }
 
 #[test]
+fn rejected_queue_stops_both_radios_without_signalling_a_reply_timeout() {
+    let (mut a, mut b) = SimRadio::pair().unwrap();
+    let control = a.control().unwrap();
+    control.reject_renewal().unwrap();
+    assert!(control.reject_renewal().is_err() && control.lose_reply().is_err());
+    let good = awdl_data();
+    for _ in 0..65536 {
+        a.tx(&good, RATE).unwrap();
+        assert_eq!(b.rx().unwrap().unwrap().payload, good);
+    }
+    assert!(!control.renewal_failed());
+    assert!(matches!(a.tx(&good, RATE), Err(PhyError::NotReady)));
+    assert!(control.renewal_failed() && !control.reply_timed_out());
+    assert!(a.health_check().is_err() && b.health_check().is_err());
+    {
+        let mut link = a.link.lock().unwrap();
+        assert!(
+            link.ports
+                .iter()
+                .all(|p| p.rx.is_empty() && p.tx.is_empty())
+        );
+        assert_eq!(link.ports[0].submitted, 65536);
+        link.ports[0].firmware.boot().unwrap();
+        link.open_sessions().unwrap();
+    }
+    assert!(control.reject_renewal().is_err());
+    assert!(!a.control().unwrap().renewal_failed());
+    assert!(b.rx().unwrap().is_none());
+    a.tx(&good, RATE).unwrap();
+    assert_eq!(b.rx().unwrap().unwrap().payload, good);
+}
+
+#[test]
 fn a_full_cycle_of_queue_ids_still_rejects_identical_old_replies() {
     let mut session = Session::new().unwrap();
     session.start(&LOCAL, 0).unwrap();
