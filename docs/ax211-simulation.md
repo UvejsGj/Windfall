@@ -250,13 +250,29 @@ Tests hold it full for 60 simulated seconds, resume the queued transfer
 and separately verify that a lost reply in the reverse direction still
 expires. A restart rejects the old completion before accepting a fresh one.
 
-With the [send and receive rings](ax211.md#packet-storage-and-reuse)
-active, the 50-round run returned every pair with matching SHA-256 hashes.
-The per-round timers totaled 30.216 seconds and the longest round took
-0.785 seconds. The separate 10, 50 and 100 MiB
-round trips also matched. The harness detected both forced disconnects,
-cleaned up a partial file, rediscovered the peer and respected a decline.
-These times measure the local PC only.
+### Mixed send and receive verification
+
+The [mixed confirmation build](https://github.com/UvejsGj/Windfall/commit/137c7719b8afc82a95444f3b26a836d6071bccca)
+passed all 24 stages with both firmware fixtures, 50 rounds and stress
+testing enabled. All 50 pairs came back with matching SHA-256 hashes.
+Their timers totaled 26.091 seconds. The longest round took 0.633 seconds.
+All seven recovery cases passed. Both driver images and the INF matched
+the preceding receive-only build byte for byte.
+
+Each larger transfer also returned both files with matching SHA-256
+hashes. The times include the 200,001-byte companion file, test data
+generation and local processing in both directions. Both radios ran in
+memory on the same Windows PC. No AX211 or iPhone carried the traffic.
+
+| Random file | Standard round trip | Stress round trip |
+| --- | ---: | ---: |
+| 10 MiB | 1.407 s | — |
+| 50 MiB | 6.942 s | — |
+| 100 MiB | 14.140 s | 12.891 s |
+| 500 MiB | — | 66.267 s |
+| 1 GiB | — | 144.370 s |
+
+### Earlier calibration build
 
 The [build with the calibration reply queue](https://github.com/UvejsGj/Windfall/commit/608a81b2fae90be7020441342da15adbe5420762)
 passed all 24 stages of the offline suite with both fixtures, 50 repeats
