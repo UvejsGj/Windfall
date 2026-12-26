@@ -14,6 +14,8 @@
 typedef struct {
     WF_LIFE life;
     WF_PACKET_PORT data;
+    BOOLEAN receiving, pressure, resumeRx;
+    unsigned lag;
     WDFDEVICE device;
     WDFINTERRUPT irq;
     WDFWAITLOCK packetLock;
@@ -51,6 +53,7 @@ static EVT_WDF_DEVICE_SURPRISE_REMOVAL Surprise;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE Release;
 static EVT_WDF_WORKITEM PublishPackets;
 static EVT_WDF_TIMER CheckDeadline;
+static void WakeReceive(WDFDEVICE device);
 
 static int Lost(void *context)
 {
@@ -273,17 +276,42 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source,
     if (!NT_SUCCESS(status)) return status;
     RtlZeroMemory(storage, sizeof(WF_STREAM));
     o->life.stream = storage;
-    return WfStartupCreate(*device, &o->irq);
+    return WfStartupCreate(*device, &o->irq, WakeReceive);
+}
+
+// The packet lock serializes these short interrupt-lock transactions
+// against D0 exit. Never call back into the packet owner from DIRQL.
+static WF_RX_EVENT RxStep(WF_OWNER *o, WF_RX_OP op)
+{
+    WF_PACKET_PORT *p = &o->data;
+    WF_RX_STEP step = {op, p->rx, p->epoch, p->taken, p->posted, p->published};
+    if ((op == WfRxArm || op == WfRxEnd || op == WfRxPause) && !WfDataRefillReady(p))
+        return WfRxFailed;
+    WF_RX_EVENT event = WfStartupReceive(o->irq, &step);
+    if (event != WfRxFailed && (op == WfRxArm || op == WfRxEnd || op == WfRxPause))
+        p->published = p->posted & ~7ULL;
+    return event;
+}
+
+static void CloseReceive(WF_OWNER *o)
+{
+    if (o->receiving) {
+        o->receiving = FALSE;
+        RxStep(o, WfRxStop);
+    }
+    o->pressure = o->resumeRx = FALSE;
+    o->lag = 0;
 }
 
 // The PnP owner publishes the ready interval after startup and closes it
-// before teardown. Never hold this lock over a hardware call or IRQ wait.
+// before teardown. No sleeping hardware operation or flush under this lock.
 _IRQL_requires_(PASSIVE_LEVEL)
 static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
 {
     WdfWaitLockAcquire(o->packetLock, NULL);
     o->packetAccess = allow && !Lost(o);
     if (!o->packetAccess) {
+        CloseReceive(o);
         WfWatchStop(&o->watch);
         WfWorkCancel(&o->pendingWork);
         WfLifeDrain(&o->life);
@@ -320,15 +348,19 @@ _IRQL_requires_(PASSIVE_LEVEL)
 static void PacketLeave(WF_OWNER *o)
 {
     unsigned delay = WfWatchEnd(&o->watch, o->packetAccess ? &o->life : NULL);
+    if (o->receiving && !WfLifeCurrent(&o->life, o->data.epoch)) CloseReceive(o);
     if (delay) WdfTimerStart(o->packetTimer, WDF_REL_TIMEOUT_IN_MS(delay));
     WdfWaitLockRelease(o->packetLock);
 }
+
+#include "receive-work.h"
 
 _Use_decl_annotations_
 static VOID CheckDeadline(WDFTIMER timer)
 {
     WF_OWNER *o = WfOwner((WDFDEVICE)WdfTimerGetParentObject(timer));
     PacketEnter(o, 1);
+    if (o->lag) ServiceReceive(o);
     PacketLeave(o);
 }
 
@@ -338,6 +370,7 @@ static VOID PublishPackets(WDFWORKITEM work)
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(work);
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
+    if (o->resumeRx) ServiceReceive(o);
     if (WfWorkRun(&o->pendingWork, o->packetAccess ? &o->life : NULL))
         WdfWorkItemEnqueue(work);
     PacketLeave(o);
@@ -572,7 +605,9 @@ WF_STREAM_RESULT WfLifecycleNext(WDFDEVICE device, WF_PACKET_ID epoch,
 {
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
+    if (o->receiving && RxStep(o, WfRxCheck) == WfRxFailed) FailReceive(o);
     WF_STREAM_RESULT result = WfLifeNext(o->packetAccess ? &o->life : NULL, epoch, resolved, packet);
+    if (o->receiving && o->pressure && result >= WfStreamIgnored) QueueReceive(o);
     if ((result == WfStreamSent || result == WfStreamDropped) &&
         o->source.issue == ControlIssue && !WfDataRetire(&o->data, &o->life)) {
         WfLifeDrain(&o->life);
@@ -602,7 +637,8 @@ WF_PACKET_KIND WfLifecyclePostRx(WDFDEVICE device, WF_PACKET_ID epoch,
 {
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
-    WF_PACKET_KIND kind = WfLifePostRx(o->packetAccess ? &o->life : NULL, epoch, ticket, post);
+    WF_PACKET_KIND kind = WfLifePostRx(o->packetAccess && !o->data.automatic ? &o->life : NULL,
+                                       epoch, ticket, post);
     PacketLeave(o);
     return kind;
 }
@@ -650,12 +686,12 @@ static NTSTATUS Post(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     static const WF_RADIO_PACKETS packets = {
         WfLifecycleOpenWatched, WfLifecycleBindStation, WfLifecycleTx,
         WfLifecyclePostRx, WfLifecycleSubmitPage, WfLifecycleNext,
-        WfLifecycleReplyExpired, WfLifecycleRevokeChannel, NULL
+        WfLifecycleReplyExpired, WfLifecycleRevokeChannel, NULL, NULL
     };
     static const WF_RADIO_PACKETS mapped = {
         WfLifecycleOpenWatched, WfLifecycleBindStation, WfLifecycleTx,
         WfLifecyclePostRx, NULL, WfLifecycleNext,
-        WfLifecycleReplyExpired, WfLifecycleRevokeChannel, ReceiveMapped
+        WfLifecycleReplyExpired, WfLifecycleRevokeChannel, ReceiveMapped, StartReceive
     };
     WF_OWNER *o = WfOwner(device);
     if (!WfLifeIdentify(&o->life)) return Result(o, 0);

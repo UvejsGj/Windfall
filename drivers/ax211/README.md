@@ -7,6 +7,12 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+Windfall now has code to [handle incoming packets and reuse receive buffers](../../docs/ax211.md#receive-interrupts-and-automatic-refill).
+In a Windows test with a simulated card, the driver handled 8,200
+frames in order. It paused when the app fell behind and resumed as
+space opened up. The test also covered removing the card while work
+was waiting. This receive-only mode has never run on real hardware.
+
 The [AirDrop simulator now uses the driver's packet buffers](../../docs/ax211.md#mapped-packet-queues).
 It copies outgoing frames into those buffers and reads incoming frames
 back from them. We tested what happens if a packet arrives twice, a

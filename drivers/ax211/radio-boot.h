@@ -41,6 +41,8 @@ typedef struct {
     // The mapped path receives only trusted ownership metadata. Its page
     // comes from the completion ring. Only the CPU fixture accepts submit.
     WF_STREAM_RESULT (*receive)(WDFDEVICE, const WF_STREAM_CONTEXT *, unsigned, WF_STREAM_WAKE *);
+    // After the queue handshake only. Exclusive receive mode until D0 exit.
+    int (*startRx)(WDFDEVICE, WF_PACKET_ID);
 } WF_RADIO_PACKETS;
 
 // The caller owns immutable images for the entire device lifetime. Operations

@@ -174,7 +174,7 @@ if ($BuildLifecycleLibrary) {
     $map = Get-Content -LiteralPath "$life\link-check.map" -Raw
     foreach ($symbol in 'DriverEntry','WfRadioSource','WfLifecycleCreate','WfPhysicalOpen',
         'WfStartupWait','WfLifecycleOpenWatched','WfLifecycleTx','WfLifecycleNext','WfPhysicalClose',
-        'WfLifecycleControl','WfPhysicalPort') {
+        'WfLifecycleControl','WfPhysicalPort','WfStartupReceive') {
         if ($map -notmatch "\b$symbol\b") { throw "Missing integrated symbol $symbol." }
     }
     Write-Output 'PASS: integrated KMDF link check with PCIe control, no firmware or packet attachment.'

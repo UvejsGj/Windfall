@@ -229,6 +229,9 @@ The simulator uses the same [deferred publication policy](ax211.md#deferred-publ
 as the driver library, with synchronous calls under the link lock.
 The simulator [refills receive buffers](ax211.md#refilling-the-receive-window)
 in groups of 16. The restart test checks partially consumed groups.
+The [Windows interrupt harness](ax211.md#receive-interrupts-and-automatic-refill)
+separately tests automatic receive credits in groups of eight. The file
+transfer simulator continues to supply its own completion metadata.
 The C host suite with both fixtures passed 431,599 checks in the regular
 and AddressSanitizer builds. It tests all 256 command indices and the
 maximum frame length. The static library includes both packet codecs.

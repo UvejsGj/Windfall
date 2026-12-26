@@ -36,6 +36,9 @@ static struct {
     WDFDEVICE device;
     PFN_WDF_DRIVER_DEVICE_ADD add;
     WDF_PNPPOWER_EVENT_CALLBACKS power;
+    WDF_INTERRUPT_CONFIG interrupts;
+    int inIsr, irqLock, irqQueued;
+    unsigned work, timers, rxCause, rxMask, rxWrites;
     CM_PARTIAL_RESOURCE_DESCRIPTOR resource;
     const WF_RADIO_PACKETS *packets;
 } rig;
@@ -97,12 +100,23 @@ static void Lock(int acquire)
 #define WdfWaitLockRelease(l) Lock(0)
 #define WdfWorkItemCreate(c,a,w) (*(w) = (WDFWORKITEM)&rig, STATUS_SUCCESS)
 #define WdfWorkItemFlush(w) CHECK(!rig.locked)
-#define WdfWorkItemEnqueue(w) CHECK(rig.locked)
+#define WdfWorkItemEnqueue(w) do { CHECK(rig.locked); ++rig.work; } while (0)
 #define WdfWorkItemGetParentObject(w) ((void)(w), rig.device)
 #define WdfTimerGetParentObject(t) ((void)(t), rig.device)
 #define WdfTimerCreate(c,a,t) ((void)(a), *(t) = (WDFTIMER)&rig, STATUS_SUCCESS)
-#define WdfTimerStart(t,d) CHECK(rig.locked)
+#define WdfTimerStart(t,d) do { CHECK(rig.locked); ++rig.timers; } while (0)
 #define WdfTimerStop(t,w) CHECK(!rig.locked)
+static NTSTATUS TestInterruptCreate(WDFDEVICE d, const WDF_INTERRUPT_CONFIG *cfg, WDFINTERRUPT *out);
+static void TestInterruptLock(int take)
+{
+    CHECK(rig.locked && !rig.inIsr && rig.irqLock != take);
+    rig.irqLock = take;
+}
+#define WdfInterruptCreate(d,c,a,h) ((void)(a), TestInterruptCreate(d,c,h))
+#define WdfInterruptAcquireLock(h) TestInterruptLock(1)
+#define WdfInterruptReleaseLock(h) TestInterruptLock(0)
+#define WdfInterruptQueueWorkItemForIsr(h) do { CHECK(rig.inIsr); rig.irqQueued = 1; } while (0)
+#include "interrupt-kmdf.h"
 #include "lifecycle-kmdf.c"
 #include "radio-driver.c"
 
@@ -120,9 +134,14 @@ static WF_PNVM_ID previous;
 static const unsigned char sender[6] = {2,1,2,3,4,5}, peer[6] = {2};
 
 const WF_RADIO_SOURCE *WfRadioSource(void) { return &source; }
-NTSTATUS WfStartupCreate(WDFDEVICE d, WDFINTERRUPT *out)
+static WF_KM_START irqStub;
+static NTSTATUS TestInterruptCreate(WDFDEVICE d, const WDF_INTERRUPT_CONFIG *cfg, WDFINTERRUPT *out)
 {
-    *out = (WDFINTERRUPT)d;
+    CHECK(d == rig.device && !cfg->AutomaticSerialization && !cfg->EvtInterruptDpc);
+    CHECK(cfg->EvtInterruptIsr && cfg->EvtInterruptWorkItem && cfg->EvtInterruptDisable);
+    memset(&irqStub, 0, sizeof(irqStub));
+    rig.interrupts = *cfg;
+    *out = (WDFINTERRUPT)&irqStub;
     return STATUS_SUCCESS;
 }
 NTSTATUS WfPhysicalOpen(WDFDEVICE d, WDFCMRESLIST raw, WDFCMRESLIST translated,
@@ -260,6 +279,7 @@ static void Detach(WDFDEVICE d)
 }
 
 #include "packet-transport-tests.h"
+#include "receive-irq-tests.h"
 
 // Traverse the packet entry points handed to the provider, with no direct
 // calls to helpers on the happy path. Leave a TX outstanding for suspend.
@@ -289,6 +309,10 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
         CHECK(p->receive(d, &origin, 1, &wake) == WfStreamQueued);
     } else CHECK(p->submit(d, &origin, 1, control, sizeof(control), &wake) == WfStreamQueued);
     CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamConfigured);
+    if (irqCase) {
+        RuntimeTest(d, epoch);
+        return;
+    }
 
     WF_RX_POST post;
     CHECK(p->postRx(d, epoch - 1, &ticket, &post) == WfPacketClosed);
@@ -352,6 +376,13 @@ static void Run(int fault, unsigned cycles)
             if (fault == ChangedPnvm) CHECK(result == STATUS_INVALID_IMAGE_HASH);
         }
         CHECK(rig.power.EvtDeviceD0ExitPreInterruptsDisabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        if (irqCase) {
+            unsigned accesses = hw.reads + hw.writes;
+            CHECK(!irqStub.runtime.active && !o->receiving);
+            CHECK(rig.interrupts.EvtInterruptDisable(o->irq, d) == STATUS_SUCCESS);
+            rig.interrupts.EvtInterruptWorkItem(o->irq, (WDFOBJECT)d); // after unmap
+            CHECK(!FireInterrupt(0) && accesses == hw.reads + hw.writes && !rig.irqLock);
+        }
         CHECK(!o->packetAccess && !o->life.pending && !rig.packets && rig.stops == i+1);
         CHECK(rig.power.EvtDeviceD0Exit(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
     }
@@ -407,6 +438,9 @@ int wmain(int argc, wchar_t **argv)
     for (dataFault = 1; dataFault < DataEnd; ++dataFault) Run(Normal, 1);
     printf("PASS: mapped packet queues, 4 profiles and %u injected faults. RAM only.\n", (unsigned)DataEnd-1);
     dataFault = 0;
+    for (irqCase = 1; irqCase < IrqEnd; ++irqCase) Run(Normal, 1);
+    printf("PASS: %u receive IRQ scenarios, 8200 frames and two ring wraps. RAM only.\n", (unsigned)IrqEnd-1);
+    irqCase = 0;
     for (card.fault = 1; card.fault < PortEnd; ++card.fault) Run(End, 1);
     printf("PASS: PCIe control transport, 4 profiles and %d injected faults. RAM only.\n", PortEnd-1);
     free(pnvm);

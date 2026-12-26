@@ -6,30 +6,7 @@
 #include "startup-kmdf.h"
 #include "lifecycle.h"
 
-typedef struct {
-    WF_CYCLE cycle;
-    ULONGLONG started;
-    BOOLEAN retired, stopping, enabled;
-} WF_KM_START;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WF_KM_START, WfStartContext)
-
-static EVT_WDF_INTERRUPT_ENABLE WfEnable;
-static EVT_WDF_INTERRUPT_DISABLE WfDisable;
-static EVT_WDF_INTERRUPT_ISR WfIsr;
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupCreate(WDFDEVICE device, WDFINTERRUPT *interrupt)
-{
-    if (!device || !interrupt) return STATUS_INVALID_PARAMETER;
-    WDF_INTERRUPT_CONFIG cfg;
-    WDF_INTERRUPT_CONFIG_INIT(&cfg, WfIsr, NULL);
-    cfg.EvtInterruptEnable = WfEnable;
-    cfg.EvtInterruptDisable = WfDisable;
-    cfg.AutomaticSerialization = FALSE;
-    WDF_OBJECT_ATTRIBUTES attributes;
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WF_KM_START);
-    return WdfInterruptCreate(device, &cfg, &attributes, interrupt);
-}
+#include "interrupt-kmdf.h"
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
@@ -69,39 +46,6 @@ NTSTATUS WfStartupPrepare(WDFINTERRUPT interrupt, const WF_BOARD *board,
     RtlSecureZeroMemory(copy, bytes);
     ExFreePoolWithTag(copy, 'iAfW');
     return status;
-}
-
-// The framework holds the interrupt lock for enable, disable and ISR.
-_Use_decl_annotations_
-static NTSTATUS WfEnable(WDFINTERRUPT interrupt, WDFDEVICE device)
-{
-    UNREFERENCED_PARAMETER(device);
-    WF_KM_START *ctx = WfStartContext(interrupt);
-    ctx->started = KeQueryInterruptTime();
-    if (ctx->retired || !WfCycleEnable(&ctx->cycle))
-        return STATUS_DEVICE_NOT_READY;
-    ctx->enabled = TRUE;
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-static NTSTATUS WfDisable(WDFINTERRUPT interrupt, WDFDEVICE device)
-{
-    UNREFERENCED_PARAMETER(device);
-    WF_KM_START *ctx = WfStartContext(interrupt);
-    ctx->enabled = FALSE;
-    if (!ctx->retired) WfCycleClose(&ctx->cycle);
-    ctx->retired = TRUE;
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-static BOOLEAN WfIsr(WDFINTERRUPT interrupt, ULONG message)
-{
-    WF_KM_START *ctx = WfStartContext(interrupt);
-    // The bounded post-enable waiter consumes pending causes. There is
-    // no DPC that could acquire a disconnected interrupt's lock.
-    return !ctx->retired && WfCycleInterrupt(&ctx->cycle, message) ? TRUE : FALSE;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -148,6 +92,7 @@ NTSTATUS WfStartupRelease(WDFINTERRUPT interrupt)
             WdfInterruptReleaseLock(interrupt);
             return STATUS_DEVICE_BUSY;
         }
+        WfRxDisarm(&ctx->runtime, &ctx->cycle.irq);
         if (!ctx->retired) WfCycleClose(&ctx->cycle);
         ctx->retired = TRUE;
         int ready = WfCycleTakeStop(&ctx->cycle);
@@ -174,6 +119,7 @@ NTSTATUS WfStartupOffline(WDFINTERRUPT interrupt, int powered)
     WF_KM_START *ctx = WfStartContext(interrupt);
     ctx->retired = TRUE;
     if (!WfOfflineCycle(&ctx->cycle, powered)) return STATUS_DEVICE_HARDWARE_ERROR;
-    RtlSecureZeroMemory(ctx, sizeof(*ctx));
+    // wake is immutable for the lifetime of the interrupt object.
+    RtlSecureZeroMemory(ctx, FIELD_OFFSET(WF_KM_START, wake));
     return STATUS_SUCCESS;
 }

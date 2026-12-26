@@ -1,11 +1,19 @@
 // Internal KMDF component. No DriverEntry, hardware mapping or IOCTL.
 #pragma once
 #include "cycle.h"
+#include "receive-irq.h"
+
+typedef void (*WF_RX_WAKE)(WDFDEVICE);
 
 // One interrupt per device, created in DeviceAdd. The owner validates
 // the assigned vector at PrepareHardware and on every D0 entry.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupCreate(WDFDEVICE device, WDFINTERRUPT *interrupt);
+NTSTATUS WfStartupCreate(WDFDEVICE device, WDFINTERRUPT *interrupt, WF_RX_WAKE wake);
+
+// Caller serializes against D0 exit. Pass a stack snapshot, never a
+// pointer to paged packet state. No polling under the interrupt lock.
+_IRQL_requires_(PASSIVE_LEVEL)
+WF_RX_EVENT WfStartupReceive(WDFINTERRUPT interrupt, const WF_RX_STEP *step);
 
 // D0Entry, before interrupts are enabled. All arguments are kernel-owned.
 // Keep the allocator and nonpaged board backend alive until safe release.

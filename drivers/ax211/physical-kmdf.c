@@ -83,15 +83,24 @@ static int StartReadBar(void *context, unsigned reg, unsigned *v)
 static int StartWriteBar(void *context, unsigned reg, unsigned v)
 {
     WF_PHYSICAL *p = context;
-    if (p->remap.mapped != WF_DMA_SLOTS || p->remap.dirty) return 0;
+    if (p->remap.mapped != WF_DMA_SLOTS || p->remap.dirty || p->remap.revoked ||
+        p->stop.requested || p->stop.lost || !p->attached) return 0;
+    int runtime = p->transport.phase == WfPortDone;
+    if (runtime && reg != WfRxProducer && reg != WfMask && reg != WfCause && reg != WfFlow)
+        return 0;
     switch (reg) {
     case WfContextAddr: if (v != WfDmaAddress(WfRxBlockCount + WfContextV2)) return 0; break;
     case WfLoaderAddr: if (v != WfDmaAddress(WfRxBlockCount + WfLoader)) return 0; break;
     case WfContextAddr + 4: case WfLoaderAddr + 4: if (v) return 0; break;
     case WfLoaderSize: if (v != WF_IML_BYTES) return 0; break;
-    case WfRxProducer: if (v != WF_RX_SEED) return 0; break;
-    case WfMask: if (v && v != WF_START_MASK) return 0; break;
-    case WfCause: if (!v || (v & ~WF_START_MASK)) return 0; break;
+    case WfRxProducer:
+        if (runtime ? (v >= WF_RX_SLOTS || (v & 7u)) : v != WF_RX_SEED) return 0;
+        break;
+    case WfMask:
+        if (v && (runtime ? (v != WF_RUNTIME_MASK && v != WF_RUNTIME_STOP) :
+                            v != WF_START_MASK)) return 0;
+        break;
+    case WfCause: if (!v || (v & ~(runtime ? WF_RUNTIME_MASK : WF_START_MASK))) return 0; break;
     case WfFlow: if (v != 0x40030000u) return 0; break;
     case WfBootCtrl: {
         unsigned current;
