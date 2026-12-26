@@ -19,6 +19,10 @@ typedef struct {
     // In interrupt mode, only a completed producer write grants credit.
     WF_PACKET_ID published;
     unsigned automatic, duplex;
+    // Nonzero only with a scheduler provider. Wire-only queues cannot
+    // reuse an ID during this mapping, even after a successful REMOVE.
+    unsigned queueMask;
+    WF_PACKET_ID scheduler, baseTx;
     // Slot metadata is host-owned. The NIC can only return a short tag.
     WF_PACKET_ID posting[WF_RX_SEED], ticket[WF_PACKET_WINDOW];
     // A page already visible when a descriptor was staged cannot
@@ -178,10 +182,17 @@ static inline WF_PACKET_KIND WfDataSend(WF_PACKET_PORT *p, WF_LIFE *l, WF_PACKET
     if (!ticket || !plan || !record || !l || !epoch || (p->automatic && !p->duplex) || epoch != p->epoch ||
         !WfLifeCurrent(l, epoch)) return WfPacketClosed;
     if (p->endTx != l->nextTx || p->firstTx != l->nextTx - l->pending) goto fail;
-    // Wire-only responses cannot prove ownership after both the command
-    // index and scheduler SSN repeat. Finish draining, then require a
-    // fresh mapped session. This counts issues, not the initial SSN.
-    if (p->duplex && p->endTx - l->queue.first >= 65536ULL) return WfPacketClosed;
+    // An enabled provider must finish renewal before accepting another
+    // frame. Full never transfers ownership of the caller's frame.
+    if (p->duplex || p->scheduler) {
+        WF_PACKET_ID span = p->endTx - l->queue.first;
+        if (span > WF_QUEUE_SPAN) goto fail;
+        if (l->queue.renewing || span == WF_QUEUE_SPAN) {
+            if (!p->scheduler || (p->automatic && p->queueMask == 0xfffffffeu))
+                return WfPacketClosed;
+            return WfPacketFull;
+        }
+    }
     if (!WfDataHead(p)) goto fail;
     if (p->observed != p->taken) return WfPacketFull;
     WF_PACKET_KIND kind = WfLifeTxOne(l, epoch, now, frame, length, channel, ticket, plan, record);
@@ -294,6 +305,8 @@ static inline int WfDataConfirm(WF_PACKET_PORT *p, WF_LIFE *l, unsigned records,
         if (result == WfTxRejected || ticket != next) return 0;
         item->completed = ticket;
         item->completion = result;
+        item->completedQueue = l->queue.id;
+        item->completedPosition = WfQueuePosition(&l->queue, ticket);
         ++next;
     }
     return next == end && WfDataRetire(p, l) && p->firstTx == end;

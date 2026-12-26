@@ -45,10 +45,10 @@ if ($LASTEXITCODE -or (Get-NormalizedHash $helper) -ne '76CAD35B40D0600020C4D4D5
     throw 'Unexpected simulation entry point. Stopping before compilation.'
 }
 $modules = (New-Item -ItemType Directory -Path "$bin/sim").FullName
-foreach ($module in 'firmware.rs','mod.rs','tests.rs','decoder.rs','transmit.rs','session.rs','packet-host.c') {
+foreach ($module in 'firmware.rs','mod.rs','tests.rs','decoder.rs','transmit.rs','session.rs','scheduler.rs','packet-host.c') {
     Copy-Item -LiteralPath "$PSScriptRoot/sim/$module" -Destination $modules
 }
-foreach ($header in 'packet.h','probe.h','channel.h','pnvm-status.h','pnvm-wait.h','transmit.h','queue.h','tx-ring.h','rx-ring.h','packet-life.h','stream.h','service.h','capture.h','packet-work.h','packet-transport.h','startup.h','rx.h','session.h','bootstrap.h','layout.h','firmware.h') {
+foreach ($header in 'packet.h','probe.h','channel.h','pnvm-status.h','pnvm-wait.h','transmit.h','queue.h','queue-renew.h','tx-ring.h','rx-ring.h','packet-life.h','stream.h','service.h','capture.h','packet-work.h','packet-transport.h','startup.h','rx.h','session.h','bootstrap.h','layout.h','firmware.h') {
     Copy-Item -LiteralPath "$PSScriptRoot/$header" -Destination $modules
 }
 # Only the staged simulator compiles the host shim. Reuse the locked cc package.

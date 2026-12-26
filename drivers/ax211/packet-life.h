@@ -21,6 +21,7 @@ typedef struct {
     // slot may already be reused when the provider reads the result.
     WF_TX_RESULT completion;
     WF_PACKET_ID completed;
+    unsigned completedQueue, completedPosition;
 } WF_STREAM_ITEM;
 
 // Private completion descriptors for CPU snapshots. The 16 pending
@@ -263,14 +264,14 @@ static inline int WfLifePoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)
         return 0;
     }
     q->lastPoll = nowMs;
-    if (q->phase == WfQueueReady && !l->pending) return 1;
+    if (q->phase == WfQueueReady && !l->pending && !q->renewing) return 1;
     if (!q->waiting) {
         q->waiting = 1;
         q->waitingSince = nowMs;
     } else if (nowMs - q->waitingSince >= WF_PACKET_WAIT_MS) {
         // Preserve only a confirmed timeout on a handed-off command.
         // Both periodic polling and timed delivery use this same decision.
-        int missingReply = q->phase == WfQueueReady && l->pending > q->staged;
+        int missingReply = q->phase == WfQueueReady && !q->renewing && l->pending > q->staged;
         WfLifeDrain(l);
         if (missingReply) l->expiredTxEpoch = epoch;
         return 0;
@@ -297,7 +298,7 @@ static inline WF_PACKET_KIND WfLifeStageTx(WF_LIFE *l, WF_PACKET_ID epoch,
     if (ticket) *ticket = ~0ULL; // never issued, including on command zero
     if (!ticket) return WfPacketInvalid;
     if (!WfLifeCurrent(l, epoch) || l->nextTx == ~0ULL) return WfPacketClosed;
-    if (l->pending >= WF_PACKET_WINDOW) return WfPacketFull;
+    if (l->queue.renewing || l->pending >= WF_PACKET_WINDOW) return WfPacketFull;
     WF_TX_PLAN *plan = &l->tx->scratch;
     unsigned pos = WfQueuePosition(&l->queue, l->nextTx);
     WF_PACKET_KIND kind = WfPrepareAwdlTx(frame, length, l->sender, channel, pos & 255u, plan);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Own one in-memory instance of the driver's packet lifecycle per endpoint.
 use super::decoder::Packet;
+use super::scheduler::Scheduler;
 use std::{collections::VecDeque, ffi::c_void, ptr::NonNull};
 
 // Matches WF_STREAM_CONTEXT. There is no caller-selected record type.
@@ -66,7 +67,7 @@ impl Event {
 // A non-default queue and a starting offset near wrap exercise both
 // 8-bit command indices and 16-bit scheduler positions on short runs.
 pub(super) const QUEUE: u8 = 7;
-const START: u16 = 0xfff0;
+pub(super) const START: u16 = 0xfff0;
 
 // Capture the exact short header at issue time. The two software counters
 // never enter the Intel record. They survive delivery delays and restart.
@@ -149,7 +150,7 @@ pub(super) struct Session {
     pub(super) ptr: NonNull<c_void>,
     pub(super) epoch: u64,
     active_ms: u64,
-    first: u64,
+    pub(super) scheduler: Scheduler,
     rx_taken: u64,
     rx_posted: u64,
     // Decoded frames that preceded a reply and still await RadioPhy::rx.
@@ -170,7 +171,7 @@ impl Session {
             ptr,
             epoch: 0,
             active_ms: 0,
-            first: 0,
+            scheduler: Scheduler::default(),
             rx_taken: 0,
             rx_posted: 0,
             received: VecDeque::new(),
@@ -243,7 +244,11 @@ impl Session {
             self.stop();
             return Err("AX211 simulated channel or queue configuration refused".into());
         }
-        self.first = first;
+        let Some(scheduler) = Scheduler::start(self.ptr, epoch, first) else {
+            self.stop();
+            return Err("AX211 simulated scheduler refused the initial queue".into());
+        };
+        self.scheduler = scheduler;
         Ok(())
     }
 
@@ -375,17 +380,13 @@ impl Session {
         None
     }
 
-    pub(super) fn position(&self, ticket: u64) -> u16 {
-        START.wrapping_add(ticket.wrapping_sub(self.first) as u16)
-    }
-
     pub(super) fn queue_reply(&mut self, request: TxRequest, delivered: bool) -> bool {
         let mut reply = [0u8; 56];
         reply[0] = 52;
         reply[4..8].copy_from_slice(&request.header);
         let body = &mut reply[8..];
         body[0] = 1;
-        body[36] = QUEUE;
+        body[36] = request.header[3];
         body[40] = if delivered { 1 } else { 0x82 };
         body[42..44].copy_from_slice(&request.header[2..]);
         body[44..46].copy_from_slice(&request.next.to_le_bytes());
@@ -406,7 +407,7 @@ impl Session {
         for _ in 0..=super::DEPTH {
             let event = self.next()?;
             if event.kind == expected {
-                return (event.ticket != u64::MAX).then_some(event.ticket);
+                return self.scheduler.retire(event.ticket).then_some(event.ticket);
             }
             if !self.defer(event) {
                 return None;
@@ -433,6 +434,7 @@ impl Session {
         self.received.clear();
         self.rx_taken = 0;
         self.rx_posted = 0;
+        self.scheduler = Scheduler::default();
         self.active_ms = 0;
         self.epoch = 0;
     }

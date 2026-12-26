@@ -4,6 +4,7 @@
 #include "transmit.h"
 
 #define WF_PACKET_WINDOW 128u
+#define WF_QUEUE_SPAN 65536ULL
 #define WF_TX_RESPONSE_BYTES 48u
 #define WF_STATION_V1_BYTES 96u
 #define WF_SIM_STATION 3u
@@ -21,7 +22,7 @@ typedef struct {
 typedef struct {
     WF_QUEUE_PHASE phase;
     unsigned char requestIndex;
-    unsigned id, initial, staged;
+    unsigned id, initial, staged, renewing;
     WF_PACKET_ID first;
     WF_PACKET_ID waitingSince, lastPoll;
     int waiting;
@@ -91,16 +92,21 @@ static inline unsigned WfQueuePosition(const WF_QUEUE *q, WF_PACKET_ID ticket)
 // TX response v7, one unaggregated status followed by the scheduler SSN.
 // A valid 16-bit position alone never identifies an outstanding host ticket.
 // Require the full session and ticket in the caller before consuming a slot.
-static inline WF_TX_RESULT WfQueueResult(const WF_QUEUE *q, WF_PACKET_ID ticket,
-                                        const unsigned char *p, size_t n)
+static inline WF_TX_RESULT WfQueueResultAt(unsigned id, unsigned pos, const unsigned char *p, size_t n)
 {
-    if (q->phase != WfQueueReady || ticket < q->first || !p ||
-        n != WF_TX_RESPONSE_BYTES || p[0] != 1 || WfDword(p + 36) != q->id)
+    if (!id || id > 31 || pos > 0xffffu || !p ||
+        n != WF_TX_RESPONSE_BYTES || p[0] != 1 || WfDword(p + 36) != id)
         return WfTxRejected;
-    unsigned pos = WfQueuePosition(q, ticket);
-    if (p[42] != (pos & 255u) || p[43] != q->id ||
+    if (p[42] != (pos & 255u) || p[43] != id ||
         WfDword(p + 44) != ((pos + 1) & 0xffffu)) return WfTxRejected;
     if (p[40] == 1 || p[40] == 2) return WfTxSent;
     if (p[40] >= 0x81 && p[40] <= 0x92) return WfTxDropped;
     return WfTxRejected; // postponed, unknown or incomplete
+}
+
+static inline WF_TX_RESULT WfQueueResult(const WF_QUEUE *q, WF_PACKET_ID ticket,
+                                        const unsigned char *p, size_t n)
+{
+    if (q->phase != WfQueueReady || ticket < q->first) return WfTxRejected;
+    return WfQueueResultAt(q->id, WfQueuePosition(q, ticket), p, n);
 }

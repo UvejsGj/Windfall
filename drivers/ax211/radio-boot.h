@@ -5,6 +5,7 @@
 #include "channel.h"
 #include "pnvm-wait.h"
 #include "stream.h"
+#include "queue-renew.h"
 
 // CPU-owned snapshots. The producer puts the request captured at issue
 // beside each notification. Never assign a request when draining a page.
@@ -63,6 +64,10 @@ typedef struct {
     NTSTATUS (*channels)(WDFDEVICE, WF_PNVM_ID request, ULONGLONG deadline, WF_RADIO_CHANNEL *out);
     NTSTATUS (*attach)(WDFDEVICE, const WF_RADIO_PACKETS *packets);
     void (*detach)(WDFDEVICE);
+    // Optional offline scheduler. Synchronous with no packet/IRQ lock
+    // held. Return an issue-bound result before the absolute deadline.
+    // Cannot keep either pointer or call back into PnP. NULL keeps the cap.
+    NTSTATUS (*renew)(WDFDEVICE, const WF_RENEW_COMMAND *, ULONGLONG, WF_RENEW_REPLY *);
 } WF_RADIO_SOURCE;
 
 // Inspect the whole frozen page before accepting a matching record. An

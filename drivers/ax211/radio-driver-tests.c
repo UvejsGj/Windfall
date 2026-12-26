@@ -39,6 +39,8 @@ static struct {
     WDF_INTERRUPT_CONFIG interrupts;
     int inIsr, irqLock, irqQueued;
     unsigned work, timers, rxCause, rxMask, rxWrites;
+    unsigned workers, renewQueued, renewFlushes;
+    PFN_WDF_WORKITEM worker[2];
     WDFTIMER lastTimer;
     CM_PARTIAL_RESOURCE_DESCRIPTOR resource;
     const WF_RADIO_PACKETS *packets;
@@ -99,9 +101,43 @@ static void Lock(int acquire)
 #define WdfWaitLockCreate(a,l) (*(l) = (WDFWAITLOCK)&rig, STATUS_SUCCESS)
 #define WdfWaitLockAcquire(l,t) Lock(1)
 #define WdfWaitLockRelease(l) Lock(0)
-#define WdfWorkItemCreate(c,a,w) (*(w) = (WDFWORKITEM)&rig, STATUS_SUCCESS)
-#define WdfWorkItemFlush(w) CHECK(!rig.locked)
-#define WdfWorkItemEnqueue(w) do { CHECK(rig.locked); ++rig.work; } while (0)
+static NTSTATUS TestWorker(const WDF_WORKITEM_CONFIG *cfg, WDFWORKITEM *work)
+{
+    CHECK(rig.workers < 2 && cfg->EvtWorkItemFunc && !cfg->AutomaticSerialization);
+    rig.worker[rig.workers] = cfg->EvtWorkItemFunc;
+    *work = (WDFWORKITEM)&rig.worker[rig.workers++];
+    return STATUS_SUCCESS;
+}
+
+static void TestEnqueue(WDFWORKITEM work)
+{
+    CHECK(rig.locked);
+    if (work == (WDFWORKITEM)&rig.worker[0]) ++rig.work;
+    else {
+        CHECK(work == (WDFWORKITEM)&rig.worker[1] && !rig.renewQueued);
+        rig.renewQueued = 1;
+    }
+}
+
+static void RunRenewWorker(void)
+{
+    CHECK(rig.renewQueued && !rig.locked && !rig.irqLock && !rig.inIsr);
+    rig.renewQueued = 0;
+    rig.worker[1]((WDFWORKITEM)&rig.worker[1]);
+}
+
+static void TestFlush(WDFWORKITEM work)
+{
+    CHECK(!rig.locked);
+    if (work == (WDFWORKITEM)&rig.worker[1]) {
+        if (rig.renewQueued) RunRenewWorker();
+        ++rig.renewFlushes;
+    }
+}
+
+#define WdfWorkItemCreate(c,a,w) TestWorker(c,w)
+#define WdfWorkItemFlush(w) TestFlush(w)
+#define WdfWorkItemEnqueue(w) TestEnqueue(w)
 #define WdfWorkItemGetParentObject(w) ((void)(w), rig.device)
 #define WdfTimerGetParentObject(t) ((void)(t), rig.device)
 #define WdfTimerCreate(c,a,t) ((void)(a), *(t) = (WDFTIMER)(t), STATUS_SUCCESS)
@@ -276,6 +312,7 @@ static void Detach(WDFDEVICE d)
 {
     WF_QUEUE_PLAN plan;
     CHECK(!rig.locked && d == rig.device && rig.packets);
+    CHECK(!rig.renewQueued && rig.renewFlushes > rig.detaches);
     CHECK(!rig.packets->open(d, sender, peer, 6, 20, &plan));
     ++rig.detaches;
     rig.packets = NULL;
@@ -284,6 +321,7 @@ static void Detach(WDFDEVICE d)
 #include "packet-transport-tests.h"
 #include "receive-irq-tests.h"
 #include "mixed-irq-tests.h"
+#include "renewal-tests.h"
 
 // Traverse the packet entry points handed to the provider, with no direct
 // calls to helpers on the happy path. Leave a TX outstanding for suspend.
@@ -314,7 +352,8 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
     } else CHECK(p->submit(d, &origin, 1, control, sizeof(control), &wake) == WfStreamQueued);
     CHECK(p->next(d, epoch, &resolved, &packet) == WfStreamConfigured);
     if (irqCase) {
-        if (mixCase) MixTest(d, epoch);
+        if (renewCase) TestRenewal(d, epoch);
+        else if (mixCase) MixTest(d, epoch);
         else RuntimeTest(d, epoch);
         return;
     }
@@ -417,7 +456,7 @@ int wmain(int argc, wchar_t **argv)
     CHECK(DriverEntry(&obj, &path) == STATUS_NOT_SUPPORTED && !rig.add);
     PUCHAR fw = LoadFixture(argv[1], WF_UCODE_SIZE);
     PUCHAR pnvm = LoadFixture(argv[2], WF_PNVM_SIZE);
-    source = (WF_RADIO_SOURCE){fw,pnvm,WF_UCODE_SIZE,WF_PNVM_SIZE,Issue,ReadPage,Channels,Attach,Detach};
+    source = (WF_RADIO_SOURCE){fw,pnvm,WF_UCODE_SIZE,WF_PNVM_SIZE,Issue,ReadPage,Channels,Attach,Detach,NULL};
     WF_IMAGE info;
     CHECK(CheckSource(&source, &info) == STATUS_SUCCESS);
     CHECK(WfParsePnvm(pnvm, WF_PNVM_SIZE, &info, &profiles));
@@ -451,6 +490,12 @@ int wmain(int argc, wchar_t **argv)
     for (mixCase = 1; mixCase < MixEnd; ++mixCase) Run(Normal, mixCase == MixRestart ? 2 : 1);
     printf("PASS: %u mixed IRQ scenarios, 65536 sends and 16 ring wraps. RAM only.\n", (unsigned)MixEnd-1);
     mixCase = 0;
+    source.renew = TestScheduler;
+    for (renewCase = 1; renewCase < RenewEnd; ++renewCase) Run(Normal, 1);
+    printf("PASS: %u scheduler renewal scenarios, %u sustained sends. RAM only.\n",
+           (unsigned)RenewEnd-1, RENEW_SENDS);
+    source.renew = NULL;
+    renewCase = 0;
     irqCase = 0;
     for (card.fault = 1; card.fault < PortEnd; ++card.fault) Run(End, 1);
     printf("PASS: PCIe control transport, 4 profiles and %d injected faults. RAM only.\n", PortEnd-1);

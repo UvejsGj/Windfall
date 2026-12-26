@@ -102,7 +102,8 @@ static int StartReceiveMode(WDFDEVICE device, WF_PACKET_ID epoch, unsigned duple
         p->automatic = 1;
         p->duplex = duplex;
         p->published = WF_RX_SEED;
-        if (p->taken > WF_RX_SEED || !WfDataHead(p) || p->observed != p->taken) {
+        if (p->taken > WF_RX_SEED || !WfDataHead(p) || p->observed != p->taken ||
+            (duplex && o->source.renew && !WfRenewEnable(p, &o->life, NextRequest()))) {
             FailReceive(o);
         } else {
             o->receiving = TRUE;

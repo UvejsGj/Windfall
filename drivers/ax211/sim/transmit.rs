@@ -32,11 +32,13 @@ pub(super) fn prepare(
     channel: u8,
     ticket: u64,
 ) -> Result<(Vec<u8>, TxRequest), PhyError> {
-    let index = session.position(ticket) as u8;
     let len = frame.len();
     if !(24..=MAX_FRAME).contains(&len) {
         return Err(PhyError::InvalidFrame(len));
     }
+    let now = session.active_ms();
+    let (queue, position) = session.scheduler.prepare(session.ptr, ticket, now)?;
+    let index = position as u8;
     let mut storage = std::mem::MaybeUninit::<TxPlan>::uninit();
     let mut record = [0u8; 260];
     let mut issued = u64::MAX;
@@ -63,7 +65,7 @@ pub(super) fn prepare(
     }
     // SAFETY: on success the C function has initialized the whole output.
     let plan = unsafe { storage.assume_init() };
-    let slot = session.position(ticket) as usize % super::DEPTH;
+    let slot = position as usize % super::DEPTH;
     let mut expected = [0u8; 260];
     expected[0] = 3;
     expected[256..258].copy_from_slice(&(len as u16).to_le_bytes());
@@ -88,7 +90,7 @@ pub(super) fn prepare(
     if len < header
         || kind != if frame[0] == 0xd0 { 2 } else { 3 }
         || plan.span != [20, (12 + aligned) as u32, (len - header) as u32]
-        || bytes[..4] != [0x1c, 0, index, super::session::QUEUE]
+        || bytes[..4] != [0x1c, 0, index, queue]
         || bytes[4..6] != (len as u16).to_le_bytes()
         || bytes[6..8] != [2, 0]
         || bytes[8..12] != flags.to_le_bytes()
@@ -109,7 +111,8 @@ pub(super) fn prepare(
         epoch: session.epoch,
         generation: issued >> 16,
         header: [bytes[0], bytes[1], bytes[2], bytes[3]],
-        next: session.position(issued).wrapping_add(1),
+        next: position.wrapping_add(1),
     };
+    session.scheduler.submitted(issued)?;
     Ok((payload, request))
 }

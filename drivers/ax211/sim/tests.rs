@@ -517,9 +517,16 @@ fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
             assert_eq!(session.complete(first, true), None);
         }
         if ticket == 65536 {
-            assert_eq!(request.header, first.header);
+            assert_eq!(&request.header[..3], &first.header[..3]);
+            assert_ne!(request.header[3], first.header[3]);
             assert_eq!(request.next, first.next);
             assert_ne!(request.generation, first.generation);
+            // Even with the new queue ID, stale metadata cannot complete it.
+            let wrong = TxRequest {
+                header: request.header,
+                ..first
+            };
+            assert_eq!(session.complete(wrong, true), None);
         }
         assert_eq!(session.complete(request, true), Some(ticket));
     }
@@ -533,6 +540,74 @@ fn driver_resolves_replies_after_slot_index_and_scheduler_reuse() {
     };
     assert_eq!(session.complete(old, true), None);
     assert_eq!(session.complete(fresh, true), Some(65537));
+}
+
+#[test]
+fn a_full_cycle_of_queue_ids_still_rejects_identical_old_replies() {
+    let mut session = Session::new().unwrap();
+    session.start(&LOCAL, 0).unwrap();
+    let good = awdl_data();
+    let (_, first) = transmit::prepare(&mut session, &good, 6, 0).unwrap();
+    assert_eq!(session.complete(first, true), Some(0));
+    let mut seen = 1u32 << first.header[3];
+    for ticket in 1..=31 * 65536 {
+        let (_, request) = transmit::prepare(&mut session, &good, 6, ticket).unwrap();
+        if ticket % 65536 == 0 {
+            let bit = 1u32 << request.header[3];
+            if ticket == 31 * 65536 {
+                assert_eq!(seen, !1);
+                assert_eq!(request.header, first.header);
+                assert_eq!(request.next, first.next);
+                assert_ne!(request.generation, first.generation);
+                assert_eq!(session.complete(first, false), None);
+            } else {
+                assert_eq!(seen & bit, 0);
+                seen |= bit;
+            }
+        }
+        assert_eq!(session.complete(request, true), Some(ticket));
+    }
+}
+
+#[test]
+fn renewal_waits_for_consumer_progress_without_hiding_timeouts() {
+    let good = awdl_data();
+    let mut session = Session::new().unwrap();
+    for pass in 0..2 {
+        let base = pass * 65536;
+        session.start(&LOCAL, base).unwrap();
+        for ticket in base..base + 65535 {
+            let (_, request) = transmit::prepare(&mut session, &good, 6, ticket).unwrap();
+            assert_eq!(session.complete(request, true), Some(ticket));
+        }
+        let end = base + 65536;
+        let (_, last) = transmit::prepare(&mut session, &good, 6, end - 1).unwrap();
+        assert!(session.advance(4999));
+        assert!(matches!(
+            transmit::prepare(&mut session, &good, 6, end),
+            Err(PhyError::Busy)
+        ));
+        if pass == 0 {
+            assert!(session.advance(1));
+            assert!(matches!(
+                transmit::prepare(&mut session, &good, 6, end),
+                Err(PhyError::NotReady)
+            ));
+            assert!(session.reply_expired());
+        } else {
+            assert!(session.queue_reply(last, false));
+            assert!(session.advance(5001));
+            assert!(matches!(
+                transmit::prepare(&mut session, &good, 6, end),
+                Err(PhyError::Busy)
+            ));
+            assert_eq!(session.read_reply(false), Some(end - 1));
+            let (_, fresh) = transmit::prepare(&mut session, &good, 6, end).unwrap();
+            assert_ne!(fresh.header[3], last.header[3]);
+            assert_eq!(session.complete(fresh, true), Some(end));
+        }
+        session.stop();
+    }
 }
 
 #[test]

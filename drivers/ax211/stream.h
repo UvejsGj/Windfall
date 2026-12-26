@@ -134,6 +134,7 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
         item->origin = origins[i];
         item->completion = WfTxRejected;
         item->completed = ~0ULL;
+        item->completedQueue = item->completedPosition = 0;
         // A delayed record may never match a request made after its arrival.
         item->issuedTx = l->nextTx - l->queue.staged;
         item->issuedRx = l->rx->next;
@@ -190,8 +191,9 @@ static inline WF_STREAM_RESULT WfStreamDispatch(WF_LIFE *l, const WF_STREAM_ITEM
             WF_PACKET_ID ticket = item->completed;
             if (ticket >= item->issuedTx || ticket >= l->nextTx - l->pending ||
                 (ticket >> 16) != o->generation || o->rxTicket != ~0ULL ||
-                p[7] != l->queue.id || p[6] != (WfQueuePosition(&l->queue, ticket) & 255u) ||
-                WfQueueResult(&l->queue, ticket, p + WF_FW_PREFIX, n - WF_FW_PREFIX) != item->completion) {
+                p[7] != item->completedQueue || p[6] != (item->completedPosition & 255u) ||
+                WfQueueResultAt(item->completedQueue, item->completedPosition,
+                                p + WF_FW_PREFIX, n - WF_FW_PREFIX) != item->completion) {
                 WfLifeDrain(l);
                 return WfStreamClosed;
             }

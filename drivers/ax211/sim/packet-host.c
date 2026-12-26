@@ -7,7 +7,7 @@
 #include "packet-work.h"
 #include "channel.h"
 #include "pnvm-wait.h"
-#include "packet-transport.h"
+#include "queue-renew.h"
 
 _Static_assert(sizeof(WF_PNVM_WAIT) == 40 && offsetof(WF_PNVM_WAIT, request) == 8 &&
                offsetof(WF_PNVM_WAIT, record) == 28, "Check Rust calibration layout");
@@ -44,6 +44,7 @@ static int RamOffline(void *p, int powered) { (void)powered; return RamOk(p); }
 typedef struct {
     WF_LIFE life;
     WF_PACKET_PORT port;
+    WF_RENEW_COMMAND issued;
     WF_RX rx;
     WF_BLOCK data[1 + WF_DATA_SLABS];
     unsigned next;
@@ -66,6 +67,7 @@ static void SimRelease(WF_SIM_PORT *s)
 {
     WF_ALLOCATOR a = {s, SimAllocate, SimFree, 0xffffffffu, WF_RX_PAGE};
     memset(&s->port, 0, sizeof(s->port));
+    memset(&s->issued, 0, sizeof(s->issued));
     for (unsigned i = 0; i <= WF_DATA_SLABS; ++i) free(s->data[i].handle);
     memset(s->data, 0, sizeof(s->data));
     WfRxDiscard(&s->rx, &a);
@@ -215,6 +217,39 @@ unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
         }
     }
     return (unsigned)result;
+}
+
+_Static_assert(sizeof(WF_RENEW_ID) == 40 && sizeof(WF_RENEW_COMMAND) == 88 &&
+               offsetof(WF_RENEW_COMMAND, body) == 48 && sizeof(WF_RENEW_REPLY) == 88 &&
+               offsetof(WF_RENEW_REPLY, response) == 68, "Check Rust scheduler layout");
+
+int WfSimScheduler(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID first)
+{
+    WF_SIM_PORT *s = (WF_SIM_PORT *)l;
+    return WfLifeCurrent(l, epoch) && l->nextTx == first && WfRenewEnable(&s->port, l, epoch);
+}
+
+// The link mutex owns both endpoints. A copied control command is the
+// only input to the independent Rust scheduler, never a mapping or lock.
+unsigned WfSimRenew(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs,
+                     const WF_RENEW_REPLY *reply, WF_RENEW_COMMAND *out)
+{
+    WF_SIM_PORT *s = (WF_SIM_PORT *)l;
+    memset(out, 0, sizeof(*out));
+    if (!WfLifeCurrent(l, epoch) || !s->port.scheduler) return WfRenewFailed;
+    WF_RENEW_STATE state;
+    if (!reply) {
+        WF_STREAM_WAKE wake;
+        if (SimFlush(l, epoch, &wake) == WfServiceClosed) return WfRenewFailed;
+        state = WfRenewBegin(&s->port, l, epoch, nowMs);
+    } else {
+        state = WfRenewAccept(&s->port, l, &s->issued, reply, nowMs);
+    }
+    if (state == WfRenewIssue) {
+        if (!WfRenewCommand(&s->port, l, &s->issued)) return WfRenewAbort(l);
+        *out = s->issued;
+    } else if (state != WfRenewBusy) memset(&s->issued, 0, sizeof(s->issued));
+    return (unsigned)state;
 }
 
 int WfSimPoll(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs)

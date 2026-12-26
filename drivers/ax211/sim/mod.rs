@@ -3,6 +3,7 @@
 //! The shared driver queues use invented DMA addresses backed by private RAM.
 mod decoder;
 mod firmware;
+mod scheduler;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,8 @@ struct Port {
     missed: u64,
     rssi: bool,
     submitted: u64,
+    #[cfg(test)]
+    raw_submitted: u64,
     cancelled: u64,
     failed: u64,
     received: u64,
@@ -72,6 +75,8 @@ impl Port {
             missed: 0,
             rssi: true,
             submitted: 0,
+            #[cfg(test)]
+            raw_submitted: 0,
             cancelled: 0,
             failed: 0,
             received: 0,
@@ -152,9 +157,14 @@ impl Link {
         self.sampled_ms = self.started.elapsed().as_millis() as u64;
         for (side, sender) in [LOCAL, PEER].into_iter().enumerate() {
             let port = &mut self.ports[side];
-            if let Err(error) =
-                port.session
-                    .start_with_channel(&sender, port.submitted, &channels[side])
+            let first = port.submitted;
+            // Radio contract tests also send arbitrary bytes that never
+            // entered the driver. They cannot advance its queue on resume.
+            #[cfg(test)]
+            let first = first - port.raw_submitted;
+            if let Err(error) = port
+                .session
+                .start_with_channel(&sender, first, &channels[side])
             {
                 // Both endpoints must boot again, even if the first already
                 // has a configured queue and posted receive pages.
@@ -536,6 +546,10 @@ impl RadioPhy for SimRadio {
             },
         });
         port.submitted = next;
+        #[cfg(test)]
+        if self.raw {
+            port.raw_submitted += 1;
+        }
         link.pump(self.side);
         link.check()
     }

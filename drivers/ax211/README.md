@@ -7,6 +7,12 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+In a Windows test, Windfall kept sending while the simulated card
+[switched to a fresh queue](../../docs/ax211.md#safe-send-queue-renewal)
+three times. It processed 196,640 outgoing packets and kept incoming
+packets in order. If the old queue can't be stopped safely, Windfall
+stops the session. We still need to verify this on a physical card.
+
 The Windows test driver now [handles send results alongside incoming packets](../../docs/ax211.md#send-confirmations-and-incoming-packets).
 When the simulated card confirms a send, Windfall can stop waiting
 even if the app is still reading earlier packets. We tested 65,536

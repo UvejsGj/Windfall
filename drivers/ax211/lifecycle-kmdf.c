@@ -19,7 +19,8 @@ typedef struct {
     WDFDEVICE device;
     WDFINTERRUPT irq;
     WDFWAITLOCK packetLock;
-    WDFWORKITEM packetWork;
+    WDFWORKITEM packetWork, renewWork;
+    BOOLEAN renewPending;
     WDFTIMER packetTimer, lagTimer;
     WF_PACKET_WATCH watch;
     WF_PACKET_WORK pendingWork;
@@ -52,6 +53,7 @@ static EVT_WDF_DEVICE_D0_EXIT Leave;
 static EVT_WDF_DEVICE_SURPRISE_REMOVAL Surprise;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE Release;
 static EVT_WDF_WORKITEM PublishPackets;
+static EVT_WDF_WORKITEM RenewQueue;
 static EVT_WDF_TIMER CheckDeadline;
 static EVT_WDF_TIMER CheckLag;
 static void WakeReceive(WDFDEVICE device);
@@ -107,7 +109,7 @@ static void NoPacketDetach(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 const WF_RADIO_SOURCE *WfLifecycleControl(void)
 {
     static const WF_RADIO_SOURCE source = {NULL, NULL, 0, 0, ControlIssue, ControlPage,
-                                           ControlChannels, NoPacketRadio, NoPacketDetach};
+                                           ControlChannels, NoPacketRadio, NoPacketDetach, NULL};
     return &source;
 }
 
@@ -249,6 +251,10 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source,
     workConfig.AutomaticSerialization = FALSE;
     status = WdfWorkItemCreate(&workConfig, &attributes, &o->packetWork);
     if (!NT_SUCCESS(status)) return status;
+    WDF_WORKITEM_CONFIG_INIT(&workConfig, RenewQueue);
+    workConfig.AutomaticSerialization = FALSE;
+    status = WdfWorkItemCreate(&workConfig, &attributes, &o->renewWork);
+    if (!NT_SUCCESS(status)) return status;
     WDF_TIMER_CONFIG timerConfig;
     WDF_TIMER_CONFIG_INIT(&timerConfig, CheckDeadline);
     timerConfig.AutomaticSerialization = FALSE;
@@ -306,6 +312,7 @@ static void CloseReceive(WF_OWNER *o)
         RxStep(o, WfRxStop);
     }
     o->pressure = o->resumeRx = FALSE;
+    o->renewPending = FALSE;
     o->lag = 0;
 }
 
@@ -329,6 +336,10 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
     // The closed gate prevents enqueue after cancellation. Never flush
     // under the lock needed by a callback already waiting to run.
     if (!allow) {
+        // A provider command can already be outside the packet lock.
+        // Join it before detach or DMA shutdown. Its result has no
+        // rights to reopen the closed gate.
+        WdfWorkItemFlush(o->renewWork);
         // No new calls may pass the gate. Join the provider outside the
         // packet lock before releasing any startup or power resources.
         if (o->attached) {
@@ -361,6 +372,7 @@ static void PacketLeave(WF_OWNER *o)
 }
 
 #include "receive-work.h"
+#include "renew-work.h"
 
 _Use_decl_annotations_
 static VOID CheckDeadline(WDFTIMER timer)
@@ -530,6 +542,15 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
     WF_PACKET_KIND kind = o->source.issue == ControlIssue ?
         WfDataSend(&o->data, l, epoch, NULL, frame, length, channel, ticket, plan, &record) :
         WfLifeTx(l, epoch, frame, length, channel, ticket, plan);
+    if (kind == WfPacketFull && o->receiving && o->source.renew && o->data.duplex &&
+        WfRenewDue(&o->data, &o->life)) {
+        WF_RENEW_STATE state = WfRenewBegin(&o->data, &o->life, epoch, o->watch.sample);
+        if (state == WfRenewFailed) kind = WfPacketClosed;
+        if (state == WfRenewIssue) {
+            o->renewPending = TRUE;
+            WdfWorkItemEnqueue(o->renewWork);
+        }
+    }
     PacketLeave(o);
     return kind;
 }
