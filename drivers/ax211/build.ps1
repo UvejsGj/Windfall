@@ -6,6 +6,7 @@ param(
     [string] $Output = "$PSScriptRoot\bin",
     [switch] $SanitizeHostTests,
     [switch] $ProbeCallbacksOnly,
+    [switch] $MappedHostOnly,
     [switch] $BuildReceiveDriver,
     [switch] $BuildStartupLibrary,
     [switch] $BuildControllerLibrary,
@@ -17,10 +18,11 @@ param(
     [string] $PnvmFixture
 )
 $ErrorActionPreference = 'Stop'
-if ($ProbeCallbacksOnly -and ($BuildReceiveDriver -or $BuildStartupLibrary -or
+if (($ProbeCallbacksOnly -or $MappedHostOnly) -and (($ProbeCallbacksOnly -and $MappedHostOnly) -or
+    $BuildReceiveDriver -or $BuildStartupLibrary -or
     $BuildControllerLibrary -or $BuildPhysicalLibrary -or $BuildLifecycleLibrary -or
     $PrepareProbeSubmission -or $ProbeLinkRoot -or $FirmwareFixture -or $PnvmFixture)) {
-    throw 'ProbeCallbacksOnly cannot be combined with driver, library, package or fixture options.'
+    throw 'Choose one host test target without driver, library, package or fixture options.'
 }
 if ($PnvmFixture -and !$FirmwareFixture) { throw 'Provide the pinned firmware with its calibration fixture.' }
 $wdk = (Resolve-Path $WdkRoot).Path
@@ -41,6 +43,17 @@ $wdkHeaders = @('/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
 $userPaths = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
     "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64")
+
+if ($MappedHostOnly) {
+    # Match the Rust simulator's dynamic CRT. No kernel objects or import libraries.
+    & "$tools\cl.exe" @common /MD /c /DWF_RADIO_HOST_TEST "/external:I$SdkRoot\Include\$SdkVersion\um" `
+        "$PSScriptRoot\renewal-thread.c" "/Fo$bin\mapped-thread.obj"
+    if ($LASTEXITCODE) { throw 'Mapped test thread compilation failed.' }
+    & "$tools\cl.exe" @common @wdkHeaders /MD /c /DWF_RADIO_HOST_TEST /DWF_MAPPED_LAB `
+        /DWDF_EVERYTHING_ALWAYS_AVAILABLE "$PSScriptRoot\mapped-lab.c" "/Fo$bin\mapped-lab.obj"
+    if ($LASTEXITCODE) { throw 'Mapped packet harness compilation failed.' }
+    return
+}
 
 # This target can run independently of every kernel build and has no SYS input.
 function Test-DriverCallbacks([switch] $Sanitize, [switch] $Radio) {

@@ -1,5 +1,5 @@
-// Independent endpoint for the WDK callback harness. Only this console
-// executable publishes scheduler commands. No register access or adapter.
+// Independent endpoint for the WDK callback harness. Only the RAM
+// tests publish scheduler commands. No register access or adapter.
 enum {
     RingLap = 1, RingMixed, RingPressure, RingBacklog, RingSleep, RingOpenDirty,
     RingOpenPublish, RingOpenSlot, RingOpenHeader, RingOpenDuplicate, RingOpenAck,
@@ -15,7 +15,7 @@ enum {
     RingSendLate, RingSendMutated, RingSendGone, RingSendDirtyMap, RingSendLost,
     RingSendMiscount, RingAckMiscount, RingAckMap, RingNoRetry,
     RingStageBusy, RingStageMutation, RingStageExpire, RingStageAdd, RingHiddenReply,
-    RingDataWindow, RingStaleStart, RingAddSaved, RingRemoveSaved, RingEnd, RingRace
+    RingDataWindow, RingStaleStart, RingAddSaved, RingRemoveSaved, RingEnd, RingRace, RingFile
 };
 static unsigned ringCase, ringRace;
 static struct {
@@ -23,6 +23,14 @@ static struct {
     unsigned submitted, stopped, rx, position, notifications, injected;
     UCHAR image[WF_COMMAND_ALLOC];
 } endpoint;
+
+#ifdef WF_MAPPED_LAB
+// Keep a copy before allowing the driver to retire and erase the slot.
+static struct {
+    unsigned length;
+    UCHAR bytes[WF_TX_CAPACITY];
+} fileTx;
+#endif
 
 static UCHAR *RingMemory(void)
 {
@@ -84,6 +92,15 @@ static NTSTATUS TestDataPublish(WDFDEVICE d, unsigned queue, unsigned position, 
     int action = ringCase == RingDataWindow && endpoint.published % 3 == 0;
     int qos = ringCase == RingDataWindow && endpoint.published % 3 == 1;
     unsigned length = action ? 40 : qos ? 2346 : 84;
+#ifdef WF_MAPPED_LAB
+    if (ringCase == RingFile) {
+        length = WfTxGet16(cmd + 4);
+        CHECK(!fileTx.length && length >= 24 && length <= WF_MPDU_MAX);
+        action = cmd[32] == 208;
+        qos = cmd[32] == 136;
+        CHECK(!qos || length >= 26);
+    }
+#endif
     unsigned header = qos ? 26 : 24, padded = qos ? 28 : 24;
     CHECK(WfTxGet16(table + 2 * slot) == length && WfTxGet16(tfd) == 3);
     CHECK(WfTxGet16(tfd + 2) == 20 && HostQword(tfd + 4) == slab->logical + offset);
@@ -91,9 +108,20 @@ static NTSTATUS TestDataPublish(WDFDEVICE d, unsigned queue, unsigned position, 
     CHECK(WfTxGet16(tfd + 22) == length - header &&
           HostQword(tfd + 24) == slab->logical + offset + 32 + padded);
     CHECK(cmd[32] == (action ? 208 : qos ? 136 : 8));
-    if (qos) CHECK(!cmd[58] && !cmd[59] && cmd[2379] == 0x7a);
+    if (qos) CHECK(!cmd[58] && !cmd[59]);
     CHECK(cmd[0] == 0x1c && cmd[2] == (UCHAR)current && cmd[3] == queue);
-    CHECK(!memcmp(cmd + 36, peer, 6) && !memcmp(cmd + 42, sender, 6));
+    CHECK(!memcmp(cmd + 42, sender, 6));
+#ifdef WF_MAPPED_LAB
+    if (ringCase == RingFile) {
+        fileTx.length = 32 + padded + length - header;
+        CHECK(fileTx.length <= sizeof(fileTx.bytes));
+        memcpy(fileTx.bytes, cmd, fileTx.length);
+    } else
+#endif
+    {
+        CHECK(!memcmp(cmd + 36, peer, 6));
+        if (qos) CHECK(cmd[2379] == 0x7a);
+    }
     ++endpoint.notifications;
     if (ringCase == RingSendPending) return STATUS_PENDING;
     if (ringCase == RingSendRefused) return STATUS_UNSUCCESSFUL;
@@ -325,7 +353,8 @@ static void RingHandshake(WF_OWNER *o)
     unsigned slot = before + 4;
     unsigned newId = 1 + (scheduler.queue + 10) % 31u;
     unsigned pos = (0xfff0u + 997u * (endpoint.stopped + 1)) & 65535u;
-    MixTx(epoch, WfPacketFull, endpoint.published);
+    // The file harness already supplied the real frame that triggered renewal.
+    if (ringCase != RingFile) MixTx(epoch, WfPacketFull, endpoint.published);
     CHECK(rig.renewQueued);
     if (ringCase == RingBadPtr) ++o->scheduler.next;
     if (ringCase == RingBadStage) ++mockPort.request;

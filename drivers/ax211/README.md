@@ -7,6 +7,12 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+We [sent files up to 1 GiB through the Windows driver code](../../docs/ax211.md#file-transfers-through-windows-callbacks)
+using a simulated card. Every file came back byte for byte. Windfall
+switched send queues 18 times during the larger test. Both ends ran
+on one PC. This test can't tell us how fast an AX211 will be with
+an iPhone.
+
 The simulated card now [checks outgoing packets](../../docs/ax211.md#mapped-scheduler-commands)
 directly in the driver's buffers. It keeps its own count of packets
 it has finished reading. Before Windfall reuses the buffers, both

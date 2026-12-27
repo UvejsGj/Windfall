@@ -184,7 +184,12 @@ WF_TRANSPORT *WfPhysicalPort(WF_PHYSICAL *p)
 static WF_PNVM profiles;
 #include "radio-transport-tests.h"
 static WF_PNVM_ID previous;
+#ifdef WF_MAPPED_LAB
+// The two fixed identities from sim/mod.rs. No host addresses are used.
+static const unsigned char sender[6] = {2,5,4,3,2,1}, peer[6] = {2,6,7,8,9,1};
+#else
 static const unsigned char sender[6] = {2,1,2,3,4,5}, peer[6] = {2};
+#endif
 
 const WF_RADIO_SOURCE *WfRadioSource(void) { return &source; }
 static WF_KM_START irqStub;
@@ -404,7 +409,7 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
     if (p->receive) DataOutgoing(d, epoch, ticket, &tx);
 }
 
-static void Run(int fault, unsigned cycles)
+static WDFDEVICE PrepareRig(int fault)
 {
     memset(&rig, 0, sizeof(rig));
     rig.fault = fault;
@@ -417,6 +422,20 @@ static void Run(int fault, unsigned cycles)
     WDFDEVICE d = rig.device;
     WDFCMRESLIST list = (WDFCMRESLIST)&rig.resource;
     CHECK(rig.power.EvtDevicePrepareHardware(d, list, list) == STATUS_SUCCESS);
+    return d;
+}
+
+static void ReleaseRig(WDFDEVICE d)
+{
+    WDFCMRESLIST list = (WDFCMRESLIST)&rig.resource;
+    CHECK(rig.power.EvtDeviceReleaseHardware(d, list) == STATUS_SUCCESS);
+    CHECK(!occupied && !rig.locked && !rig.packets && rig.attaches == rig.detaches);
+    for (unsigned i = 0; i < rig.allocations; ++i) free(rig.pool[i]);
+}
+
+static void Run(int fault, unsigned cycles)
+{
+    WDFDEVICE d = PrepareRig(fault);
     WF_OWNER *o = WfOwner(d);
     if (mixCase == MixRestart) o->life.nextTx = 65535;
     for (unsigned i = 0; i < cycles; ++i) {
@@ -460,9 +479,7 @@ static void Run(int fault, unsigned cycles)
         CHECK(!o->packetAccess && !o->life.pending && !rig.packets && rig.stops == i+1);
         CHECK(rig.power.EvtDeviceD0Exit(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
     }
-    CHECK(rig.power.EvtDeviceReleaseHardware(d, list) == STATUS_SUCCESS);
-    CHECK(!occupied && !rig.locked && !rig.packets && rig.attaches == rig.detaches);
-    for (unsigned i = 0; i < rig.allocations; ++i) free(rig.pool[i]);
+    ReleaseRig(d);
 }
 
 static PUCHAR LoadFixture(const wchar_t *path, size_t size)

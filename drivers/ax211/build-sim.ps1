@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RadioSource,
-    [Parameter(Mandatory)][string]$Stage
+    [Parameter(Mandatory)][string]$Stage,
+    [string]$MappedWdkRoot
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The simulator uses Windows local named pipes.' }
@@ -59,10 +60,25 @@ $target = if ($env:CARGO_TARGET_DIR) {
 } else {
     Join-Path $root 'target'
 }
+if ($MappedWdkRoot) {
+    # Never overwrite the portable simulator used by the ordinary suite.
+    $target = Join-Path $target 'mapped-lab'
+    $objects = Join-Path $root 'mapped-objects'
+    & "$PSScriptRoot/build.ps1" -WdkRoot $MappedWdkRoot -Output $objects -MappedHostOnly
+}
 $flags = @('--manifest-path', "$root/Cargo.toml", '--locked', '--offline', '--release',
     '--bin', 'windfall-sim', '--target-dir', $target)
 cargo test @flags
 if ($LASTEXITCODE) { throw 'Simulation tests failed.' }
-cargo build @flags
+if ($MappedWdkRoot) {
+    # Only the dedicated file test gets a single Windows callback endpoint.
+    # The regular test suite uses multiple independent pairs in the same process.
+    Copy-Item -LiteralPath "$PSScriptRoot/sim/mapped-lab.h" -Destination $modules
+    $hostSource = Join-Path $modules 'packet-host.c'
+    [IO.File]::WriteAllText($hostSource, "#define WF_MAPPED_LAB 1`n" + [IO.File]::ReadAllText($hostSource))
+    cargo rustc @flags -p windrop -- -C "link-arg=$objects/mapped-lab.obj" -C "link-arg=$objects/mapped-thread.obj" -C link-arg=bcrypt.lib
+} else {
+    cargo build @flags
+}
 if ($LASTEXITCODE) { throw 'Simulator build failed.' }
 Write-Output "Simulation only. Built $target/release/windfall-sim.exe"

@@ -9,12 +9,14 @@ param(
     [string]$PnvmFixture,
     [ValidateRange(1,50)][int]$Rounds = 10,
     [switch]$Stress,
+    [switch]$MappedTransfers,
     [switch]$Sustained
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
 if ([bool]$FirmwareFixture -ne [bool]$PnvmFixture) { throw 'Provide both fixtures or neither.' }
+if ($MappedTransfers -and !$FirmwareFixture) { throw 'The mapped transfer test needs both pinned fixtures.' }
 $repo = (Get-Item -LiteralPath "$PSScriptRoot/../..").FullName
 $wdk = (Get-Item -LiteralPath $WdkRoot).FullName
 $radio = (Get-Item -LiteralPath $RadioSource).FullName
@@ -44,6 +46,7 @@ $results = [ordered]@{
     fixtures = [bool]$FirmwareFixture
     stress = [bool]$Stress
     sustained = [bool]$Sustained
+    mapped = [ordered]@{}
     rounds = $Rounds
     startedUtc = [DateTime]::UtcNow.ToString('o')
     stages = [ordered]@{}
@@ -82,16 +85,22 @@ function Assert-SoftwareLog([string]$Name, [string]$Pattern, [int]$Expected = 1)
     }
     return $found[0].Matches[0]
 }
-function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expected) {
+function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expected, [switch]$Mapped) {
+    $mode = $Name
+    $program = $sim
+    if ($Mapped) {
+        $Name = "mapped-$Name"
+        $program = $mappedSim
+    }
     Invoke-SoftwareStep $Name {
-        & dotnet $test --ax211 $sim @Flags
+        & dotnet $test --ax211 $program @Flags
         if ($LASTEXITCODE) { throw "Simulator returned $LASTEXITCODE." }
     }
     Invoke-SoftwareStep "$Name-evidence" {
         if ($Expected) {
             $parameters = @{}
             if ($Name -eq 'repeated') { $parameters.Rounds = $Expected }
-            $measurements = @(& "$PSScriptRoot/read-transfer-log.ps1" -Log "$run/$Name.log" -Mode $Name @parameters)
+            $measurements = @(& "$PSScriptRoot/read-transfer-log.ps1" -Log "$run/$Name.log" -Mode $mode @parameters)
             if ($measurements.Count -ne $Expected) { throw "Incomplete $Name run." }
             # Conservative lower bound using only the random member and
             # the maximum frame size. Both endpoints send each pair once.
@@ -101,6 +110,14 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
                 throw 'Sustained transfer must exhaust all queue IDs on both RAM endpoints.'
             }
             $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum
+            if ($Mapped) {
+                $frames = [long][Math]::Ceiling($randomBytes / 2346.0)
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames
+                if ($trace.retired -ne $results.renewals[$Name].local) {
+                    throw 'Local simulator and Windows callback renewal counts disagree.'
+                }
+                $results.mapped[$mode] = $trace
+            }
             $results.transfers[$Name] = $measurements
             $results.counts[$Name] = $Expected
         } elseif ($Name -eq 'rejected-renewal') {
@@ -270,6 +287,29 @@ try {
         Invoke-SimulatedTransfers 'stress' @('--stress') 3
     }
     if ($Sustained) { Invoke-SimulatedTransfers 'sustained' @('--sustained') 5 }
+    if ($MappedTransfers) {
+        $mappedSim = "$run/windfall-mapped.exe"
+        Invoke-SoftwareStep 'mapped-log' {
+            & "$PSScriptRoot/test-mapped-log.ps1" -Output "$run/mapped-samples"
+        }
+        Invoke-SoftwareStep 'mapped-build' {
+            & "$PSScriptRoot/build-sim.ps1" -RadioSource $radio -Stage "$run/mapped-radio" -MappedWdkRoot $wdk
+            Copy-Item -LiteralPath "$target/mapped-lab/release/windfall-sim.exe" -Destination $mappedSim
+            $results.sha256.mapped = (Get-FileHash -LiteralPath $mappedSim).Hash
+            if ($results.sha256.mapped -eq $results.sha256.simulator) { throw 'Missing Windows packet harness.' }
+        }
+        $oldImage = $env:WINDFALL_TEST_UCODE
+        $oldPnvm = $env:WINDFALL_TEST_PNVM
+        try {
+            $env:WINDFALL_TEST_UCODE = $fixtureArgs.FirmwareFixture
+            $env:WINDFALL_TEST_PNVM = $fixtureArgs.PnvmFixture
+            Invoke-SimulatedTransfers 'large' @('--large') 3 -Mapped
+            if ($Stress) { Invoke-SimulatedTransfers 'stress' @('--stress') 3 -Mapped }
+        } finally {
+            $env:WINDFALL_TEST_UCODE = $oldImage
+            $env:WINDFALL_TEST_PNVM = $oldPnvm
+        }
+    }
     $results.status = 'passed'
 } finally {
     Pop-Location

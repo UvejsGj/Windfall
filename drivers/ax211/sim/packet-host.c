@@ -10,6 +10,10 @@
 #include "pnvm-wait.h"
 #include "queue-renew.h"
 
+#ifdef WF_MAPPED_LAB
+#include "mapped-lab.h"
+#endif
+
 _Static_assert(sizeof(WF_PNVM_WAIT) == 40 && offsetof(WF_PNVM_WAIT, request) == 8 &&
                offsetof(WF_PNVM_WAIT, record) == 28, "Check Rust calibration layout");
 
@@ -49,6 +53,9 @@ typedef struct {
     WF_RX rx;
     WF_BLOCK data[1 + WF_DATA_SLABS];
     unsigned next;
+#ifdef WF_MAPPED_LAB
+    int mapped;
+#endif
 } WF_SIM_PORT;
 
 static int SimAllocate(void *ctx, unsigned bytes, WF_BLOCK *b)
@@ -139,8 +146,12 @@ WF_PACKET_ID WfSimBoot(WF_LIFE *l, const unsigned char sender[6], const unsigned
 {
     if (!WfLifeEnter(l) || !WfLifeIdentify(l) || !SimChannelMatches(channel)) return 0;
     WF_PACKET_ID epoch = WfLifeOpenPackets(l, sender, peer, 6, 20, plan);
-    return epoch && WfLifeBindStation(l, epoch, station, WF_STATION_V1_BYTES, plan) &&
-           SimOpen((WF_SIM_PORT *)l, epoch, plan) ? epoch : 0;
+    if (!epoch || !WfLifeBindStation(l, epoch, station, WF_STATION_V1_BYTES, plan) ||
+        !SimOpen((WF_SIM_PORT *)l, epoch, plan)) return 0;
+#ifdef WF_MAPPED_LAB
+    ((WF_SIM_PORT *)l)->mapped = WfLabOpen(sender, peer, station);
+#endif
+    return epoch;
 }
 
 // A refresh can leave the current session alone or withdraw it. There is
@@ -202,7 +213,11 @@ unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
     WF_RX_CD *cd = (WF_RX_CD *)s->rx.cpu[WfCompletions] + index;
     if (td->id != index + 1u || td->address != WfDmaAddress(WfSlab0 + slot / 16u) +
         (slot % 16u) * WF_RX_PAGE) return WfStreamClosed;
-    memcpy(s->rx.cpu[WfSlab0 + slot / 16u] + (slot % 16u) * WF_RX_PAGE, wire, bytes);
+    unsigned char *page = s->rx.cpu[WfSlab0 + slot / 16u] + (slot % 16u) * WF_RX_PAGE;
+    memcpy(page, wire, bytes);
+#ifdef WF_MAPPED_LAB
+    if (s->mapped && kind == WfRecordRx) WfLabReceive(origin->rxTicket, page, bytes);
+#endif
     cd->id = td->id;
     *(unsigned short *)s->rx.cpu[WfHeads] = (unsigned short)((index + 1u) % WF_RX_SLOTS);
     WF_STREAM_RESULT result = WfDataReceive(p, l, &checked, 1, 1);
@@ -276,6 +291,13 @@ int WfSimReplyExpired(const WF_LIFE *l, WF_PACKET_ID epoch)
 
 void WfSimStop(WF_LIFE *l)
 {
+#ifdef WF_MAPPED_LAB
+    WF_SIM_PORT *s = (WF_SIM_PORT *)l;
+    if (s->mapped) {
+        WfLabClose();
+        s->mapped = 0;
+    }
+#endif
     if (!l->session) return;
     WfLifeStop(l);
     WfLifeExit(l, 1);
@@ -301,8 +323,14 @@ unsigned WfSimPrepareTx(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs, cons
                         size_t length, unsigned channel, WF_PACKET_ID *issued,
                         WF_TX_PLAN *out, WF_TX_RECORD *record)
 {
-    return (unsigned)WfDataSend(&((WF_SIM_PORT *)l)->port, l, epoch, &nowMs,
-                                frame, length, channel, issued, out, record);
+    WF_SIM_PORT *s = (WF_SIM_PORT *)l;
+    WF_PACKET_KIND result = WfDataSend(&s->port, l, epoch, &nowMs,
+                                       frame, length, channel, issued, out, record);
+#ifdef WF_MAPPED_LAB
+    if (s->mapped && (result == WfPacketData || result == WfPacketAction))
+        WfLabSend(*issued, frame, length, out->bytes, sizeof(out->bytes));
+#endif
+    return (unsigned)result;
 }
 
 _Static_assert(sizeof(WF_DELIVERY) == 2384 && offsetof(WF_DELIVERY, resolved) == 8 &&
