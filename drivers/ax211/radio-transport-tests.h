@@ -9,7 +9,8 @@ enum {
     PortRepeatInit, PortBadAck, PortShortInfo, PortDenied, PortNoReply,
     PortLate, PortClockBack, PortFatal, PortRemoved, PortBadMapping,
     PortNoMac, PortWriteFailed, PortChangedTag, PortRegression, PortBadAlive,
-    PortStalePnvm, PortExtraReply, PortZeroTag, PortHighTag, PortEnd
+    PortStalePnvm, PortExtraReply, PortZeroTag, PortHighTag, PortMccChanged,
+    PortNoRegion, PortNoSource, PortLegacyIr, PortEnd
 };
 
 static struct {
@@ -141,10 +142,15 @@ static void CardCommand(unsigned slot)
         if (card.fault == PortRepeatInit) CardRecord(r + 128, 0, 4, 0, 0, 128);
     } else if (slot == 2) {
         r[16] = r[20] = r[24] = r[28] = 1;
-        r[32] = 110; r[56] = 9; r[57] = 1;
+        r[32] = 110; r[56] = 11; r[57] = 1;
+        if (card.fault == PortLegacyIr) r[56] = 9;
         if (card.fault == PortShortInfo) WfStore32(r, 468);
     } else {
+        r[12] = 'S'; r[13] = 'U'; r[20] = 5;
         r[24] = 110; r[48] = 9; r[49] = 1;
+        if (card.fault == PortMccChanged) CardRecord(r + 512, 4, 0xc9, 0, 0, 128);
+        if (card.fault == PortNoRegion) r[12] = r[13] = '0';
+        if (card.fault == PortNoSource) r[20] = 8;
         if (card.fault == PortDenied) r[48] = 0;
         if (card.fault == PortExtraReply) memcpy(CardPage(4), r, 468);
     }

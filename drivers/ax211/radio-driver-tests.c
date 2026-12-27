@@ -312,7 +312,8 @@ static NTSTATUS Channels(WDFDEVICE d, WF_PNVM_ID request, ULONGLONG deadline, WF
     c->mccBytes = sizeof(c->mcc);
     c->nvm[8] = c->nvm[12] = c->nvm[16] = c->nvm[20] = 1;
     c->nvm[24] = c->mcc[16] = 110;
-    c->nvm[48] = c->mcc[40] = 9;
+    c->mcc[4] = 'S'; c->mcc[5] = 'U'; c->mcc[12] = 5;
+    c->nvm[48] = 11; c->mcc[40] = 9;
     c->nvm[49] = c->mcc[41] = 1;
     if (rig.fault == BadChannel) c->nvm[48] = 0;
     if (rig.fault == LostChannel) rig.power.EvtDeviceSurpriseRemoval(d);

@@ -98,8 +98,11 @@ impl ChannelFixture {
             nvm[offset] = 1;
         }
         nvm[24] = 6;
+        // Synthetic reply only. Never passed to a device or used to select a country.
+        mcc[4..6].copy_from_slice(b"SU");
+        mcc[12] = 5;
         mcc[16] = 6;
-        nvm[48..52].copy_from_slice(&265u32.to_le_bytes());
+        nvm[48..52].copy_from_slice(&267u32.to_le_bytes());
         mcc[40..44].copy_from_slice(&265u32.to_le_bytes());
         Self { nvm, mcc }
     }

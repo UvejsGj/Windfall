@@ -287,6 +287,7 @@ static inline int WfPortResponses(WF_TRANSPORT *t, unsigned slot, WF_RADIO_CHANN
             offset = WfStreamAlign(offset + n);
             if (r[4] == 0xfe && r[5] == 12) return 0;
             if (r[7] & 0x80u) {
+                if (WfInvalidatesRadio(r)) return 0;
                 if (r[4] == 4 && !r[5]) {
                     if (slot != 1 || init || n != WF_FW_PREFIX) return 0;
                     init = 1;

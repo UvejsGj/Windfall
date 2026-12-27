@@ -4,16 +4,16 @@
 
 static int QueueTests(void)
 {
-    unsigned char versions[20] = {8,1,4,0, 23,5,3,2, 28,1,10,7, 193,0,99,5};
+    unsigned char versions[24] = {8,1,4,0, 23,5,3,2, 28,1,10,7, 193,0,99,5, 30,1,2,1};
     CHECK(WfPacketVersions(versions, sizeof(versions)));
-    for (size_t i = 0; i < 16; ++i) {
+    for (size_t i = 0; i < 20; ++i) {
         CHECK(!WfPacketVersions(versions, i));
         versions[i] ^= 1;
         CHECK(!WfPacketVersions(versions, sizeof(versions)));
         versions[i] ^= 1;
-        memcpy(versions + 16, versions + (i & 12), 4);
+        memcpy(versions + 20, versions + (i & ~3u), 4);
         CHECK(!WfPacketVersions(versions, sizeof(versions)));
-        memset(versions + 16, 0, 4);
+        memset(versions + 20, 0, 4);
     }
 
     static const WF_LIFE_OPS ops = {LifeLost, LifeBind, LifeStart, LifeIdentify,

@@ -15,6 +15,7 @@
 #include "startup-host.h"
 #include "channel.h"
 #include "packet.h"
+#include "retirement.h"
 #include "pnvm-status.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
@@ -36,6 +37,54 @@ static DWORD ReadReply(const WCHAR *path, BYTE *out, DWORD capacity)
     return ok ? read : 0;
 }
 
+static int TraceCount(const WCHAR *s, unsigned *value)
+{
+    if (!*s || (*s == L'0' && s[1])) return 0;
+    unsigned n = 0;
+    for (; *s; ++s) {
+        if (*s < L'0' || *s > L'9') return 0;
+        n = n * 10u + (unsigned)(*s - L'0');
+        if (n > 65536) return 0;
+    }
+    *value = n;
+    return 1;
+}
+
+static int InspectRetirement(WCHAR **args)
+{
+    unsigned issued, confirmed;
+    BYTE data[WfSavedCount][WfFlushReply];
+    WF_SAVED_RECORD records[WfSavedCount];
+    WF_QUEUE_OBSERVATION observation;
+    puts("Offline records only. DMA retirement unverified. Never reuse buffers based on this result.");
+    if (!TraceCount(args[0], &issued) || !TraceCount(args[1], &confirmed) || confirmed > issued) {
+        puts("Expected full per-queue counts with 0 <= confirmed <= issued <= 65536.");
+        return 5;
+    }
+    for (unsigned i = 0; i < WfSavedCount; ++i) {
+        records[i].data = data[i];
+        records[i].bytes = ReadReply(args[i + 2], data[i], sizeof(data[i]));
+    }
+    WF_TRACE_RESULT result = WfInspectRetirement(records, issued, confirmed, &observation);
+    if (result != WfTraceParsed) {
+        if (result == WfTraceAdd) puts("Missing, unsupported or mismatched queue allocation.");
+        if (result == WfTraceFlush) puts("Missing, unsupported or mismatched flush records.");
+        if (result == WfTraceRemove) puts("Missing, unsupported or mismatched queue removal.");
+        return 5;
+    }
+    printf("Submitted %u, confirmed %u. Initial %u, expected %u, before flush %u, after flush %u.\n",
+           issued, confirmed, observation.initial, observation.expected, observation.before, observation.after);
+    unsigned warnings = observation.warnings;
+    if (warnings & WfTraceEmpty) puts("No submissions to verify.");
+    if (warnings & WfTracePending) puts("Some sends are unconfirmed.");
+    if (warnings & WfTraceMoved) puts("The flush advanced the read pointer. Frames may have been discarded.");
+    if (warnings & WfTracePosition) puts("The final pointer disagrees with the submission count.");
+    if (warnings & WfTraceRemoveBody) puts("REMOVE has a payload. This differs from the header-only simulation.");
+    else puts("REMOVE has a header only. This does not establish a DMA fence.");
+    if (!warnings) puts("Queue records agree. Capture origin and timing remain unverified.");
+    return warnings ? 6 : 0;
+}
+
 static int InspectChannel(const WCHAR *nvPath, const WCHAR *mccPath)
 {
     BYTE nvm[WF_NVM_V4_BYTES], mcc[WF_MCC_MAX_BYTES];
@@ -55,7 +104,12 @@ static int InspectChannel(const WCHAR *nvPath, const WCHAR *mccPath)
     if (warnings & WfNoValid) puts("Channel validity missing.");
     if (warnings & WfNoActive) puts("Active channel flag missing.");
     if (warnings & WfNoWidth) puts("20 MHz flag missing.");
-    if (warnings & WfRestrictions) puts("Radar or indoor restrictions present.");
+    if (warnings & WfRestrictions) puts("Radar, indoor, concurrency or spreading conditions need review.");
+    if (warnings & WfNoRegion) puts("No specific regional code in the reply.");
+    if (warnings & WfNoOrigin) puts("Regional source is missing, a query or inconclusive.");
+    if (warnings & WfLegacyNoIr) puts("Legacy NVM check flags no initiation of radiation. Review the current rules.");
+    if (warnings & WfUnknownFlags) puts("Unrecognized high channel bits.");
+    if (r.status == 1) puts("Profile unchanged. The previous profile and its freshness are unverified.");
     puts("Unauthenticated snapshots only. Physical transmission remains disabled.");
     return warnings ? 6 : 0;
 }
@@ -146,6 +200,9 @@ static int InspectPair(const WCHAR *ucode, const WCHAR *pnvm,
     printf("Firmware startup notification: ALIVE v%u.\n", image.aliveVersion);
     puts("Firmware advertises the reset handshake. No reset issued.");
     puts("Offline packet formats match the simulator. No radio commands sent.");
+    puts("SCD queue v3/reply v2 and TX flush v2/reply v1. No DMA retirement observed.");
+    printf("LAR %u, Wi-Fi MCC API %u, multi-MCC %u, 11ax MCC %u. Metadata only.\n",
+           image.lar, image.wifiMcc, image.multiMcc, image.mcc11ax);
     printf("MAC v%u and link v%u. Station version unlisted. Physical setup disabled.\n",
            image.radio.mac, image.radio.link);
     printf("NVM reply v%u and MCC reply v%u. No live channel permissions checked.\n",
@@ -330,6 +387,8 @@ static int CheckPresent(BOOL query, BOOL package, BOOL receive)
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 4 + WfSavedCount && !wcscmp(argv[1], L"--inspect-retirement"))
+        return InspectRetirement(argv + 2);
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-channel"))
         return InspectChannel(argv[2], argv[3]);
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-pair"))
@@ -347,6 +406,7 @@ int wmain(int argc, wchar_t **argv)
         puts("       WindfallAx211Check --inspect-identity <ucode file> <pnvm file> <report> <ALIVE>");
         puts("       WindfallAx211Check --inspect-calibration <ucode file> <pnvm file> <report> <ALIVE> <completion>");
         puts("       WindfallAx211Check --inspect-channel <NVM v4 body> <MCC v6 body>");
+        puts("       WindfallAx211Check --inspect-retirement <issued> <confirmed> <add> <allocated> <flush> <flushed> <remove> <removed>");
         return 1;
     }
     int result = CheckPresent(query, package, receive);

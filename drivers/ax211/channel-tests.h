@@ -5,12 +5,19 @@ static int ChannelTests(void)
 {
     WF_IMAGE image = {0};
     image.api = 89;
-    image.packetVersions = image.mcc11ax = 1;
+    image.packetVersions = image.mcc11ax = image.lar = image.wifiMcc = 1;
     unsigned char commands[28] = {
         8,3,2,0, 9,3,2,0, 2,12,1,4, 0xc8,1,1,6, 0xfe,12,99,1, 10,3,1,0
     };
     CHECK(WfRadioVersions(commands, 16, &image.radio) && !WfRadioFixture(&image));
     CHECK(WfRadioVersions(commands, 20, &image.radio) && WfRadioFixture(&image));
+    image.wifiMcc = 0;
+    CHECK(!WfRadioFixture(&image));
+    image.multiMcc = 1;
+    CHECK(WfRadioFixture(&image));
+    image.lar = 0;
+    CHECK(!WfRadioFixture(&image));
+    image.lar = 1;
     CHECK(WfRadioVersions(commands, 24, &image.radio) && !WfRadioFixture(&image));
     CHECK(image.radio.station == 1);
     for (unsigned i = 0; i < 6; ++i) {
@@ -29,10 +36,30 @@ static int ChannelTests(void)
     WF_CHANNEL_REPORT r;
     nvm[8] = nvm[12] = nvm[16] = nvm[20] = 1;
     nvm[24] = mcc[16] = 110;
-    nvm[48] = mcc[40] = 9;
+    mcc[4] = 'S'; mcc[5] = 'U'; mcc[12] = 5;
+    nvm[48] = 11; mcc[40] = 9;
     nvm[49] = mcc[41] = 1;
     CHECK(WfInspectChannel6(nvm, 468, mcc, 460, &r) && !WfChannelWarnings(&r));
-    CHECK(r.nvmFlags == 265 && r.mccFlags == 265 && r.nvmCount == 110 && r.mccCount == 110);
+    CHECK(r.nvmFlags == 267 && r.mccFlags == 265 && r.nvmCount == 110 && r.mccCount == 110);
+    CHECK(r.region == 0x5553 && r.source == 5);
+    for (unsigned i = 0; i < 256; ++i) {
+        r.source = i;
+        CHECK(WfChannelWarnings(&r) == ((i >= 1 && i <= 5) || i == 9 ? 0u : WfNoOrigin));
+    }
+    r.source = 5;
+    for (unsigned i = 0; i < 256; ++i) {
+        r.status = i;
+        CHECK(WfChannelWarnings(&r) == (i < 2 ? 0u : WfNoProfile));
+    }
+    r.status = 0;
+    unsigned specific = 0;
+    for (unsigned i = 0; i < 65536; ++i) {
+        r.region = i;
+        if (!WfChannelWarnings(&r)) ++specific;
+    }
+    CHECK(specific == 26 * 26 - 2); // letters only, excluding XX and ZZ
+    CHECK(!WfRegionLetters(0) && !WfRegionLetters(0x3030) && !WfRegionLetters(0x5a5a));
+    CHECK(!WfRegionLetters(0x5858) && !WfRegionLetters(0x5573) && !WfRegionLetters(0x0053));
     for (unsigned i = 0; i < 468; ++i)
         CHECK(!WfInspectChannel6(nvm, i, mcc, 460, &r) && !r.nvmCount);
     for (unsigned i = 0; i < 460; ++i)
@@ -52,9 +79,13 @@ static int ChannelTests(void)
         flags[0] = 0x30;
         flags[1] = 0;
         CHECK(WfInspectChannel6(nvm, 468, mcc, 44, &r));
-        CHECK(WfChannelWarnings(&r) == (WfNoValid | WfNoActive | WfNoWidth | WfRestrictions));
-        flags[0] = 9;
+        CHECK(WfChannelWarnings(&r) == (WfNoValid | WfNoActive | WfNoWidth | WfRestrictions |
+                                       (i ? 0u : WfLegacyNoIr)));
+        flags[0] = i ? 9 : 11;
         flags[1] = 1;
+        flags[2] = 1;
+        CHECK(WfInspectChannel6(nvm, 468, mcc, 44, &r) && WfChannelWarnings(&r) == WfUnknownFlags);
+        flags[2] = 0;
     }
     nvm[8] = nvm[16] = 0;
     mcc[0] = 2;

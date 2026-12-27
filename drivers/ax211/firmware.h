@@ -62,12 +62,13 @@ typedef struct {
     WF_LAYOUT layout;
     unsigned packetVersions;
     WF_RADIO_VERSIONS radio;
-    unsigned mcc11ax;
+    unsigned mcc11ax, lar, wifiMcc, multiMcc;
 } WF_IMAGE;
 
 static inline int WfRadioFixture(const WF_IMAGE *image)
 {
     return image && image->api == WF_FW_API && image->packetVersions && image->mcc11ax &&
+           image->lar && (image->wifiMcc || image->multiMcc) &&
            image->radio.mac == 2 && image->radio.link == 2 && !image->radio.station &&
            image->radio.nvm == 4 && image->radio.mcc == 6 && image->radio.pnvm == 1;
 }
@@ -76,23 +77,24 @@ static inline int WfRadioFixture(const WF_IMAGE *image)
 // identity/ALIVE image alone does not establish these command formats.
 static inline int WfPacketVersions(const unsigned char *p, size_t n)
 {
-    static const unsigned char versions[4][4] = {
+    static const unsigned char versions[][4] = {
         {0x08, 1, 4, 0},   // PHY_CONTEXT
         {0x17, 5, 3, 2},   // SCD_QUEUE_CONFIG
         {0x1c, 1, 10, 7},  // TX
+        {0x1e, 1, 2, 1},   // TXPATH_FLUSH, offline reply inspection only
         {0xc1, 0, 99, 5}   // RX_MPDU
     };
     unsigned seen = 0;
     if (!p || !n || n % 4) return 0;
     for (; n; n -= 4, p += 4) {
-        for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned i = 0; i < sizeof(versions) / sizeof(versions[0]); ++i) {
             const unsigned char *v = versions[i];
             if (p[0] != v[0] || p[1] != v[1]) continue;
             if ((seen & (1u << i)) || p[2] != v[2] || p[3] != v[3]) return 0;
             seen |= 1u << i;
         }
     }
-    return seen == 15;
+    return seen == (1u << (sizeof(versions) / sizeof(versions[0]))) - 1u;
 }
 
 static inline int WfNextRecord(WF_CURSOR *cursor, WF_TLV *record)
@@ -121,13 +123,27 @@ static inline int WfParseImage(const unsigned char *bytes, size_t length, WF_IMA
     WF_GROUP group = WfLmac;
     unsigned resetWord = 0;
     unsigned mccWord = 0;
+    unsigned firstApi = 0, firstCaps = 0;
     WF_TLV r;
     while (cursor.left) {
         if (!WfNextRecord(&cursor, &r)) return 0;
         switch (r.type) {
-        case 30: // ENABLED_CAPABILITIES, bits 32 and 57 in word 1
+        case 29: // API_CHANGES_SET, Wi-Fi MCC update API bit 9
             if (r.length != 8) return 0;
-            if (WfDword(r.data) == 1) {
+            if (WfDword(r.data) == 0) {
+                if (firstApi) return 0;
+                firstApi = 1;
+                info.wifiMcc = (WfDword(r.data + 4) >> 9) & 1u;
+            }
+            break;
+        case 30: // ENABLED_CAPABILITIES
+            if (r.length != 8) return 0;
+            if (WfDword(r.data) == 0) {
+                if (firstCaps) return 0;
+                firstCaps = 1;
+                info.lar = (WfDword(r.data + 4) >> 1) & 1u;
+                info.multiMcc = (WfDword(r.data + 4) >> 29) & 1u;
+            } else if (WfDword(r.data) == 1) {
                 if (resetWord) return 0;
                 resetWord = 1;
                 info.fragmentedPnvm = WfDword(r.data + 4) & 1u;

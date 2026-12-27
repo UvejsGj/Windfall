@@ -390,7 +390,7 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
             break;
         }
         unsigned n = 4u + (word & 0x3fffu);
-        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) ||
+        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) || WfInvalidatesRadio(r) ||
             (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[4] == 0xfe && r[5] == 12) ||
             *count == WF_PAGE_RECORDS) return WfStreamClosed;
         if (r[4] == 0x17 && r[5] == 5) {
@@ -445,6 +445,22 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
     return WfStreamQueued;
 }
 
+// Only inspect pages whose completion still names a granted posting.
+static inline unsigned WfDataRxTag(const WF_PACKET_PORT *p, WF_PACKET_ID index)
+{
+    if (index < p->taken || index >= p->observed) return 0;
+    const volatile WF_RX_CD *cd = (const volatile WF_RX_CD *)p->rx->cpu[WfCompletions] +
+                                  (index % WF_RX_SLOTS);
+    unsigned tag = cd->id;
+    if (!tag || tag > WF_RX_SLOTS || cd->flags) return 0;
+    unsigned slot = (tag - 1u) % WF_RX_SEED;
+    WF_PACKET_ID grant = p->automatic ? p->published : (p->posted & ~7ULL);
+    if (p->tag[slot] != tag || p->posting[slot] >= grant) return 0;
+    const WF_RX_TD *td = (const WF_RX_TD *)p->rx->cpu[WfTransfers];
+    WF_RX_TD expected = WfDataTd(p->rx, slot, tag);
+    return memcmp(td + (p->posting[slot] % WF_RX_SLOTS), &expected, sizeof(expected)) ? 0 : tag;
+}
+
 // Manual mode accepts the exact count supplied by the trusted producer.
 // Ownership information is captured separately from wire bytes. Do not
 // assign the current TX generation to a delayed or ambiguous reply.
@@ -457,16 +473,9 @@ static inline WF_STREAM_RESULT WfDataReceive(WF_PACKET_PORT *p, WF_LIFE *l,
         return WfStreamClosed;
     if (p->posted == ~0ULL || !WfDataHead(p)) goto fail;
     if (p->observed == p->taken) return WfStreamEmpty;
-    const volatile WF_RX_CD *cd = (const volatile WF_RX_CD *)p->rx->cpu[WfCompletions] +
-                                  (p->taken % WF_RX_SLOTS);
-    unsigned tag = cd->id;
-    if (!tag || tag > WF_RX_SLOTS || cd->flags) goto fail;
+    unsigned tag = WfDataRxTag(p, p->taken);
+    if (!tag) goto fail;
     unsigned slot = (tag - 1u) % WF_RX_SEED;
-    WF_PACKET_ID grant = p->automatic ? p->published : (p->posted & ~7ULL);
-    if (p->tag[slot] != tag || p->posting[slot] >= grant) goto fail;
-    const WF_RX_TD *td = (const WF_RX_TD *)p->rx->cpu[WfTransfers];
-    WF_RX_TD expected = WfDataTd(p->rx, slot, tag);
-    if (memcmp(td + (p->posting[slot] % WF_RX_SLOTS), &expected, sizeof(expected))) goto fail;
     p->fence(p->ctx);
     if (p->held) {
         if ((origin && p->held != records) || p->heldTag != tag ||
@@ -477,7 +486,7 @@ static inline WF_STREAM_RESULT WfDataReceive(WF_PACKET_PORT *p, WF_LIFE *l,
         memcpy(p->copy, WfDataRxBytes(p->rx, slot), sizeof(p->copy));
     }
     p->fence(p->ctx);
-    if (cd->id != tag || cd->flags || !WfDataHead(p)) goto fail;
+    if (WfDataRxTag(p, p->taken) != tag || !WfDataHead(p)) goto fail;
     unsigned bytes = 0;
     WF_STREAM_RESULT result;
     if (p->automatic) {
@@ -498,7 +507,7 @@ static inline WF_STREAM_RESULT WfDataReceive(WF_PACKET_PORT *p, WF_LIFE *l,
         if (offset + WF_FW_PREFIX > WF_RX_PAGE || origin[i].epoch != p->epoch) goto fail;
         const unsigned char *r = p->copy + offset;
         unsigned n = 4u + (WfDword(r) & 0x3fffu);
-        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) ||
+        if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) || WfInvalidatesRadio(r) ||
             (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[4] == 0xfe && r[5] == 12))
             goto fail;
         if (WfStreamClass(r) == WfRecordTx) {

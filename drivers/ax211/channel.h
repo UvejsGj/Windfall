@@ -11,7 +11,7 @@
 
 typedef struct {
     unsigned nvmCount, mccCount, nvmFlags, mccFlags;
-    unsigned status, lar, band, txChains, rxChains;
+    unsigned status, lar, band, txChains, rxChains, region, source;
 } WF_CHANNEL_REPORT;
 
 // API 89 fixture: NVM_GET_INFO v4 and the pre-v8 11ax MCC layout.
@@ -38,6 +38,8 @@ static inline int WfInspectChannel6(const unsigned char *nvm, size_t nvmBytes,
     out->nvmFlags = WfDword(nvm + 28 + 5 * 4);
     out->mccFlags = WfDword(mcc + WF_MCC_HEADER + 5 * 4);
     out->status = WfDword(mcc);
+    out->region = (unsigned)mcc[4] | ((unsigned)mcc[5] << 8);
+    out->source = mcc[12];
     return 1;
 }
 
@@ -45,8 +47,18 @@ static inline int WfInspectChannel6(const unsigned char *nvm, size_t nvmBytes,
 // requirements, source freshness and hardware identity entirely unverified.
 enum {
     WfNoBand = 1, WfNoChains = 2, WfNoProfile = 4, WfNoValid = 8,
-    WfNoActive = 16, WfNoWidth = 32, WfRestrictions = 64
+    WfNoActive = 16, WfNoWidth = 32, WfRestrictions = 64,
+    WfNoRegion = 128, WfNoOrigin = 256, WfLegacyNoIr = 512, WfUnknownFlags = 1024
 };
+// A saved body cannot establish a current location. Treat query tokens,
+// world/default and test sources as inconclusive, even with active flags.
+static inline int WfRegionLetters(unsigned region)
+{
+    unsigned a = region >> 8, b = region & 255u;
+    return a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z' &&
+           region != 0x5a5a && region != 0x5858;
+}
+
 static inline unsigned WfChannelWarnings(const WF_CHANNEL_REPORT *r)
 {
     unsigned flags = r->nvmFlags & r->mccFlags;
@@ -54,9 +66,15 @@ static inline unsigned WfChannelWarnings(const WF_CHANNEL_REPORT *r)
     if (!r->band) warnings |= WfNoBand;
     if (!r->txChains || !r->rxChains) warnings |= WfNoChains;
     if (r->status > 1 || r->lar != 1) warnings |= WfNoProfile;
+    if (!WfRegionLetters(r->region)) warnings |= WfNoRegion;
+    if (!((r->source >= 1 && r->source <= 5) || r->source == 9)) warnings |= WfNoOrigin;
     if (!(flags & 1)) warnings |= WfNoValid;
     if (!(flags & 8)) warnings |= WfNoActive;
     if (!(flags & 256)) warnings |= WfNoWidth;
-    if ((r->nvmFlags | r->mccFlags) & 0x30u) warnings |= WfRestrictions;
+    // Conservative diagnostic. The legacy NVM parser sets NO_IR without
+    // bit 1. LAR has separate rules, so its presence never grants IR.
+    if (!(r->nvmFlags & 2)) warnings |= WfLegacyNoIr;
+    if ((r->nvmFlags | r->mccFlags) & 0xf0u) warnings |= WfRestrictions;
+    if ((r->nvmFlags | r->mccFlags) & 0xffff0000u) warnings |= WfUnknownFlags;
     return warnings;
 }

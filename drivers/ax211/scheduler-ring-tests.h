@@ -15,7 +15,9 @@ enum {
     RingSendLate, RingSendMutated, RingSendGone, RingSendDirtyMap, RingSendLost,
     RingSendMiscount, RingAckMiscount, RingAckMap, RingNoRetry,
     RingStageBusy, RingStageMutation, RingStageExpire, RingStageAdd, RingHiddenReply,
-    RingDataWindow, RingStaleStart, RingAddSaved, RingRemoveSaved, RingEnd, RingRace, RingFile
+    RingDataWindow, RingStaleStart, RingAddSaved, RingRemoveSaved, RingRemoveMcc,
+    RingAddMcc, RingTxMcc, RingStageMcc, RingStageFlush, RingStageTag, RingStagePacket,
+    RingEnd, RingRace, RingFile
 };
 static unsigned ringCase, ringRace;
 static struct {
@@ -256,10 +258,16 @@ static void RingInjectWhileStaging(void *ctx)
 {
     CardFence(ctx);
     if (endpoint.injected) return;
-    if (ringCase == RingHiddenReply) {
+    if (ringCase == RingHiddenReply || (ringCase >= RingStageMcc && ringCase <= RingStagePacket)) {
         if (!WfOwner(rig.device)->life.pending || ++mixFences != 3) return;
         endpoint.injected = 1;
-        MixPage(0, 1);
+        if (ringCase == RingHiddenReply) MixPage(0, 1);
+        else {
+            InjectRx(0);
+            if (ringCase == RingStageMcc) CardRecord(InjectRx(1) + 192, 4, 0xc9, 0, 0, 128);
+            if (ringCase == RingStageFlush) CardRecord(RingBlank(), 132, 0x1e, 1, 0, 128);
+            if (ringCase == RingStageTag) CardCd()[(*CardHead() + WF_RX_SLOTS - 1) % WF_RX_SLOTS].id = 0;
+        }
     } else {
         unsigned slot = ringCase == RingStageAdd ? 6 : 5;
         if (!RingMemory()[slot * 256u]) return;
@@ -409,7 +417,13 @@ static void RingHandshake(WF_OWNER *o)
     if (ringCase == RingRemoveFlags) p[7] = 128;
     if (ringCase == RingRemoveSuffix) p[4095] = 1;
     if (ringCase == RingRemoveChanged) RingMemory()[slot * 256 + 70] = 1;
+    if (ringCase == RingRemoveMcc) CardRecord(p + 64, 4, 0xc9, 0, 0, 128);
     MixService();
+    if (ringCase == RingRemoveMcc) {
+        CHECK(!rig.renewQueued && !o->data.control.ready && !endpoint.stopped);
+        RingClosed(o);
+        return;
+    }
     if (ringCase == RingPressure || ringCase == RingHeldChanged) {
         CHECK(o->pressure && !rig.renewQueued && !o->data.control.ready);
         if (ringCase == RingHeldChanged) --p[6];
@@ -481,7 +495,13 @@ static void RingHandshake(WF_OWNER *o)
     if (ringCase == RingAddShort) p[0] = 4;
     if (ringCase == RingAddFlags) p[3] = 128;
     if (ringCase == RingAddSlot) --p[6];
+    if (ringCase == RingAddMcc) CardRecord(p + 64, 4, 0xc9, 0, 0, 128);
     MixService();
+    if (ringCase == RingAddMcc) {
+        CHECK(!rig.renewQueued && !o->data.control.ready && endpoint.stopped == 1);
+        RingClosed(o);
+        return;
+    }
     if (ringCase == RingAddLate) rig.time = endpoint.expires;
     if (ringCase == RingAddSaved) ++o->data.control.reply[6];
     if (ringCase == RingAddChanged) RingMemory()[32768 + 2560 + 2 * 24 + 8] ^= 1;
@@ -570,6 +590,33 @@ static void RingTest(WDFDEVICE d, int bound)
 {
     if (!RingOpenResult(d, bound)) return;
     WF_OWNER *o = WfOwner(d);
+    if (ringCase == RingTxMcc) {
+        MixTx(endpoint.epoch, WfPacketData, 0);
+        CardRecord(MixPage(0, 1) + 64, 4, 0xc9, 0, 0, 128);
+        MixService();
+        CHECK(!o->scheduler.confirmed && !o->life.pending && !o->life.stream->count);
+        RingClosed(o);
+        return;
+    }
+    if (ringCase >= RingStageMcc && ringCase <= RingStagePacket) {
+        mixFences = 0;
+        o->data.fence = RingInjectWhileStaging;
+        MixTx(endpoint.epoch, ringCase == RingStagePacket ? WfPacketData : WfPacketClosed, 0);
+        o->data.fence = CardFence;
+        CHECK(endpoint.injected && !o->scheduler.confirmed);
+        if (ringCase == RingStagePacket) {
+            CHECK(endpoint.notifications == 1 && endpoint.published == 1);
+            MixPage(0, 1);
+            ++endpoint.consumed;
+            MixService();
+            RuntimePacket(endpoint.epoch, 0);
+            MixResult(endpoint.epoch, WfStreamSent, 0);
+        } else {
+            CHECK(!endpoint.notifications && !endpoint.published);
+            RingClosed(o);
+        }
+        return;
+    }
     if (ringCase >= RingSendPending && ringCase <= RingNoRetry) {
         RingDataFault(o);
         return;

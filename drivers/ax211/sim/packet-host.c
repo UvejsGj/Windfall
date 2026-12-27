@@ -133,8 +133,8 @@ _Static_assert(sizeof(WF_SIM_CHANNEL) == 512 && offsetof(WF_SIM_CHANNEL, mcc) ==
 static int SimChannelMatches(const WF_SIM_CHANNEL *data)
 {
     static const WF_SIM_CHANNEL expected = {
-        .nvm = {[8]=1, [12]=1, [16]=1, [20]=1, [24]=6, [48]=9, [49]=1},
-        .mcc = {[16]=6, [40]=9, [41]=1}
+        .nvm = {[8]=1, [12]=1, [16]=1, [20]=1, [24]=6, [48]=11, [49]=1},
+        .mcc = {[4]='S', [5]='U', [12]=5, [16]=6, [40]=9, [41]=1}
     };
     WF_CHANNEL_REPORT r;
     return data && WfInspectChannel6(data->nvm, sizeof(data->nvm), data->mcc, sizeof(data->mcc), &r)
@@ -188,6 +188,10 @@ unsigned WfSimEnqueue(WF_LIFE *l, const WF_STREAM_CONTEXT *origin,
     WF_PACKET_PORT *p = &s->port;
     if (!WfStreamCurrent(l, origin->epoch) || p->epoch != origin->epoch) return WfStreamClosed;
     if (!WfFwRecord(wire, bytes)) return WfStreamInvalid;
+    if (WfInvalidatesRadio(wire)) {
+        WfLifeDrain(l);
+        return WfStreamClosed;
+    }
     // Reserve capacity before moving the emulated producer. A retry of
     // the same input must not create a second device completion.
     WF_RECORD_KIND kind = WfStreamClass(wire);

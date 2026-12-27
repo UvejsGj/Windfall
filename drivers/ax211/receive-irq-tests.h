@@ -4,7 +4,8 @@ enum {
     IrqWrap = 1, IrqBurst, IrqPacked, IrqPressure, IrqLate, IrqQuiet,
     IrqRearm, IrqRemoval, IrqCloseQueued, IrqFatal, IrqRestart, IrqReadLost,
     IrqMaskLost, IrqBadPage, IrqForgedReply, IrqBadPost, IrqEarlyCredit,
-    IrqWriteLost, IrqOwnerLost, IrqEnd
+    IrqWriteLost, IrqOwnerLost, IrqMccChange, IrqMccShort, IrqMccReply,
+    IrqFlush, IrqNvmReply, IrqEnd
 };
 static unsigned irqCase;
 static struct {
@@ -237,6 +238,12 @@ static void RuntimeTest(WDFDEVICE d, WF_PACKET_ID epoch)
         if (irqCase == IrqBadPage) WfStore32(page + 192, 0x3fff);
     }
     if (irqCase == IrqForgedReply) { page[4] = 0x1c; page[7] = 7; }
+    // An otherwise valid first packet must never escape a revoked page.
+    if (irqCase == IrqMccChange) CardRecord(page + 192, 4, 0xc9, 0, 0, 128);
+    if (irqCase == IrqMccShort) CardRecord(page + 192, 0, 0xc9, 1, 0, 128);
+    if (irqCase == IrqMccReply) CardRecord(page + 192, 44, 0xc8, 1, 0, 128);
+    if (irqCase == IrqFlush) CardRecord(page + 192, 132, 0x1e, 0, 0, 128);
+    if (irqCase == IrqNvmReply) CardRecord(page + 192, 468, 2, 12, 0, 128);
     if (irqCase == IrqBadPost) {
         WF_RX_TD *td = (WF_RX_TD *)card.memory.rx.cpu[WfTransfers];
         CHECK(o->data.posted > o->data.published);

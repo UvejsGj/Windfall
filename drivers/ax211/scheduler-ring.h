@@ -148,6 +148,45 @@ static int SchedulerCounts(const WF_OWNER *o)
            p->endTx == o->life.nextTx && s->token && p->scheduler == s->token;
 }
 
+// If completions arrived during staging, consider all visible records
+// before publishing the TX pointer. This is a veto only. Do not consume,
+// acknowledge, repost or promote anything to the software stream.
+static int SchedulerReviewRx(WF_PACKET_PORT *p)
+{
+    if (p->held || p->observed < p->taken || p->observed - p->taken > WF_RX_SEED) return 0;
+    for (WF_PACKET_ID i = p->taken; i < p->observed; ++i) {
+        unsigned tag = WfDataRxTag(p, i);
+        if (!tag) return 0;
+        p->fence(p->ctx);
+        memcpy(p->copy, WfDataRxBytes(p->rx, (tag - 1u) % WF_RX_SEED), sizeof(p->copy));
+        p->fence(p->ctx);
+        int ok = WfDataRxTag(p, i) == tag;
+        unsigned offset = 0;
+        while (ok && offset < WF_RX_PAGE) {
+            const unsigned char *r = p->copy + offset;
+            unsigned word = WfDword(r);
+            if (word == 0x55550000u) break;
+            if (!word) {
+                ok = WfRenewZero(r, WF_RX_PAGE - offset);
+                break;
+            }
+            unsigned n = 4u + (word & 0x3fffu);
+            if (n > WF_RX_PAGE - offset || !WfFwRecord(r, n) || WfInvalidatesRadio(r) ||
+                (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[5] == 12 && r[4] == 0xfe)) {
+                ok = 0;
+                break;
+            }
+            offset = WfStreamAlign(offset + n);
+        }
+        memset(p->copy, 0, sizeof(p->copy));
+        if (!ok || !offset) return 0;
+        // No page can be reposted under this lock. Each recheck adds at
+        // most the remaining published credits, bounded by WF_RX_SEED.
+        if (i + 1 == p->observed && !WfDataHead(p)) return 0;
+    }
+    return 1;
+}
+
 static int SchedulerSend(WF_OWNER *o, WF_PACKET_ID ticket)
 {
     WF_SCHED_RING *s = &o->scheduler;
@@ -162,7 +201,7 @@ static int SchedulerSend(WF_OWNER *o, WF_PACKET_ID ticket)
     unsigned slot = WfTxSlot(WfQueuePosition(&l->queue, ticket));
     p->fence(p->ctx);
     if (!WfDataCheckTx(p, l, ticket) || RxStep(o, WfRxCheck) == WfRxFailed ||
-        !WfDataHead(p) || !SchedulerClock(o, deadline)) return 0;
+        !WfDataHead(p) || !SchedulerReviewRx(p) || !SchedulerClock(o, deadline)) return 0;
     // Pages visible before this publication cannot confirm this send.
     p->earliest[slot] = p->observed;
     if (o->source.runtime->send(o->device, queue, position, deadline) != STATUS_SUCCESS) return 0;

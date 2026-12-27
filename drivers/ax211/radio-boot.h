@@ -119,7 +119,8 @@ static inline WF_PNVM_RESULT WfRadioPage(const WF_RADIO_PAGE *p, WF_PNVM_ID fenc
         unsigned length = (WfDword(record) & 0x3fffu) + 4u;
         if (offset + length > p->bytes || !WfFwRecord(record, length)) return WfPnvmFailed;
         if (p->first + i > fence) {
-            if (WfStreamClass(record) == WfRecordAlive) return WfPnvmFailed;
+            if (WfStreamClass(record) == WfRecordAlive || WfInvalidatesRadio(record))
+                return WfPnvmFailed;
             if (p->owner[i] == wait->request && record[4] == 0xfe && record[5] == 12) {
                 if (match || length != WF_PNVM_STATUS_BYTES) return WfPnvmFailed;
                 match = record;

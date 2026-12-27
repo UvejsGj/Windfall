@@ -7,6 +7,13 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+Windfall now [checks saved firmware records](../../docs/ax211.md#firmware-evidence-for-queue-retirement)
+for signs that the card discarded packets or still had work to do.
+In tests, it also stopped a transfer when the simulated card reported
+a [change to the local Wi-Fi rules](../../docs/ax211.md#changes-during-a-session).
+We still need measurements from a real AX211 before Windfall can
+safely use the card.
+
 We [sent files up to 1 GiB through the Windows driver code](../../docs/ax211.md#file-transfers-through-windows-callbacks)
 using a simulated card. Every file came back byte for byte. Windfall
 switched send queues 18 times during the larger test. Both ends ran
@@ -46,7 +53,7 @@ queue fills up, or a reply changes while waiting. All tests ran on the
 PC without taking control of Wi-Fi.
 
 Windfall now has code to [send startup commands to the AX211](../../docs/ax211.md#pcie-startup-transport)
-and check its replies. We tested four calibration profiles and 33 ways
+and check its replies. We tested four calibration profiles and 37 ways
 startup can go wrong on a simulated card. The real card still needs
 testing, and sending or receiving files through it stays disabled.
 There is no driver to install for this test.

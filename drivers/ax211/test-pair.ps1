@@ -36,6 +36,10 @@ function Test-OfflinePair {
     if (!$Expected -and $result -notcontains 'Offline packet formats match the simulator. No radio commands sent.') {
         throw 'Missing channel, queue, transmit or receive format check.'
     }
+    if (!$Expected -and ($result -notcontains 'SCD queue v3/reply v2 and TX flush v2/reply v1. No DMA retirement observed.' -or
+                         $result -notcontains 'LAR 1, Wi-Fi MCC API 1, multi-MCC 0, 11ax MCC 1. Metadata only.')) {
+        throw 'Unexpected queue or regulatory capabilities in the pinned image.'
+    }
     if (!$Expected -and ($result -notcontains 'MAC v2 and link v2. Station version unlisted. Physical setup disabled.' -or
                          $result -notcontains 'NVM reply v4 and MCC reply v6. No live channel permissions checked.')) {
         throw 'Unexpected station or channel metadata in the pinned firmware.'
@@ -112,9 +116,18 @@ $nv = [byte[]]::new(468)
 $mc = [byte[]]::new(44)
 $nv[8] = $nv[12] = $nv[16] = $nv[20] = 1
 $nv[24] = $mc[16] = 6
-$nv[48] = $mc[40] = 9
+$nv[48] = 11
+$mc[40] = 9
 $nv[49] = $mc[41] = 1
-Test-SavedReplies 0 $nv $mc 'Channel 6 offline flags. NVM 00000109 (6 entries), MCC 00000109 (6 entries).'
+Test-SavedReplies 6 $nv $mc 'No specific regional code in the reply.'
+$mc[4] = 83
+$mc[5] = 85
+Test-SavedReplies 6 $nv $mc 'Regional source is missing, a query or inconclusive.'
+$mc[12] = 5
+Test-SavedReplies 0 $nv $mc 'Channel 6 offline flags. NVM 0000010B (6 entries), MCC 00000109 (6 entries).'
+$nv[48] = 9
+Test-SavedReplies 6 $nv $mc 'Legacy NVM check flags no initiation of radiation. Review the current rules.'
+$nv[48] = 11
 $mc[40] = 1
 Test-SavedReplies 6 $nv $mc 'Active channel flag missing.'
 $mc[0] = 2
@@ -123,6 +136,65 @@ $bad = 'Missing or malformed offline reply bodies. No channel decision.'
 Test-SavedReplies 5 $nv $mc[0..42] $bad
 Test-SavedReplies 5 ($nv + 0) $mc $bad
 Test-SavedReplies 5 $mc $nv $bad
+
+# Six synthetic, address-redacted files. Exercise the same bounded
+# reader and argument validation that a saved lab trace would use.
+function Test-SavedQueue([int]$Expected, [string]$Issued, [string]$Confirmed, [string]$Message) {
+    $created = [Collections.Generic.List[string]]::new()
+    try {
+        foreach ($body in $add,$allocated,$flush,$flushed,$remove,$removed) {
+            $path = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+            $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+            try {
+                $created.Add($path)
+                $stream.Write($body, 0, $body.Length)
+            } finally { $stream.Dispose() }
+        }
+        $files = $created.ToArray()
+        $lines = & $exe --inspect-retirement $Issued $Confirmed @files
+        if ($LASTEXITCODE -ne $Expected -or $lines -notcontains $Message -or
+            $lines -notcontains 'Offline records only. DMA retirement unverified. Never reuse buffers based on this result.') {
+            throw "Incorrect queue observation. $LASTEXITCODE $lines"
+        }
+        ++$script:cases
+    } finally {
+        foreach ($path in $created) { [IO.File]::Delete($path) }
+    }
+}
+$add = [byte[]]::new(44)
+([byte[]](23,5,4,0,36,0,0,3)).CopyTo($add,0)
+$add[12] = 8
+$add[24] = 4
+$allocated = [byte[]](12,0,0,0,23,5,4,0,7,0,0,0,240,255,0,0)
+$flush = [byte[]](30,1,5,0,8,0,0,2,3,0,0,0,1,0,0,0)
+$flushed = [byte[]]::new(140)
+([byte[]](136,0,0,0,30,1,5,0,3,0,1,0,0,0,7,0,240,255,240,255)).CopyTo($flushed,0)
+$remove = $add.Clone()
+$remove[2] = 6
+$remove[8] = 1
+$remove[24] = 0
+$removed = [byte[]](4,0,0,0,23,5,6,0)
+Test-SavedQueue 0 65536 65536 'Queue records agree. Capture origin and timing remain unverified.'
+Test-SavedQueue 6 65536 0 'Some sends are unconfirmed.'
+Test-SavedQueue 6 65535 65535 'The final pointer disagrees with the submission count.'
+Test-SavedQueue 6 0 0 'No submissions to verify.'
+foreach ($badCount in '00','-1','0x10','65537','9999999999999999999') {
+    Test-SavedQueue 5 $badCount 0 'Expected full per-queue counts with 0 <= confirmed <= issued <= 65536.'
+}
+Test-SavedQueue 5 1 2 'Expected full per-queue counts with 0 <= confirmed <= issued <= 65536.'
+$allocated[10] = 1
+Test-SavedQueue 5 65536 65536 'Missing, unsupported or mismatched queue allocation.'
+$allocated[10] = 0
+$flushed[16] = 239
+Test-SavedQueue 6 65536 65536 'The flush advanced the read pointer. Frames may have been discarded.'
+$flushed[16] = 240
+$remove[12] = 4
+Test-SavedQueue 5 65536 65536 'Missing, unsupported or mismatched queue removal.'
+$remove[12] = 8
+$removed = [byte[]](12,0,0,0,23,5,6,0,7,0,0,0,240,255,0,0)
+Test-SavedQueue 6 65536 65536 'REMOVE has a payload. This differs from the header-only simulation.'
+$flushed = [byte[]]($flushed + 0)
+Test-SavedQueue 5 65536 65536 'Missing, unsupported or mismatched flush records.'
 
 # Synthetic report and ALIVE only. Exercise all four calibration records
 # without storing firmware or SKU values in the repository or logs.

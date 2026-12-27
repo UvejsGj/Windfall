@@ -106,6 +106,18 @@ static int CaptureTests(void)
     WF_PACKET_ID fresh = TestOpen(l, lifeSender);
     CHECK(fresh && fresh != epoch && !WfLifeRevokeChannel(l, epoch));
     CHECK(WfLifeRevokeChannel(l, fresh));
+    // A delayed update from a prior session cannot revoke a fresh one.
+    // A current one must stop even when every regular FIFO slot is full.
+    fresh = TestOpen(l, lifeSender);
+    CHECK(fresh && fresh != epoch);
+    unsigned char change[12] = {8,0,0,0,0xc9,0,0,128};
+    CHECK(WfLifeEnqueue(l, origins, change, sizeof(change)) == WfStreamClosed);
+    CHECK(WfStreamCurrent(l, fresh));
+    origins[0].epoch = fresh;
+    for (unsigned i = 0; i < WF_PACKET_WINDOW; ++i)
+        CHECK(WfLifeEnqueue(l, origins, page, 8) == WfStreamQueued);
+    CHECK(WfLifeEnqueue(l, origins, change, sizeof(change)) == WfStreamClosed);
+    CHECK(!WfStreamCurrent(l, fresh) && !testStream.count && !l->expiredTxEpoch);
     for (unsigned fault = 0; fault < 10; ++fault) {
         epoch = TestOpen(l, lifeSender);
         origins[0].epoch = epoch;

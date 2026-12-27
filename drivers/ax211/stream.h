@@ -28,6 +28,16 @@ static inline int WfLifeRevokeChannel(WF_LIFE *l, WF_PACKET_ID epoch)
 
 typedef enum { WfRecordUnknown, WfRecordQueue, WfRecordTx, WfRecordRx, WfRecordAlive } WF_RECORD_KIND;
 
+// After boot we never query a new profile or request a TX flush. Any
+// such record invalidates the assumptions of the current packet owner.
+// Inspect only validated headers. Even an incomplete CHUB body means
+// that the previous profile can no longer be relied on.
+static inline int WfInvalidatesRadio(const unsigned char *r)
+{
+    return (r[5] <= 1 && (r[4] == 0xc9 || r[4] == 0xc8 || r[4] == 0x1e)) ||
+           (r[5] == 12 && r[4] == 2);
+}
+
 // Only inspect a header after WfFwRecord has validated the complete record.
 static inline WF_RECORD_KIND WfStreamClass(const unsigned char *wire)
 {
@@ -85,14 +95,14 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
     WF_STREAM *s = l->stream;
     WF_CAPTURE_RING *ring = &s->capture;
     // Direct submissions must never make an unsignalled suffix visible.
-    if (!capture && ring->taken != ring->submitted) return WfStreamFull;
+    int blocked = !capture && ring->taken != ring->submitted;
     if (capture) {
         if (capture->epoch != epoch || capture->serial != ring->submitted) return WfStreamIgnored;
         if (ring->submitted == ~0ULL || !WfCaptureMatches(capture, epoch, ring->submitted)) {
             WfLifeDrain(l);
             return WfStreamClosed;
         }
-        if (ring->submitted - ring->taken >= WF_CAPTURE_DEPTH) return WfStreamFull;
+        blocked = ring->submitted - ring->taken >= WF_CAPTURE_DEPTH;
     }
     unsigned offset = 0;
     WF_RECORD_KIND kind = WfRecordUnknown;
@@ -101,11 +111,16 @@ static inline WF_STREAM_RESULT WfStreamAdmit(WF_LIFE *l, const WF_STREAM_CONTEXT
             return WfStreamInvalid;
         unsigned length = (WfDword(wire + offset) & 0x3fffu) + 4u;
         if (offset + length > bytes || !WfFwRecord(wire + offset, length)) return WfStreamInvalid;
+        if (WfInvalidatesRadio(wire + offset)) {
+            WfLifeDrain(l);
+            return WfStreamClosed;
+        }
         kind = WfStreamClass(wire + offset);
         offset += length;
         if (i + 1 < records) offset = WfStreamAlign(offset);
     }
     if (offset != bytes) return WfStreamInvalid;
+    if (blocked) return WfStreamFull;
     // Only a control record can occupy the extra slot. A full result
     // means the producer keeps the entire page and may retry unchanged.
     if (records > WF_STREAM_DEPTH - s->count ||
