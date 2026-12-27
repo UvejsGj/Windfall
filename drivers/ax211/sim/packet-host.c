@@ -12,6 +12,7 @@
 
 #ifdef WF_MAPPED_LAB
 #include "mapped-lab.h"
+#include <stdio.h>
 #endif
 
 _Static_assert(sizeof(WF_PNVM_WAIT) == 40 && offsetof(WF_PNVM_WAIT, request) == 8 &&
@@ -253,7 +254,12 @@ unsigned WfSimCheckRenewTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *
     WF_PACKET_PORT *p = &((WF_SIM_PORT *)l)->port;
     if (!WfLifeCurrent(l, epoch) || !WfRenewDue(p, l) || l->pending || l->queue.renewing)
         return WfPacketClosed;
-    return (unsigned)WfLifeInspectTx(l, frame, length, channel);
+    WF_PACKET_KIND kind = WfLifeInspectTx(l, frame, length, channel);
+#ifdef WF_MAPPED_LAB
+    if (((WF_SIM_PORT *)l)->mapped && (kind == WfPacketData || kind == WfPacketAction))
+        WfLabRequest(l->nextTx, frame, length);
+#endif
+    return (unsigned)kind;
 }
 
 // The link mutex owns both endpoints. A copied control command is the
@@ -270,7 +276,20 @@ unsigned WfSimRenew(WF_LIFE *l, WF_PACKET_ID epoch, WF_PACKET_ID nowMs,
         if (SimFlush(l, epoch, &wake) == WfServiceClosed) return WfRenewFailed;
         state = WfRenewBegin(&s->port, l, epoch, nowMs);
     } else {
+#ifdef WF_MAPPED_LAB
+        // Deliver the same allocation (including a rejected queue ID)
+        // to the Windows endpoint before accepting the portable reply.
+        int decision = -1;
+        if (s->mapped && s->issued.owner.operation == WfRenewAdd)
+            decision = WfLabAllocate(l->nextTx, s->issued.owner.index, reply->response, reply->bytes);
+#endif
         state = WfRenewAccept(&s->port, l, &s->issued, reply, nowMs);
+#ifdef WF_MAPPED_LAB
+        if (decision >= 0 && state != (decision ? WfRenewDone : WfRenewFailed)) {
+            fprintf(stderr, "Integrated test failed: inconsistent queue decisions\n");
+            exit(1);
+        }
+#endif
     }
     if (state == WfRenewIssue) {
         if (!WfRenewCommand(&s->port, l, &s->issued)) return WfRenewAbort(l);

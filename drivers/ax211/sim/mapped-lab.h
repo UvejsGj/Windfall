@@ -8,6 +8,8 @@
 
 int WfLabOpen(const unsigned char local[6], const unsigned char remote[6],
               const unsigned char station[96]);
+void WfLabRequest(unsigned long long ticket, const unsigned char *mac, size_t length);
+int WfLabAllocate(unsigned long long ticket, unsigned index, const unsigned char *response, size_t bytes);
 void WfLabSend(unsigned long long ticket, const unsigned char *mac, size_t length,
                unsigned char *command, size_t size);
 void WfLabReceive(unsigned long long ticket, unsigned char *record, size_t bytes);

@@ -30,6 +30,7 @@ static struct {
     unsigned length;
     UCHAR bytes[WF_TX_CAPACITY];
 } fileTx;
+static unsigned char fileAllocation[16];
 #endif
 
 static UCHAR *RingMemory(void)
@@ -459,7 +460,21 @@ static void RingHandshake(WF_OWNER *o)
         memmove(p + 64, p, 156);
         memset(p, 0, 64);
     } else p = RingBlank();
-    RingReply(p, slot + 1, newId, pos);
+    int reuse = 0;
+#ifdef WF_MAPPED_LAB
+    if (ringCase == RingFile) {
+        // The transport assigns its own command slot. Preserve every
+        // other byte supplied by the independent Rust scheduler.
+        memcpy(p, fileAllocation, sizeof(fileAllocation));
+        p[6] = (UCHAR)(slot + 1);
+        newId = p[8];
+        pos = WfDword(p + 12);
+        reuse = newId == scheduler.queue;
+    } else
+#endif
+    {
+        RingReply(p, slot + 1, newId, pos);
+    }
     if (ringCase == RingAddDuplicate) memcpy(p + 64, p, 16);
     if (ringCase == RingAddReused) p[8] = (UCHAR)scheduler.queue;
     if (ringCase == RingAddInvalid) p[10] = 1;
@@ -471,7 +486,7 @@ static void RingHandshake(WF_OWNER *o)
     if (ringCase == RingAddSaved) ++o->data.control.reply[6];
     if (ringCase == RingAddChanged) RingMemory()[32768 + 2560 + 2 * 24 + 8] ^= 1;
     if (rig.renewQueued) RunRenewWorker();
-    if ((ringCase >= RingAddLate && ringCase <= RingAddSlot) || ringCase == RingAddSaved) {
+    if ((ringCase >= RingAddLate && ringCase <= RingAddSlot) || ringCase == RingAddSaved || reuse) {
         RingClosed(o);
         return;
     }

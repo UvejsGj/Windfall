@@ -109,7 +109,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             if ($Name -eq 'sustained' -and $minimum -lt 31) {
                 throw 'Sustained transfer must exhaust all queue IDs on both RAM endpoints.'
             }
-            $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum
+            $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum -Rejected:$false
             if ($Mapped) {
                 $frames = [long][Math]::Ceiling($randomBytes / 2346.0)
                 $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames
@@ -120,10 +120,18 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             }
             $results.transfers[$Name] = $measurements
             $results.counts[$Name] = $Expected
-        } elseif ($Name -eq 'rejected-renewal') {
+        } elseif ($mode -eq 'rejected-renewal') {
             $null = Assert-SoftwareLog $Name '^PASS: Queue renewal rejected during upload\. Clean inbox, no rediscovery and no replay\.$'
             $null = Assert-SoftwareLog $Name '^PASS: Fresh discovery and consent\. Both original names and hashes matched\.$'
-            $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum 1
+            $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum 1 -Rejected
+            if ($Mapped) {
+                $frames = [long][Math]::Ceiling(160MB / 2346.0)
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -Rejected
+                if ($trace.retired -ne $results.renewals[$Name].local) {
+                    throw 'The fresh simulator and Windows callback renewal counts disagree.'
+                }
+                $results.mapped[$mode] = $trace
+            }
         } elseif ($Name -eq 'recovery') {
             $faults = 'Missing','BeforeReady','Exit','Cancel','Close','Connect','Timeout'
             foreach ($fault in $faults) {
@@ -304,7 +312,10 @@ try {
             $env:WINDFALL_TEST_UCODE = $fixtureArgs.FirmwareFixture
             $env:WINDFALL_TEST_PNVM = $fixtureArgs.PnvmFixture
             Invoke-SimulatedTransfers 'large' @('--large') 3 -Mapped
-            if ($Stress) { Invoke-SimulatedTransfers 'stress' @('--stress') 3 -Mapped }
+            if ($Stress) {
+                Invoke-SimulatedTransfers 'rejected-renewal' @('--reject-renewal') 0 -Mapped
+                Invoke-SimulatedTransfers 'stress' @('--stress') 3 -Mapped
+            }
         } finally {
             $env:WINDFALL_TEST_UCODE = $oldImage
             $env:WINDFALL_TEST_PNVM = $oldPnvm

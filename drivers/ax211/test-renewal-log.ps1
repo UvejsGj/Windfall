@@ -5,20 +5,21 @@ param([Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference = 'Stop'
 $folder = (New-Item -ItemType Directory -Path $Output).FullName
 $reader = Join-Path $PSScriptRoot 'read-renewal-log.ps1'
-function Test-RenewalLogCase([string]$Name, [string[]]$Lines, [int]$Minimum, [bool]$Valid) {
+function Test-RenewalLogCase([string]$Name, [string[]]$Lines, [int]$Minimum, [bool]$Valid,
+                             [switch]$Rejected, [int]$PriorPeer = 0) {
     $file = Join-Path $folder "$Name.log"
     [IO.File]::WriteAllLines($file, $Lines)
     $accepted = $true
     try {
-        $result = & $reader -Log $file -Minimum $Minimum
+        $result = & $reader -Log $file -Minimum $Minimum -Rejected:$Rejected
     } catch {
-        if ($Valid -or $_.Exception.Message -notmatch '^(Expected at least|Unexpected queue or ticket|Malformed renewal)') {
+        if ($Valid -or $_.Exception.Message -notmatch '^(Expected at least|Unexpected queue or ticket|Malformed renewal|Unexpected rejection|Missing rejection)') {
             throw
         }
         $accepted = $false
     }
     if ($Valid -ne $accepted) { throw "Unexpected result for $Name." }
-    if ($Valid -and ($result.local -ne $Minimum -or $result.peer -ne $Minimum)) {
+    if ($Valid -and ($result.local -ne $Minimum -or $result.peer -ne $Minimum -or $result.peerBeforeRejection -ne $PriorPeer)) {
         throw "Wrong count for $Name."
     }
 }
@@ -47,4 +48,13 @@ $lap = foreach ($side in 1,0) {
     }
 }
 Test-RenewalLogCase wrap $lap 32 $true
-Write-Output 'PASS: 14 queue renewal log checks.'
+$split = 'PASS: Queue renewal rejected during upload. Clean inbox, no rediscovery and no replay.'
+Test-RenewalLogCase rejected @($split,$a,$b) 1 $true -Rejected
+Test-RenewalLogCase peerFirst @($b,$split,$a,$b) 1 $true -Rejected -PriorPeer 1
+Test-RenewalLogCase oldCredit @($b,$split,$a) 1 $false -Rejected
+Test-RenewalLogCase duplicateBefore @($b,$b,$split,$a,$b) 1 $false -Rejected
+Test-RenewalLogCase localBefore @($a,$split,$a,$b) 1 $false -Rejected
+Test-RenewalLogCase wrongMode @($split,$a,$b) 1 $false
+Test-RenewalLogCase repeatedSplit @($split,$split,$a,$b) 1 $false -Rejected
+Test-RenewalLogCase noSplit @($a,$b) 1 $false -Rejected
+Write-Output 'PASS: 22 queue renewal log checks.'

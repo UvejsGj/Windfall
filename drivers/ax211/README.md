@@ -13,6 +13,10 @@ switched send queues 18 times during the larger test. Both ends ran
 on one PC. This test can't tell us how fast an AX211 will be with
 an iPhone.
 
+We also made the simulated card refuse a queue change during a
+160 MiB upload. Windfall stopped, removed the unfinished copy and
+waited for a new transfer. The next attempt required permission again.
+
 The simulated card now [checks outgoing packets](../../docs/ax211.md#mapped-scheduler-commands)
 directly in the driver's buffers. It keeps its own count of packets
 it has finished reading. Before Windfall reuses the buffers, both

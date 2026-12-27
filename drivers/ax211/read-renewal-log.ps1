@@ -4,12 +4,25 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Log,
-    [Parameter(Mandatory)][ValidateRange(0,2147483647)][int]$Minimum
+    [Parameter(Mandatory)][ValidateRange(0,2147483647)][int]$Minimum,
+    [switch]$Rejected
 )
 $ErrorActionPreference = 'Stop'
 $counts = [long[]]@(0, 0)
+$split = $false
+$priorPeer = 0L
 $pattern = '^AX211 renewal endpoint=([01]) epoch=1 ticket=([1-9][0-9]*) old=([1-9][0-9]?) new=([1-9][0-9]?)$'
 foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $Log).FullName)) {
+    if ($line -ceq 'PASS: Queue renewal rejected during upload. Clean inbox, no rediscovery and no replay.') {
+        # The peer may already have renewed while the local first ADD failed.
+        # The new helper starts both ticket sequences at zero. Never give the
+        # fresh transfer credit for a queue on the rejected link.
+        if (!$Rejected -or $split -or $counts[0]) { throw "Unexpected rejection boundary in $Log." }
+        $priorPeer = $counts[1]
+        $counts[1] = 0
+        $split = $true
+        continue
+    }
     if ($line -notmatch 'AX211 renewal') { continue }
     if ($line -cnotmatch $pattern) { throw "Malformed renewal in $Log." }
     $side = [int]$Matches[1]
@@ -21,6 +34,7 @@ foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $Log).FullName)) {
     }
     $counts[$side] = $expected
 }
+if ($Rejected -and !$split) { throw "Missing rejection boundary in $Log." }
 if ($counts[0] -lt $Minimum -or $counts[1] -lt $Minimum) {
     throw "Expected at least $Minimum renewals per endpoint in $Log."
 }
@@ -28,4 +42,5 @@ if ($counts[0] -lt $Minimum -or $counts[1] -lt $Minimum) {
     local = $counts[0]
     peer = $counts[1]
     minimumPerEndpoint = $Minimum
+    peerBeforeRejection = $priorPeer
 }
