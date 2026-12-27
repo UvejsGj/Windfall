@@ -167,6 +167,9 @@ try {
         & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $full -BuildReceiveDriver -BuildLifecycleLibrary -BuildControllerLibrary -SanitizeHostTests @fixtureArgs
     }
     Invoke-SoftwareStep 'driver-boundaries' {
+        & "$PSScriptRoot/test-lab-state.ps1"
+        $null = Assert-SoftwareLog 'baseline' '^PASS: Windows allocation samples, bounded memory descriptors and BAR checks\. No device access\.$'
+        $null = Assert-SoftwareLog 'libraries' '^PASS: Windows allocation samples, bounded memory descriptors and BAR checks\. No device access\.$' 2
         $normal = Assert-SoftwareLog 'baseline' '^PASS: (\d+) host checks,'
         $results.counts.generated = [int]$normal.Groups[1].Value
         $checked = @(Select-String -LiteralPath "$run/libraries.log" -Pattern '^PASS: (\d+) host checks,')

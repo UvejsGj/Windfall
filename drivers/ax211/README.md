@@ -7,6 +7,16 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+We [checked a real AX211 through Windows](../../docs/ax211.md#checking-a-real-ax211-with-intel-in-control)
+while Intel's Wi-Fi driver stayed online. Windows reported enough
+memory for Windfall's first check. It also reported three interrupt
+descriptors. The experimental radio driver currently handles one.
+Windows could assign different resources to a different driver.
+
+The next physical test is a [chip identity check on a separate lab PC](../../docs/ax211.md#first-physical-test-with-secure-boot).
+It needs a Microsoft-signed test package. Windfall hasn't run its own
+driver on the card yet. Keep Secure Boot enabled.
+
 Windfall now [checks saved firmware records](../../docs/ax211.md#firmware-evidence-for-queue-retirement)
 for signs that the card discarded packets or still had work to do.
 In tests, it also stopped a transfer when the simulated card reported

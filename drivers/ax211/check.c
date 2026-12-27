@@ -1,12 +1,11 @@
 // Standard user, no network, driver installation or device state changes.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <initguid.h>
 #include <winioctl.h>
 #include <cfgmgr32.h>
 #include <objbase.h>
 #include "link-status.h"
-#include <initguid.h>
-#include <devpkey.h>
 #include <stdio.h>
 #include <wchar.h>
 #include "pinned.h"
@@ -17,6 +16,7 @@
 #include "packet.h"
 #include "retirement.h"
 #include "pnvm-status.h"
+#include "pnp-inventory.h"
 
 static const GUID WfInterface = WF_INTERFACE_GUID;
 
@@ -323,7 +323,7 @@ static WF_LINK ReadLink(DEVINST instance)
     return WfLinkState(&row, &guid);
 }
 
-static int CheckPresent(BOOL query, BOOL package, BOOL receive)
+static int CheckPresent(BOOL query, BOOL package, BOOL receive, BOOL resources)
 {
     ULONG chars = 0;
     CONFIGRET cr = CR_BUFFER_SMALL;
@@ -360,7 +360,7 @@ static int CheckPresent(BOOL query, BOOL package, BOOL receive)
                        "No exact AX211 match for this research build.");
         return 2;
     }
-    if (!package) puts("Matched Intel AX211 (8086:7A70, subsystem 00948086, revision 11).");
+    if (!package && !resources) puts("Matched Intel AX211 (8086:7A70, subsystem 00948086, revision 11).");
     ULONG state = 0, problem = 0;
     if (CM_Get_DevNode_Status(&state, &problem, target, 0) != CR_SUCCESS) return 1;
     if ((state & DN_HAS_PROBLEM) || !(state & DN_STARTED)) {
@@ -368,6 +368,7 @@ static int CheckPresent(BOOL query, BOOL package, BOOL receive)
         return 4;
     }
     if (package) return PackageInfo(target);
+    if (resources) return WfPnpCheck(target);
     puts("Windows reports the device is started.");
     if (query || receive) return QueryDriver(target, receive);
     switch (ReadLink(target)) {
@@ -400,8 +401,9 @@ int wmain(int argc, wchar_t **argv)
     BOOL package = argc == 2 && !wcscmp(argv[1], L"--driver-info");
     BOOL query = argc == 2 && !wcscmp(argv[1], L"--query-driver");
     BOOL receive = argc == 2 && !wcscmp(argv[1], L"--query-rx");
-    if (argc != 1 && !package && !query && !receive) {
-        puts("Usage: WindfallAx211Check [--driver-info | --query-driver | --query-rx]");
+    BOOL resources = argc == 2 && !wcscmp(argv[1], L"--check-resources");
+    if (argc != 1 && !package && !query && !receive && !resources) {
+        puts("Usage: WindfallAx211Check [--driver-info | --check-resources | --query-driver | --query-rx]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
         puts("       WindfallAx211Check --inspect-identity <ucode file> <pnvm file> <report> <ALIVE>");
         puts("       WindfallAx211Check --inspect-calibration <ucode file> <pnvm file> <report> <ALIVE> <completion>");
@@ -409,8 +411,8 @@ int wmain(int argc, wchar_t **argv)
         puts("       WindfallAx211Check --inspect-retirement <issued> <confirmed> <add> <allocated> <flush> <flushed> <remove> <removed>");
         return 1;
     }
-    int result = CheckPresent(query, package, receive);
-    if (result == 1) puts("Windows device inventory is unavailable. No result.");
-    if (!package) puts("Built-in AirDrop is not available in this driver milestone.");
+    int result = CheckPresent(query, package, receive, resources);
+    if (result == 1 && !resources) puts("Windows device inventory is unavailable. No result.");
+    if (!package && !resources) puts("Built-in AirDrop is not available in this driver milestone.");
     return result;
 }

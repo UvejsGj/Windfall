@@ -257,6 +257,7 @@ static int FirmwareTests(const unsigned char *pci)
 #include "capture-tests.h"
 #include "channel-tests.h"
 #include "retirement-tests.h"
+#include "pnp-tests.h"
 #include "station-tests.h"
 #include "packet-work-tests.h"
 #include "deadline-tests.h"
@@ -354,6 +355,7 @@ int wmain(int argc, WCHAR **argv)
     CHECK(CaptureTests() == 0);
     CHECK(ChannelTests() == 0);
     CHECK(RetirementTests() == 0);
+    CHECK(PnpTests() == 0);
     CHECK(StationTests() == 0);
     CHECK(PacketWorkTests() == 0);
     CHECK(DeadlineTests() == 0);
