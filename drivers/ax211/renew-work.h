@@ -32,23 +32,25 @@ static int SchedulerRetired(WF_OWNER *o, const WF_RENEW_COMMAND *issued,
 {
     WF_SCHED_RING *s = &o->scheduler;
     WF_SCHED_FENCE proof = {0};
-    WF_RENEW_ID request = issued->owner;
+    WF_PACKET_ID request = NextRequest();
+    if (!request || !SchedulerCounts(o) || s->confirmed != s->published) return 0;
     s->retiring = 1;
     PacketLeave(o);
     NTSTATUS status = Lost(o) ? STATUS_DEVICE_REMOVED :
-        o->source.runtime->retire(o->device, &request, deadline, &proof);
+        o->source.runtime->retire(o->device, request, deadline, &proof);
     PacketEnter(o, 0);
     if (!CanRenew(o) || !s->retiring) return 0;
     s->retiring = 0;
     if (status != STATUS_SUCCESS || !RenewInTime(o, deadline) ||
         proof.mapping != s->mapping || proof.slot != slot || proof.serial <= s->fence ||
-        proof.stopped != 1 || proof.producer != issued->owner.boundary ||
-        proof.consumer != proof.producer ||
-        memcmp(&proof.owner, &issued->owner, sizeof(proof.owner)) ||
+        proof.stopped != 1 || proof.request != request || !SchedulerCounts(o) ||
+        proof.queue != issued->owner.previous || proof.position != issued->owner.position ||
+        proof.producer != s->published || proof.consumer != s->confirmed ||
+        proof.consumer != proof.producer || issued->owner.boundary != o->life.nextTx ||
         !SchedulerDescriptor(o, slot, 0)) return 0;
     s->fence = proof.serial;
-    reply->producer = proof.producer;
-    reply->consumer = proof.consumer;
+    reply->producer = s->base + proof.producer;
+    reply->consumer = s->base + proof.consumer;
     reply->stopped = proof.stopped;
     reply->fenced = 1;
     return 1;
@@ -61,7 +63,7 @@ static int SchedulerContinue(WF_OWNER *o, ULONGLONG deadline)
     WF_LIFE *l = &o->life;
     WF_SCHED_RESPONSE *c = &p->control;
     if (s->retiring || p->scheduler != s->token || !SchedulerMapping(o) ||
-        !WfDataQueueIdentity(p, l) || !WfDataHead(p)) return 0;
+        !WfDataQueueIdentity(p, l) || !SchedulerCounts(o) || !WfDataHead(p)) return 0;
     // A new page may appear between scheduling and executing the wake.
     // Resume only after it has been admitted by the normal IRQ path.
     if (p->held || p->observed != p->taken) return 1;
@@ -72,6 +74,7 @@ static int SchedulerContinue(WF_OWNER *o, ULONGLONG deadline)
         WF_RENEW_REPLY reply = {0};
         reply.owner = issued.owner;
         if (c->ready != 1 || s->next != slot + 1 || c->slot != slot ||
+            !WfDataControl(c, c->reply, c->length) ||
             !SchedulerDescriptor(o, slot, 0) || !RenewInTime(o, deadline)) return 0;
         if (l->queue.renewing == WfRenewRemove) {
             if (c->length != 8 || !SchedulerRetired(o, &issued, slot, deadline, &reply)) return 0;

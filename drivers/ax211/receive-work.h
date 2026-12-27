@@ -60,13 +60,18 @@ static void ServiceReceive(WF_OWNER *o)
                 return;
             }
         }
+        WF_PACKET_ID first = p->firstTx;
+        if (o->source.runtime && (!SchedulerMapping(o) || !SchedulerCounts(o))) {
+            FailReceive(o);
+            return;
+        }
         WF_STREAM_RESULT result = WfDataReceive(p, &o->life, NULL, 0, 0);
         if (result == WfStreamEmpty) break;
         if (result == WfStreamFull) {
             o->pressure = TRUE;
             break;
         }
-        if (result != WfStreamQueued || Lost(o)) {
+        if (result != WfStreamQueued || Lost(o) || (o->source.runtime && !SchedulerConfirm(o, first))) {
             FailReceive(o);
             return;
         }

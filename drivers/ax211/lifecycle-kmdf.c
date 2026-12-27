@@ -220,7 +220,7 @@ NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source,
     if (!init || !*init || !device || !source) return STATUS_INVALID_PARAMETER;
     if (source->runtime &&
         (source->issue != ControlIssue || source->renew || !source->runtime->publish ||
-         !source->runtime->retire)) return STATUS_INVALID_PARAMETER;
+         !source->runtime->send || !source->runtime->retire)) return STATUS_INVALID_PARAMETER;
     WF_IMAGE info;
     NTSTATUS status = CheckSource(source, &info);
     if (!NT_SUCCESS(status)) return status;
@@ -548,9 +548,23 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
     if (o->receiving && RxStep(o, WfRxCheck) == WfRxFailed) FailReceive(o);
     if (o->source.runtime && (!o->receiving || !o->data.automatic || !o->data.duplex ||
         !o->data.scheduler || o->data.scheduler != o->scheduler.token)) l = NULL;
+    if (l && o->source.runtime && epoch == o->data.epoch &&
+        (!SchedulerCounts(o) || !SchedulerMapping(o))) {
+        FailReceive(o);
+        l = NULL;
+    }
     WF_PACKET_KIND kind = o->source.issue == ControlIssue ?
         WfDataSend(&o->data, l, epoch, NULL, frame, length, channel, ticket, plan, &record) :
         WfLifeTx(l, epoch, frame, length, channel, ticket, plan);
+    if (o->source.runtime && (kind == WfPacketData || kind == WfPacketAction) &&
+        !SchedulerSend(o, *ticket)) {
+        // Publication may already have happened. Do not retry or clear
+        // device-visible bytes. Only teardown can revoke this mapping.
+        *ticket = ~0ULL;
+        RtlZeroMemory(plan, sizeof(*plan));
+        FailReceive(o);
+        kind = WfPacketClosed;
+    }
     if (kind == WfPacketFull && o->receiving && (o->source.renew || o->source.runtime) && o->data.duplex &&
         WfRenewDue(&o->data, &o->life)) {
         WF_RENEW_STATE state = WfRenewBegin(&o->data, &o->life, epoch, o->watch.sample);

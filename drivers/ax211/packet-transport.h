@@ -362,7 +362,7 @@ static inline int WfDataConfirm(WF_PACKET_PORT *p, WF_LIFE *l, unsigned records,
 
 static inline int WfDataControl(const WF_SCHED_RESPONSE *c, const unsigned char *r, unsigned n)
 {
-    return !c->ready && c->slot && c->slot < 128 && (n == 8 || n == 16) &&
+    return c->slot && c->slot < 128 && (n == 8 || n == 16) &&
            n == c->length && WfDword(r) == n - 4 && r[4] == 0x17 && r[5] == 5 &&
            r[6] == c->slot && !r[7];
 }
@@ -394,7 +394,7 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
             (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[4] == 0xfe && r[5] == 12) ||
             *count == WF_PAGE_RECORDS) return WfStreamClosed;
         if (r[4] == 0x17 && r[5] == 5) {
-            if (!p->duplex || !p->scheduler || !l->queue.renewing ||
+            if (!p->duplex || !p->scheduler || !l->queue.renewing || p->control.ready ||
                 control != WF_RX_PAGE || !WfDataControl(&p->control, r, n)) return WfStreamClosed;
             control = offset;
             priorBytes = *bytes;
@@ -487,7 +487,7 @@ static inline WF_STREAM_RESULT WfDataReceive(WF_PACKET_PORT *p, WF_LIFE *l,
     // The first ADD is consumed before automatic IRQ service is enabled.
     // Translate only its verified physical slot into the host request index.
     if (p->control.length) {
-        if (capture || records != 1 || l->queue.phase != WfQueueOpening ||
+        if (capture || records != 1 || l->queue.phase != WfQueueOpening || p->control.ready ||
             !origin || origin->phyAccepted != 1 || origin->generation != ~0ULL ||
             origin->rxTicket != ~0ULL || p->control.length != 16 ||
             !WfDataControl(&p->control, p->copy, 16)) goto fail;

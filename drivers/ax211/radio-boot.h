@@ -45,7 +45,7 @@ typedef struct {
     // After the queue handshake only. Exclusive receive mode until D0 exit.
     int (*startRx)(WDFDEVICE, WF_PACKET_ID);
     // Mapped lab only. Stage sends and consume their in-order responses
-    // on queue zero. No radio TX doorbell is provided by this interface.
+    // on queue zero. The optional runtime hook is internal to the driver.
     int (*startDuplex)(WDFDEVICE, WF_PACKET_ID);
 } WF_RADIO_PACKETS;
 
@@ -53,25 +53,30 @@ typedef struct {
 // The separate stop observer must supply independent unwrapped positions
 // and a strictly advancing fence for this exact mapping and REMOVE.
 typedef struct {
-    WF_RENEW_ID owner;
-    WF_PACKET_ID mapping, serial, producer, consumer;
-    unsigned slot, stopped;
+    WF_PACKET_ID request, mapping, serial, producer, consumer;
+    unsigned slot, stopped, queue, position;
 } WF_SCHED_FENCE;
 
 typedef struct {
     // Nonblocking pointer publication under the packet lock. No reentry.
     // The provider must reject loss or expiry at the point of publication.
     NTSTATUS (*publish)(WDFDEVICE, unsigned, ULONGLONG);
+    // Same lock and no-wait rule. Receive only queue ID and next 16-bit
+    // position. This is not a caller-supplied register or DMA address.
+    NTSTATUS (*send)(WDFDEVICE, unsigned, unsigned, ULONGLONG);
     // Synchronous at PASSIVE_LEVEL without either lock. No retained
     // pointers or PnP reentry. Success requires positive DMA retirement.
-    NTSTATUS (*retire)(WDFDEVICE, const WF_RENEW_ID *, ULONGLONG, WF_SCHED_FENCE *);
+    // Only a fresh correlation token is passed. The observer must count
+    // locally since the mapping began, including every 16-bit wrap.
+    NTSTATUS (*retire)(WDFDEVICE, WF_PACKET_ID, ULONGLONG, WF_SCHED_FENCE *);
 } WF_SCHED_IO;
 
 typedef struct {
     WF_RENEW_COMMAND command;
     WF_PACKET_ID mapping, epoch, token, fence;
+    WF_PACKET_ID base, published, confirmed;
     unsigned char *ring;
-    unsigned next, retiring;
+    unsigned next, retiring, staged;
 } WF_SCHED_RING;
 
 // The caller owns immutable images for the entire device lifetime. Operations

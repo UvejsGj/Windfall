@@ -23,9 +23,17 @@ static int SchedulerMapping(WF_OWNER *o)
         !t->io.memory || &t->io.memory->rx != o->data.rx) return 0;
     const WF_STAGE *stage = &t->io.memory->stage;
     const WF_BLOCK *b = &stage->block[WfCommands];
-    return stage->published && stage->ready && stage->owner == o->data.rx &&
-           WfPortBuffer(b, WfRxBlockCount + WfCommands, WF_COMMAND_ALLOC) &&
-           t->io.view(b->handle) == s->ring;
+    if (!stage->published || !stage->ready || stage->owner != o->data.rx ||
+        stage->count != WF_DMA_SLOTS - WfRxBlockCount ||
+        !WfPortBuffer(b, WfRxBlockCount + WfCommands, WF_COMMAND_ALLOC) ||
+        t->io.view(b->handle) != s->ring) return 0;
+    for (unsigned i = 0; i <= WF_DATA_SLABS; ++i) {
+        b = &stage->block[WfDataTables + i];
+        if (!WfPortBuffer(b, WfRxBlockCount + WfDataTables + i,
+                          i ? WF_DATA_SLAB_BYTES : WF_DATA_TABLE_BYTES) ||
+            t->io.view(b->handle) != (i ? o->data.slab[i - 1] : o->data.tables)) return 0;
+    }
+    return 1;
 }
 
 // Never follow a DMA pointer from the descriptor. Regenerate the complete
@@ -78,10 +86,18 @@ static int SchedulerPost(WF_OWNER *o, unsigned slot, ULONGLONG deadline)
     WF_SCHED_RING *s = &o->scheduler;
     WF_PACKET_PORT *p = &o->data;
     if (s->next != slot || s->retiring || p->control.length || p->control.ready ||
-        p->held || !SchedulerClock(o, deadline) || !SchedulerDescriptor(o, slot, 1) ||
-        !WfDataHead(p) || p->taken != p->observed || !SchedulerMapping(o) ||
+        (s->staged && s->staged != slot) || p->held || !SchedulerClock(o, deadline) ||
+        !SchedulerDescriptor(o, slot, !s->staged) || !WfDataHead(p) || !SchedulerMapping(o) ||
         (p->automatic && RxStep(o, WfRxCheck) == WfRxFailed) ||
         !SchedulerClock(o, deadline)) return 0;
+    if (p->taken != p->observed) {
+        // Traffic arrived during staging. No pointer has been published.
+        // Defer to receive service and revalidate the same immutable slot.
+        if (!p->automatic) return 0;
+        s->staged = slot;
+        return 1;
+    }
+    s->staged = 0;
     p->control.slot = slot;
     p->control.length = s->command.owner.operation == WfRenewRemove ? 8 : 16;
     // Never publish or overwrite this slot twice, even on uncertain I/O.
@@ -102,6 +118,7 @@ static int SchedulerOpen(WF_OWNER *o, WF_TRANSPORT *t)
     s->mapping = t->request;
     s->epoch = o->data.epoch;
     s->token = NextRequest();
+    s->base = o->life.nextTx;
     s->ring = t->io.view(b->handle);
     s->next = WfBootCommands;
     memcpy(s->command.header, plan.request, sizeof(plan.request));
@@ -117,6 +134,53 @@ static int SchedulerOpening(WF_OWNER *o)
            o->life.queue.requestIndex == s->command.header[2] &&
            o->data.control.slot == WfBootCommands && o->data.control.length == 16 &&
            s->next == WfBootCommands + 1 && SchedulerDescriptor(o, WfBootCommands, 0);
+}
+
+// The host keeps its ticket across restarts. This pair of counters
+// starts at zero for each new mapping and never trusts a truncated SSN.
+static int SchedulerCounts(const WF_OWNER *o)
+{
+    const WF_SCHED_RING *s = &o->scheduler;
+    const WF_PACKET_PORT *p = &o->data;
+    return s->base == p->baseTx && p->firstTx >= s->base && p->endTx >= p->firstTx &&
+           s->published == p->endTx - s->base && s->confirmed == p->firstTx - s->base &&
+           s->published - s->confirmed == o->life.pending &&
+           p->endTx == o->life.nextTx && s->token && p->scheduler == s->token;
+}
+
+static int SchedulerSend(WF_OWNER *o, WF_PACKET_ID ticket)
+{
+    WF_SCHED_RING *s = &o->scheduler;
+    WF_PACKET_PORT *p = &o->data;
+    WF_LIFE *l = &o->life;
+    if (ticket < s->base || ticket - s->base != s->published ||
+        p->endTx != ticket + 1 || p->control.length || s->retiring ||
+        !WfLifePoll(l, p->epoch, o->watch.sample) || !l->queue.waiting ||
+        l->queue.renewing || !WfDataQueueIdentity(p, l) || !SchedulerMapping(o)) return 0;
+    ULONGLONG deadline = (l->queue.waitingSince + WF_PACKET_WAIT_MS) * 10000ULL;
+    unsigned queue = l->queue.id, position = p->staged;
+    unsigned slot = WfTxSlot(WfQueuePosition(&l->queue, ticket));
+    p->fence(p->ctx);
+    if (!WfDataCheckTx(p, l, ticket) || RxStep(o, WfRxCheck) == WfRxFailed ||
+        !WfDataHead(p) || !SchedulerClock(o, deadline)) return 0;
+    // Pages visible before this publication cannot confirm this send.
+    p->earliest[slot] = p->observed;
+    if (o->source.runtime->send(o->device, queue, position, deadline) != STATUS_SUCCESS) return 0;
+    ++s->published;
+    p->fence(p->ctx);
+    return SchedulerClock(o, deadline) && SchedulerMapping(o) &&
+           RxStep(o, WfRxCheck) != WfRxFailed && SchedulerCounts(o) &&
+           WfDataCheckTx(p, l, ticket);
+}
+
+static int SchedulerConfirm(WF_OWNER *o, WF_PACKET_ID first)
+{
+    WF_SCHED_RING *s = &o->scheduler;
+    const WF_PACKET_PORT *p = &o->data;
+    if (first < s->base || first - s->base != s->confirmed || first > p->firstTx ||
+        p->firstTx - first > WF_PAGE_RECORDS || p->firstTx > p->endTx) return 0;
+    s->confirmed += p->firstTx - first;
+    return SchedulerCounts(o);
 }
 
 // No work item polls for a response. A committed receive page wakes the

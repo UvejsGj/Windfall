@@ -11,12 +11,16 @@ enum {
     RingFenceLive, RingFenceMissing, RingFenceRepeated, RingFenceGone, RingFenceDeadline,
     RingAddPublish, RingAddMissing, RingAddLate, RingAddDuplicate, RingAddReused,
     RingAddInvalid, RingAddShort, RingAddFlags, RingAddChanged, RingAddSlot,
-    RingHeldChanged, RingEnd, RingRace
+    RingHeldChanged, RingFenceQueue, RingFencePosition, RingSendPending, RingSendRefused,
+    RingSendLate, RingSendMutated, RingSendGone, RingSendDirtyMap, RingSendLost,
+    RingSendMiscount, RingAckMiscount, RingAckMap, RingNoRetry,
+    RingStageBusy, RingStageMutation, RingStageExpire, RingStageAdd, RingHiddenReply,
+    RingDataWindow, RingStaleStart, RingAddSaved, RingRemoveSaved, RingEnd, RingRace
 };
 static unsigned ringCase, ringRace;
 static struct {
-    WF_PACKET_ID epoch, token, published, consumed, expires;
-    unsigned submitted, stopped, rx;
+    WF_PACKET_ID epoch, token, base, published, consumed, expires;
+    unsigned submitted, stopped, rx, position, notifications, injected;
     UCHAR image[WF_COMMAND_ALLOC];
 } endpoint;
 
@@ -60,29 +64,72 @@ static NTSTATUS TestPublish(WDFDEVICE d, unsigned next, ULONGLONG deadline)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS TestRetirement(WDFDEVICE d, const WF_RENEW_ID *owner, ULONGLONG deadline,
+// The device sees a short producer pointer, never the host ticket. Derive
+// the next slot from our own count. Read the mapped tables independently.
+static NTSTATUS TestDataPublish(WDFDEVICE d, unsigned queue, unsigned position, ULONGLONG deadline)
+{
+    CHECK(d == rig.device && rig.locked && !rig.irqLock && !rig.inIsr);
+    CHECK(deadline > rig.time && deadline - rig.time <= 50000000ULL);
+    CHECK(endpoint.submitted == 2 * endpoint.stopped + 1 && queue == scheduler.queue);
+    CHECK(endpoint.published >= endpoint.consumed && endpoint.published - endpoint.consumed < 128);
+    unsigned current = (scheduler.initial + (unsigned)(endpoint.published - endpoint.base)) & 65535u;
+    CHECK(position == ((current + 1) & 65535u));
+    unsigned slot = current % 128u;
+    WF_BLOCK *blocks = card.memory.stage.block;
+    UCHAR *table = blocks[WfDataTables].handle;
+    UCHAR *tfd = table + 4096 + slot * 256u;
+    WF_BLOCK *slab = &blocks[WfDataSlab0 + slot / 32u];
+    unsigned offset = slot % 32u * 4096u + 64;
+    UCHAR *cmd = (UCHAR *)slab->handle + offset;
+    int action = ringCase == RingDataWindow && endpoint.published % 3 == 0;
+    int qos = ringCase == RingDataWindow && endpoint.published % 3 == 1;
+    unsigned length = action ? 40 : qos ? 2346 : 84;
+    unsigned header = qos ? 26 : 24, padded = qos ? 28 : 24;
+    CHECK(WfTxGet16(table + 2 * slot) == length && WfTxGet16(tfd) == 3);
+    CHECK(WfTxGet16(tfd + 2) == 20 && HostQword(tfd + 4) == slab->logical + offset);
+    CHECK(WfTxGet16(tfd + 12) == 12 + padded && HostQword(tfd + 14) == slab->logical + offset + 20);
+    CHECK(WfTxGet16(tfd + 22) == length - header &&
+          HostQword(tfd + 24) == slab->logical + offset + 32 + padded);
+    CHECK(cmd[32] == (action ? 208 : qos ? 136 : 8));
+    if (qos) CHECK(!cmd[58] && !cmd[59] && cmd[2379] == 0x7a);
+    CHECK(cmd[0] == 0x1c && cmd[2] == (UCHAR)current && cmd[3] == queue);
+    CHECK(!memcmp(cmd + 36, peer, 6) && !memcmp(cmd + 42, sender, 6));
+    ++endpoint.notifications;
+    if (ringCase == RingSendPending) return STATUS_PENDING;
+    if (ringCase == RingSendRefused) return STATUS_UNSUCCESSFUL;
+    ++endpoint.published;
+    endpoint.position = position;
+    if (ringCase == RingSendLate) rig.time = deadline;
+    if (ringCase == RingSendMutated) tfd[20] ^= 1;
+    if (ringCase == RingSendGone) card.gone = 1;
+    if (ringCase == RingSendLost) rig.power.EvtDeviceSurpriseRemoval(d);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS TestRetirement(WDFDEVICE d, WF_PACKET_ID request, ULONGLONG deadline,
                                WF_SCHED_FENCE *out)
 {
     CHECK(d == rig.device && !rig.locked && !rig.irqLock && !rig.inIsr);
     CHECK(rig.time < deadline && deadline == endpoint.expires);
     CHECK(endpoint.submitted == 2 * (endpoint.stopped + 1));
-    if (!endpoint.token) endpoint.token = owner->scheduler;
-    CHECK(owner->epoch == endpoint.epoch && owner->scheduler == endpoint.token);
-    CHECK(owner->operation == 1 && owner->previous == scheduler.queue);
-    CHECK(owner->boundary == endpoint.published && owner->position == scheduler.initial);
-    CHECK(owner->index == (UCHAR)(endpoint.epoch + 2 * endpoint.stopped + 1));
+    CHECK(request > endpoint.token && endpoint.position == scheduler.initial);
+    endpoint.token = request;
     ++endpoint.stopped;
     out->mapping = mockPort.request;
     out->serial = endpoint.stopped;
     out->slot = 3 + endpoint.submitted;
-    out->owner = *owner;
-    out->producer = endpoint.published;
-    out->consumer = endpoint.consumed;
+    out->request = request;
+    out->queue = scheduler.queue;
+    out->position = endpoint.position;
+    out->producer = endpoint.published - endpoint.base;
+    out->consumer = endpoint.consumed - endpoint.base;
     out->stopped = 1;
     if (ringCase == RingFenceRefused) return STATUS_NOT_SUPPORTED;
     if (ringCase == RingFenceOld) --out->mapping;
     if (ringCase == RingFenceSlot) --out->slot;
-    if (ringCase == RingFenceOwner) --out->owner.scheduler;
+    if (ringCase == RingFenceOwner) --out->request;
+    if (ringCase == RingFenceQueue) ++out->queue;
+    if (ringCase == RingFencePosition) ++out->position;
     if (ringCase == RingFenceProducer) out->producer -= 65536;
     if (ringCase == RingFenceConsumer) --out->consumer;
     if (ringCase == RingFenceLive) out->stopped = 0;
@@ -94,12 +141,13 @@ static NTSTATUS TestRetirement(WDFDEVICE d, const WF_RENEW_ID *owner, ULONGLONG 
     return STATUS_SUCCESS;
 }
 
-static const WF_SCHED_IO testRuntime = {TestPublish, TestRetirement};
+static const WF_SCHED_IO testRuntime = {TestPublish, TestDataPublish, TestRetirement};
 
 static void RingBegin(WF_PACKET_ID epoch)
 {
     memset(&endpoint, 0, sizeof(endpoint));
     endpoint.epoch = epoch;
+    endpoint.base = endpoint.published = endpoint.consumed = WfOwner(rig.device)->life.nextTx;
     memcpy(endpoint.image, RingMemory(), sizeof(endpoint.image));
     if (ringCase == RingOpenDirty) RingMemory()[32768 + 512] = 1;
     memset(&scheduler, 0, sizeof(scheduler));
@@ -173,6 +221,41 @@ static UCHAR *RingBlank(void)
     return p;
 }
 
+// Produce an ordinary receive page in the publication window. During
+// data submission an early matching result must stay ineligible.
+static void RingInjectWhileStaging(void *ctx)
+{
+    CardFence(ctx);
+    if (endpoint.injected) return;
+    if (ringCase == RingHiddenReply) {
+        if (!WfOwner(rig.device)->life.pending || ++mixFences != 3) return;
+        endpoint.injected = 1;
+        MixPage(0, 1);
+    } else {
+        unsigned slot = ringCase == RingStageAdd ? 6 : 5;
+        if (!RingMemory()[slot * 256u]) return;
+        endpoint.injected = 1;
+        InjectRx(0);
+    }
+}
+
+static void RingStaged(WF_OWNER *o, unsigned slot, unsigned published)
+{
+    CHECK(endpoint.injected && o->scheduler.staged == slot && !rig.renewQueued &&
+          endpoint.submitted == published && !o->data.control.length);
+    o->data.fence = CardFence;
+    if (ringCase == RingStageExpire) {
+        rig.time += 50000000;
+        CheckDeadline(o->packetTimer);
+        return;
+    }
+    MixService();
+    RuntimePacket(endpoint.epoch, 0);
+    CHECK(rig.renewQueued);
+    if (ringCase == RingStageMutation) RingMemory()[slot * 256u + 4] ^= 1;
+    RunRenewWorker();
+}
+
 // Only the long test walks all sends. Fault injection skips the prefix
 // and completes the last TX using the actual mapped receive path.
 static void RingSpan(WF_OWNER *o)
@@ -181,6 +264,7 @@ static void RingSpan(WF_OWNER *o)
     unsigned batch = ringCase == RingLap ? 32 : 1;
     if (ringCase != RingLap) {
         endpoint.published = endpoint.consumed = stop - 1;
+        o->scheduler.published = o->scheduler.confirmed = stop - 1 - endpoint.base;
         o->life.nextTx = o->data.firstTx = o->data.endTx = stop - 1;
         o->data.staged = (scheduler.initial - 1u) & 65535u;
     }
@@ -191,7 +275,7 @@ static void RingSpan(WF_OWNER *o)
             unsigned slot = (scheduler.initial + ticket) % 128u;
             UCHAR *cmd = WfDataBytes(&o->data, slot);
             CHECK(cmd[2] == (UCHAR)(scheduler.initial + ticket) && cmd[3] == scheduler.queue);
-            ++endpoint.published;
+            CHECK(endpoint.published == ticket + 1);
         }
         UCHAR *p = RingBlank();
         WF_PACKET_ID first = endpoint.consumed;
@@ -246,6 +330,8 @@ static void RingHandshake(WF_OWNER *o)
     if (ringCase == RingBadPtr) ++o->scheduler.next;
     if (ringCase == RingBadStage) ++mockPort.request;
     if (ringCase == RingDirtyTail) RingMemory()[32768 + 2560 + 24] = 1;
+    if (ringCase == RingStageBusy || ringCase == RingStageMutation ||
+        ringCase == RingStageExpire || ringCase == RingStageAdd) o->data.fence = RingInjectWhileStaging;
     if (ringCase == RingBacklog) {
         InjectRx(0);
         RunRenewWorker();
@@ -254,7 +340,10 @@ static void RingHandshake(WF_OWNER *o)
         RuntimePacket(epoch, 0);
     }
     RunRenewWorker();
-    if (ringCase == RingBadPtr || ringCase == RingBadStage || ringCase == RingDirtyTail) {
+    if (ringCase == RingStageBusy || ringCase == RingStageMutation || ringCase == RingStageExpire)
+        RingStaged(o, slot, before);
+    if (ringCase == RingBadPtr || ringCase == RingBadStage || ringCase == RingDirtyTail ||
+        ringCase == RingStageMutation || ringCase == RingStageExpire) {
         CHECK(endpoint.submitted == before);
         RingClosed(o);
         return;
@@ -299,6 +388,7 @@ static void RingHandshake(WF_OWNER *o)
         if (ringCase == RingPressure)
             for (unsigned i = 1; i <= 128; ++i) RuntimePacket(epoch, i);
     }
+    if (ringCase == RingRemoveSaved) ++o->data.control.reply[6];
     if (ringCase == RingRemoveReplayed) {
         RingReply(RingBlank(), slot, 0, 0);
         MixService();
@@ -314,10 +404,13 @@ static void RingHandshake(WF_OWNER *o)
         }
     }
     if (rig.renewQueued) RunRenewWorker();
+    if (ringCase == RingStageAdd) RingStaged(o, slot + 1, before + 1);
     if ((ringCase >= RingRemoveSlot && ringCase <= RingRemoveReplayed) ||
         (ringCase >= RingFenceRefused && ringCase <= RingFenceDeadline &&
          (ringCase != RingFenceRepeated || before > 1)) ||
-        ringCase == RingHeldChanged || (ringCase == RingRace && ringRace < RacePressure)) {
+        ringCase == RingHeldChanged || ringCase == RingRemoveSaved ||
+        ringCase == RingFenceQueue || ringCase == RingFencePosition ||
+        (ringCase == RingRace && ringRace < RacePressure)) {
         CHECK(endpoint.submitted == before + 1);
         RingClosed(o);
         return;
@@ -346,9 +439,10 @@ static void RingHandshake(WF_OWNER *o)
     if (ringCase == RingAddSlot) --p[6];
     MixService();
     if (ringCase == RingAddLate) rig.time = endpoint.expires;
+    if (ringCase == RingAddSaved) ++o->data.control.reply[6];
     if (ringCase == RingAddChanged) RingMemory()[32768 + 2560 + 2 * 24 + 8] ^= 1;
     if (rig.renewQueued) RunRenewWorker();
-    if (ringCase >= RingAddLate && ringCase <= RingAddSlot) {
+    if ((ringCase >= RingAddLate && ringCase <= RingAddSlot) || ringCase == RingAddSaved) {
         RingClosed(o);
         return;
     }
@@ -364,15 +458,119 @@ static void RingHandshake(WF_OWNER *o)
     MixResult(epoch, WfStreamEmpty, ~0ULL);
 }
 
+static void RingDataFault(WF_OWNER *o)
+{
+    WF_PACKET_ID epoch = endpoint.epoch;
+    if (ringCase == RingSendDirtyMap) ++card.memory.stage.block[WfDataSlab0 + 3].logical;
+    if (ringCase == RingSendMiscount) ++o->scheduler.published;
+    if (ringCase == RingAckMiscount || ringCase == RingAckMap || ringCase == RingNoRetry) {
+        RenewalTx(epoch, 0);
+        if (ringCase == RingAckMiscount) ++o->scheduler.confirmed;
+        if (ringCase == RingAckMap) ++card.memory.stage.block[WfDataTables].logical;
+        if (ringCase == RingNoRetry) {
+            MixTx(epoch - 1, WfPacketClosed, 0);
+            rig.time += 50000000;
+            CheckDeadline(o->packetTimer);
+            CHECK(rig.packets->expired(o->device, epoch));
+            MixTx(epoch, WfPacketClosed, 1);
+            CHECK(endpoint.notifications == 1 && !o->receiving);
+            return;
+        }
+        MixPage(0, 1);
+        MixService();
+    } else MixTx(epoch, WfPacketClosed, 0);
+    RingClosed(o);
+    unsigned issued = ringCase != RingSendDirtyMap && ringCase != RingSendMiscount;
+    CHECK(endpoint.notifications == issued && endpoint.submitted == 1 && !endpoint.stopped);
+    // An uncertain pointer write is never retried or cleared while mapped.
+    if (issued) CHECK(WfDataBytes(&o->data, 112)[0] == 0x1c);
+    else CHECK(!WfDataBytes(&o->data, 112)[0]);
+}
+
+static void RingWindow(WF_OWNER *o)
+{
+    WF_PACKET_ID epoch = endpoint.epoch;
+    UCHAR wire[4096];
+    for (unsigned i = 0; i < 128; ++i) {
+        unsigned type = i % 3 == 0 ? 208 : i % 3 == 1 ? 136 : 8;
+        unsigned length = (unsigned)PacketFixture(wire, type, 0, 0) - 72;
+        UCHAR *mac = wire + 72;
+        memcpy(mac + 4, peer, 6);
+        memcpy(mac + 10, sender, 6);
+        if (type == 136) {
+            mac[46] = 8;
+            mac[47] = 216;
+            mac[2345] = 0x7a;
+            length = 2346;
+        }
+        WF_TX_PLAN plan;
+        WF_PACKET_ID ticket;
+        CHECK(rig.packets->tx(rig.device, epoch, mac, length, 6, &ticket, &plan) ==
+              (type == 208 ? WfPacketAction : WfPacketData));
+        CHECK(ticket == i);
+    }
+    MixTx(epoch, WfPacketFull, 128);
+    CHECK(endpoint.notifications == 128 && o->scheduler.published == 128 && !o->scheduler.confirmed);
+    for (unsigned n = 0; n < 128; n += 32) {
+        UCHAR *p = RingBlank();
+        for (unsigned i = 0; i < 32; ++i) MixReply(p + i * 64, n + i, i & 1 ? 0x81 : 1);
+        endpoint.consumed += 32;
+        MixService();
+        CHECK(o->scheduler.confirmed == n + 32);
+    }
+    for (unsigned i = 0; i < 128; ++i) MixResult(epoch, i & 1 ? WfStreamDropped : WfStreamSent, i);
+    CHECK(!o->life.pending && !o->life.queue.waiting && endpoint.notifications == 128);
+}
+
 static void RingTest(WDFDEVICE d, int bound)
 {
     if (!RingOpenResult(d, bound)) return;
     WF_OWNER *o = WfOwner(d);
+    if (ringCase >= RingSendPending && ringCase <= RingNoRetry) {
+        RingDataFault(o);
+        return;
+    }
+    if (ringCase == RingDataWindow) {
+        RingWindow(o);
+        return;
+    }
+    if (ringCase == RingHiddenReply) {
+        mixFences = 0;
+        o->data.fence = RingInjectWhileStaging;
+        MixTx(endpoint.epoch, WfPacketData, 0);
+        CHECK(endpoint.injected && endpoint.published == 1);
+        o->data.fence = CardFence;
+        MixService();
+        MixResult(endpoint.epoch, WfStreamIgnored, ~0ULL);
+        CHECK(!o->scheduler.confirmed && o->life.pending == 1);
+        MixPage(0, 1);
+        MixService();
+        MixResult(endpoint.epoch, WfStreamSent, 0);
+        CHECK(o->scheduler.confirmed == 1);
+        return;
+    }
+    if (ringCase == RingStaleStart) {
+        // A session that ended partway through a window must not change
+        // the new device's first position or reset the host ticket.
+        unsigned base = endpoint.epoch == 1 ? 0 : 17;
+        CHECK(endpoint.base == base && !o->scheduler.published && !o->scheduler.confirmed);
+        for (unsigned i = 0; i < 17; ++i) {
+            MixTx(endpoint.epoch, WfPacketData, base + i);
+            MixPage(i, 1);
+            ++endpoint.consumed;
+            MixService();
+            MixResult(endpoint.epoch, WfStreamSent, base + i);
+        }
+        CHECK(o->scheduler.confirmed == 17);
+        return;
+    }
     if (ringCase == RingSleep && endpoint.epoch == 2) {
         CHECK(o->life.nextTx == 65536 && !o->data.control.ready && endpoint.submitted == 1);
         MixTx(1, WfPacketClosed, 65536);
         MixResult(1, WfStreamClosed, ~0ULL);
-        endpoint.published = endpoint.consumed = 65536;
+        CHECK(!o->scheduler.published && !o->scheduler.confirmed && endpoint.base == 65536);
+        RingSpan(o);
+        RingHandshake(o);
     } else {
         unsigned count = ringCase == RingLap ? 30u : ringCase == RingFenceRepeated ? 2u : 1u;
         for (unsigned n = 0; n < count; ++n) {
@@ -383,13 +581,16 @@ static void RingTest(WDFDEVICE d, int bound)
     if (ringCase == RingLap) {
         RingSpan(o);
         CHECK(endpoint.published == 2031616 && endpoint.consumed == 2031616 &&
+              endpoint.notifications == 2031616 && o->scheduler.confirmed == 2031616 &&
               endpoint.submitted == 61 && endpoint.stopped == 30 && endpoint.rx == 90);
         MixTx(endpoint.epoch, WfPacketClosed, 2031616);
         CHECK(o->receiving && !rig.renewQueued && !memcmp(endpoint.image, RingMemory(), sizeof(endpoint.image)));
     } else if (o->receiving && !o->life.queue.renewing) {
-        RenewalTx(endpoint.epoch, endpoint.published);
-        RenewalReply(RingBlank(), (unsigned)endpoint.published, 1);
+        WF_PACKET_ID ticket = endpoint.published;
+        RenewalTx(endpoint.epoch, ticket);
+        RenewalReply(RingBlank(), (unsigned)ticket, 1);
+        ++endpoint.consumed;
         MixService();
-        MixResult(endpoint.epoch, WfStreamSent, endpoint.published);
+        MixResult(endpoint.epoch, WfStreamSent, ticket);
     }
 }

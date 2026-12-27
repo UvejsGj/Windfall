@@ -536,7 +536,7 @@ int wmain(int argc, wchar_t **argv)
     renewCase = 0;
     source.runtime = &testRuntime;
     for (ringCase = 1; ringCase < RingEnd; ++ringCase) {
-        Run(Normal, ringCase == RingSleep ? 2 : 1);
+        Run(Normal, ringCase == RingSleep || ringCase == RingStaleStart ? 2 : 1);
     }
     printf("PASS: %u mapped scheduler cases, 61 control commands and 2031616 sends. RAM only.\n",
            (unsigned)RingEnd - 1);

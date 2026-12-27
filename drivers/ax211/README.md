@@ -7,6 +7,11 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+The simulated card now [checks outgoing packets](../../docs/ax211.md#mapped-scheduler-commands)
+directly in the driver's buffers. It keeps its own count of packets
+it has finished reading. Before Windfall reuses the buffers, both
+sides have to agree that every packet is accounted for.
+
 In one Windows test, Windfall sent over two million packets while
 keeping incoming packets in order. It [switched send queues](../../docs/ax211.md#safe-send-queue-renewal)
 30 times. When it ran out of safe choices, it stopped sending and
