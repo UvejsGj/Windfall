@@ -14,6 +14,7 @@
 typedef struct {
     WF_LIFE life;
     WF_PACKET_PORT data;
+    WF_SCHED_RING scheduler;
     BOOLEAN receiving, pressure, resumeRx;
     unsigned lag;
     WDFDEVICE device;
@@ -109,7 +110,7 @@ static void NoPacketDetach(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 const WF_RADIO_SOURCE *WfLifecycleControl(void)
 {
     static const WF_RADIO_SOURCE source = {NULL, NULL, 0, 0, ControlIssue, ControlPage,
-                                           ControlChannels, NoPacketRadio, NoPacketDetach, NULL};
+                                           ControlChannels, NoPacketRadio, NoPacketDetach, NULL, NULL};
     return &source;
 }
 
@@ -216,7 +217,10 @@ static const WF_LIFE_OPS Ops = {Lost, Bind, Start, Identify, Stop, Offline, Clos
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfLifecycleCreate(PWDFDEVICE_INIT *init, const WF_RADIO_SOURCE *source, WDFDEVICE *device)
 {
-    if (!init || !*init || !device) return STATUS_INVALID_PARAMETER;
+    if (!init || !*init || !device || !source) return STATUS_INVALID_PARAMETER;
+    if (source->runtime &&
+        (source->issue != ControlIssue || source->renew || !source->runtime->publish ||
+         !source->runtime->retire)) return STATUS_INVALID_PARAMETER;
     WF_IMAGE info;
     NTSTATUS status = CheckSource(source, &info);
     if (!NT_SUCCESS(status)) return status;
@@ -331,6 +335,7 @@ static void PacketAccess(WF_OWNER *o, BOOLEAN allow)
         // Forget views under the same lock before the mapping is revoked.
         // The DMA owner alone clears mapped pages after shutdown.
         RtlSecureZeroMemory(&o->data, sizeof(o->data));
+        RtlSecureZeroMemory(&o->scheduler, sizeof(o->scheduler));
     }
     WdfWaitLockRelease(o->packetLock);
     // The closed gate prevents enqueue after cancellation. Never flush
@@ -371,6 +376,7 @@ static void PacketLeave(WF_OWNER *o)
     WdfWaitLockRelease(o->packetLock);
 }
 
+#include "scheduler-ring.h"
 #include "receive-work.h"
 #include "renew-work.h"
 
@@ -396,7 +402,7 @@ static VOID CheckLag(WDFTIMER timer)
 // legacy CPU replay and batch entry points even after a terminal fault.
 static WF_LIFE *ManualPackets(WF_OWNER *o)
 {
-    return o->packetAccess && !o->data.automatic ? &o->life : NULL;
+    return o->packetAccess && !o->data.automatic && !o->scheduler.mapping ? &o->life : NULL;
 }
 
 _Use_decl_annotations_
@@ -461,6 +467,7 @@ int WfLifecycleBindStation(WDFDEVICE device, WF_PACKET_ID epoch, const unsigned 
                 WfDataOpen(&o->data, &o->life, epoch, plan, &t->io.memory->rx,
                            &t->io.memory->stage.block[WfDataTables], t->io.view,
                            t->consumed, t->used, t->io.fence, t->io.ctx);
+        if (bound && o->source.runtime) bound = SchedulerOpen(o, t);
         if (!bound) WfLifeDrain(&o->life);
     }
     PacketLeave(o);
@@ -539,10 +546,12 @@ WF_PACKET_KIND WfLifecycleTx(WDFDEVICE device, WF_PACKET_ID epoch,
     WF_LIFE *l = o->packetAccess ? &o->life : NULL;
     WF_TX_RECORD record;
     if (o->receiving && RxStep(o, WfRxCheck) == WfRxFailed) FailReceive(o);
+    if (o->source.runtime && (!o->receiving || !o->data.automatic || !o->data.duplex ||
+        !o->data.scheduler || o->data.scheduler != o->scheduler.token)) l = NULL;
     WF_PACKET_KIND kind = o->source.issue == ControlIssue ?
         WfDataSend(&o->data, l, epoch, NULL, frame, length, channel, ticket, plan, &record) :
         WfLifeTx(l, epoch, frame, length, channel, ticket, plan);
-    if (kind == WfPacketFull && o->receiving && o->source.renew && o->data.duplex &&
+    if (kind == WfPacketFull && o->receiving && (o->source.renew || o->source.runtime) && o->data.duplex &&
         WfRenewDue(&o->data, &o->life)) {
         WF_RENEW_STATE state = WfRenewBegin(&o->data, &o->life, epoch, o->watch.sample);
         if (state == WfRenewFailed) kind = WfPacketClosed;
@@ -716,8 +725,20 @@ static WF_STREAM_RESULT ReceiveMapped(WDFDEVICE device, const WF_STREAM_CONTEXT 
     WF_OWNER *o = WfOwner(device);
     PacketEnter(o, 0);
     WF_LIFE *l = o->packetAccess ? &o->life : NULL;
-    WF_STREAM_RESULT result = l && !Lost(o) ?
-        WfDataReceive(&o->data, l, origins, records, 0) : WfStreamClosed;
+    WF_STREAM_RESULT result = WfStreamClosed;
+    if (l && !Lost(o) && (!o->source.runtime || (!o->data.automatic && origins &&
+        origins->epoch == o->data.epoch && o->life.queue.phase == WfQueueOpening &&
+        o->data.control.length))) {
+        if (o->source.runtime && !SchedulerOpening(o)) WfLifeDrain(l);
+        else result = WfDataReceive(&o->data, l, origins, records, 0);
+        if (o->source.runtime && result == WfStreamQueued) {
+            if (!SchedulerOpening(o) ||
+                !SchedulerClock(o, (l->queue.waitingSince + WF_PACKET_WAIT_MS) * 10000ULL)) {
+                WfLifeDrain(l);
+                result = WfStreamClosed;
+            } else RtlZeroMemory(&o->data.control, sizeof(o->data.control));
+        }
+    }
     if ((result == WfStreamQueued || result == WfStreamFull) &&
         WfLifeWake(l, o->data.epoch, wake) == WfServiceClosed) result = WfStreamClosed;
     PacketLeave(o);

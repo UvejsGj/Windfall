@@ -10,6 +10,13 @@ typedef char WF_TX_LAYOUT_FITS[
     WF_RX_PAGE + WF_PACKET_WINDOW * WF_TFH_BYTES == WF_DATA_TABLE_BYTES &&
     WF_PACKET_WINDOW == WF_RX_SEED && WF_RX_COPY_BYTES == WF_RX_PAGE ? 1 : -1];
 
+// One solicited scheduler response at a time. The passive owner sets
+// slot and length before publishing the descriptor. No wire address.
+typedef struct {
+    unsigned slot, length, ready;
+    unsigned char reply[16];
+} WF_SCHED_RESPONSE;
+
 typedef struct {
     const WF_RX *rx;
     unsigned char *tables, *slab[WF_DATA_SLABS];
@@ -33,6 +40,7 @@ typedef struct {
     // identical page and the same issue cutoffs may be retried.
     unsigned held, heldTag;
     WF_PACKET_ID issuedTx, issuedRx;
+    WF_SCHED_RESPONSE control;
     WF_STREAM_CONTEXT origins[WF_PAGE_RECORDS];
     unsigned char add[36], copy[WF_RX_PAGE];
 } WF_PACKET_PORT;
@@ -352,12 +360,19 @@ static inline int WfDataConfirm(WF_PACKET_PORT *p, WF_LIFE *l, unsigned records,
     return next == end && WfDataRetire(p, l) && p->firstTx == end;
 }
 
+static inline int WfDataControl(const WF_SCHED_RESPONSE *c, const unsigned char *r, unsigned n)
+{
+    return !c->ready && c->slot && c->slot < 128 && (n == 8 || n == 16) &&
+           n == c->length && WfDword(r) == n - 4 && r[4] == 0x17 && r[5] == 5 &&
+           r[6] == c->slot && !r[7];
+}
+
 // Reserve one software ticket per MPDU, independently of the single
 // hardware page carrying the records. Only duplex admits solicited TX.
 static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
                                                unsigned *count, unsigned *bytes)
 {
-    unsigned frames = 0;
+    unsigned frames = 0, control = WF_RX_PAGE, priorBytes = 0;
     *count = *bytes = 0;
     if (!WfLifeCurrent(l, p->epoch) || l->queue.staged || (!p->duplex && l->pending) ||
         (p->scheduler && !WfDataQueueIdentity(p, l)) ||
@@ -378,6 +393,14 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
         if (offset + n > WF_RX_PAGE || !WfFwRecord(r, n) ||
             (!r[5] && (r[4] == 1 || r[4] == 2)) || (r[4] == 0xfe && r[5] == 12) ||
             *count == WF_PAGE_RECORDS) return WfStreamClosed;
+        if (r[4] == 0x17 && r[5] == 5) {
+            if (!p->duplex || !p->scheduler || !l->queue.renewing ||
+                control != WF_RX_PAGE || !WfDataControl(&p->control, r, n)) return WfStreamClosed;
+            control = offset;
+            priorBytes = *bytes;
+            *bytes = offset + n;
+            continue;
+        }
         WF_STREAM_CONTEXT *o = &p->origins[(*count)++];
         memset(o, 0, sizeof(*o));
         o->epoch = p->epoch;
@@ -391,10 +414,20 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
         }
         *bytes = offset + n;
     }
-    if (!*count) return WfStreamClosed;
+    if (!*count && control == WF_RX_PAGE) return WfStreamClosed;
     unsigned space = WF_STREAM_DEPTH - l->stream->count;
     if (frames > WF_PACKET_WINDOW - l->rx->pending || *count > space ||
-        (*count == space && p->origins[*count - 1].generation == ~0ULL)) return WfStreamFull;
+        (*count && *count == space && p->origins[*count - 1].generation == ~0ULL)) return WfStreamFull;
+    // Preserve the original copy through every retry. Only after checking
+    // the whole page and available space can we remove the control record.
+    unsigned char response[16] = {0};
+    if (control != WF_RX_PAGE) {
+        memcpy(response, p->copy + control, p->control.length);
+        if (*bytes > control + WF_STREAM_ALIGN) {
+            *bytes -= WF_STREAM_ALIGN;
+            memmove(p->copy + control, p->copy + control + WF_STREAM_ALIGN, *bytes - control);
+        } else *bytes = priorBytes;
+    }
     for (unsigned i = 0; i < *count; ++i) {
         WF_STREAM_CONTEXT *o = &p->origins[i];
         if (o->rxTicket == ~0ULL) continue;
@@ -403,10 +436,13 @@ static inline WF_STREAM_RESULT WfDataAutoPage(WF_PACKET_PORT *p, WF_LIFE *l,
             return WfStreamClosed;
         o->cd[4] = post.bytes[0];
     }
-    WF_STREAM_RESULT result = WfLifeSubmitPage(l, p->origins, *count, p->copy, *bytes);
-    if (result != WfStreamQueued ||
-        (next != p->firstTx && !WfDataConfirm(p, l, *count, next))) return WfStreamClosed;
-    return result;
+    if (*count && (WfLifeSubmitPage(l, p->origins, *count, p->copy, *bytes) != WfStreamQueued ||
+        (next != p->firstTx && !WfDataConfirm(p, l, *count, next)))) return WfStreamClosed;
+    if (control != WF_RX_PAGE) {
+        memcpy(p->control.reply, response, sizeof(response));
+        p->control.ready = 1;
+    }
+    return WfStreamQueued;
 }
 
 // Manual mode accepts the exact count supplied by the trusted producer.
@@ -447,6 +483,15 @@ static inline WF_STREAM_RESULT WfDataReceive(WF_PACKET_PORT *p, WF_LIFE *l,
     if (p->automatic) {
         result = WfDataAutoPage(p, l, &records, &bytes);
         goto admitted;
+    }
+    // The first ADD is consumed before automatic IRQ service is enabled.
+    // Translate only its verified physical slot into the host request index.
+    if (p->control.length) {
+        if (capture || records != 1 || l->queue.phase != WfQueueOpening ||
+            !origin || origin->phyAccepted != 1 || origin->generation != ~0ULL ||
+            origin->rxTicket != ~0ULL || p->control.length != 16 ||
+            !WfDataControl(&p->control, p->copy, 16)) goto fail;
+        p->copy[6] = l->queue.requestIndex;
     }
     for (unsigned i = 0; i < records; ++i) {
         unsigned offset = WfStreamAlign(bytes);

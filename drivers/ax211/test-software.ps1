@@ -190,6 +190,12 @@ try {
             $results.counts.renewalSendsPerRun = 2031616
             $null = Assert-SoftwareLog 'libraries' '^PASS: 128 threaded renewal races, both scheduler commands\. RAM only\.$' 2
             $results.counts.renewalRacesPerRun = 128
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 50 mapped scheduler cases, 61 control commands and 2031616 sends\. RAM only\.$' 2
+            $results.counts.mappedSchedulerCasesPerRun = 50
+            $results.counts.mappedSchedulerCommandsPerRun = 61
+            $results.counts.mappedSchedulerSendsPerRun = 2031616
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 64 independent retirement races\. RAM only\.$' 2
+            $results.counts.retirementRacesPerRun = 64
             $results.counts.receiveIrqScenariosPerRun = 19
             $results.counts.receiveIrqFramesPerRun = 8200
             $null = Assert-SoftwareLog 'libraries' '^PASS: 158 DMA faults,' 2

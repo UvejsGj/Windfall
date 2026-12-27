@@ -49,6 +49,31 @@ typedef struct {
     int (*startDuplex)(WDFDEVICE, WF_PACKET_ID);
 } WF_RADIO_PACKETS;
 
+// A command completion cannot establish retirement of the data DMA.
+// The separate stop observer must supply independent unwrapped positions
+// and a strictly advancing fence for this exact mapping and REMOVE.
+typedef struct {
+    WF_RENEW_ID owner;
+    WF_PACKET_ID mapping, serial, producer, consumer;
+    unsigned slot, stopped;
+} WF_SCHED_FENCE;
+
+typedef struct {
+    // Nonblocking pointer publication under the packet lock. No reentry.
+    // The provider must reject loss or expiry at the point of publication.
+    NTSTATUS (*publish)(WDFDEVICE, unsigned, ULONGLONG);
+    // Synchronous at PASSIVE_LEVEL without either lock. No retained
+    // pointers or PnP reentry. Success requires positive DMA retirement.
+    NTSTATUS (*retire)(WDFDEVICE, const WF_RENEW_ID *, ULONGLONG, WF_SCHED_FENCE *);
+} WF_SCHED_IO;
+
+typedef struct {
+    WF_RENEW_COMMAND command;
+    WF_PACKET_ID mapping, epoch, token, fence;
+    unsigned char *ring;
+    unsigned next, retiring;
+} WF_SCHED_RING;
+
 // The caller owns immutable images for the entire device lifetime. Operations
 // are synchronous at PASSIVE_LEVEL with a common absolute deadline in 100 ns
 // units. No operation may retain a buffer or use it for DMA. Issue snapshots
@@ -68,6 +93,8 @@ typedef struct {
     // held. Return an issue-bound result before the absolute deadline.
     // Cannot keep either pointer or call back into PnP. NULL keeps the cap.
     NTSTATUS (*renew)(WDFDEVICE, const WF_RENEW_COMMAND *, ULONGLONG, WF_RENEW_REPLY *);
+    // Alternative mapped scheduler. The inert Windows source supplies neither.
+    const WF_SCHED_IO *runtime;
 } WF_RADIO_SOURCE;
 
 // Inspect the whole frozen page before accepting a matching record. An

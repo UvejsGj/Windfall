@@ -11,7 +11,7 @@
 #define WF_SCRATCH_FULL (WF_SCRATCH_BYTES + 8u * 8u)
 #define WF_COMMAND_BYTES (128u * 256u)
 // Keep the published ring and scratch lengths unchanged. Reserve private,
-// device-read-only tails for calibration and four non-recycled commands.
+// device-read-only tails for calibration and non-recycled commands.
 #define WF_FRAGMENT_BYTES (4u * WF_RX_PAGE)
 #define WF_SCRATCH_ALLOC (2u * WF_RX_PAGE + 2u * WF_FRAGMENT_BYTES)
 #define WF_COMMAND_ALLOC (WF_COMMAND_BYTES + WF_RX_PAGE)

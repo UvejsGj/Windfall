@@ -338,6 +338,7 @@ static void Detach(WDFDEVICE d)
 #include "receive-irq-tests.h"
 #include "mixed-irq-tests.h"
 #include "renewal-tests.h"
+#include "scheduler-ring-tests.h"
 
 // Traverse the packet entry points handed to the provider, with no direct
 // calls to helpers on the happy path. Leave a TX outstanding for suspend.
@@ -348,8 +349,13 @@ static void Traffic(WDFDEVICE d, WF_PACKET_ID expected)
     WF_QUEUE_PLAN plan;
     WF_PACKET_ID epoch = p->open(d, sender, peer, 6, 20, &plan);
     CHECK(epoch == expected);
+    if (ringCase) RingBegin(epoch);
     if (dataFault == DataMap) ++card.memory.stage.block[WfDataSlab0].logical;
     int bound = p->bind(d, epoch, station, sizeof(station), &plan);
+    if (ringCase) {
+        RingTest(d, bound);
+        return;
+    }
     if (dataFault == DataMap) {
         CHECK(!bound && WfOwner(d)->life.queue.phase == WfQueueOff);
         return;
@@ -438,6 +444,10 @@ static void Run(int fault, unsigned cycles)
         }
         CHECK(rig.power.EvtDeviceD0ExitPreInterruptsDisabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
         if (renewRace) CheckRenewRace(d);
+        if (ringCase) {
+            CHECK(!o->scheduler.mapping && !o->scheduler.ring && !o->data.control.length);
+            CHECK(rig.joined == (unsigned)(ringRace == RacePower) && !TestRenewJoin());
+        }
         if (irqCase) {
             unsigned accesses = hw.reads + hw.writes;
             CHECK(!irqStub.runtime.active && !o->receiving);
@@ -473,7 +483,7 @@ int wmain(int argc, wchar_t **argv)
     CHECK(DriverEntry(&obj, &path) == STATUS_NOT_SUPPORTED && !rig.add);
     PUCHAR fw = LoadFixture(argv[1], WF_UCODE_SIZE);
     PUCHAR pnvm = LoadFixture(argv[2], WF_PNVM_SIZE);
-    source = (WF_RADIO_SOURCE){fw,pnvm,WF_UCODE_SIZE,WF_PNVM_SIZE,Issue,ReadPage,Channels,Attach,Detach,NULL};
+    source = (WF_RADIO_SOURCE){fw,pnvm,WF_UCODE_SIZE,WF_PNVM_SIZE,Issue,ReadPage,Channels,Attach,Detach,NULL,NULL};
     WF_IMAGE info;
     CHECK(CheckSource(&source, &info) == STATUS_SUCCESS);
     CHECK(WfParsePnvm(pnvm, WF_PNVM_SIZE, &info, &profiles));
@@ -524,6 +534,18 @@ int wmain(int argc, wchar_t **argv)
     renewRace = 0;
     source.renew = NULL;
     renewCase = 0;
+    source.runtime = &testRuntime;
+    for (ringCase = 1; ringCase < RingEnd; ++ringCase) {
+        Run(Normal, ringCase == RingSleep ? 2 : 1);
+    }
+    printf("PASS: %u mapped scheduler cases, 61 control commands and 2031616 sends. RAM only.\n",
+           (unsigned)RingEnd - 1);
+    ringCase = RingRace;
+    for (ringRace = 1; ringRace < RaceEnd; ++ringRace)
+        for (unsigned repeat = 0; repeat < 8; ++repeat) Run(Normal, 1);
+    printf("PASS: %u independent retirement races. RAM only.\n", ((unsigned)RaceEnd - 1) * 8);
+    ringCase = ringRace = 0;
+    source.runtime = NULL;
     irqCase = 0;
     for (card.fault = 1; card.fault < PortEnd; ++card.fault) Run(End, 1);
     printf("PASS: PCIe control transport, 4 profiles and %d injected faults. RAM only.\n", PortEnd-1);

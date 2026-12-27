@@ -74,6 +74,7 @@ static void ServiceReceive(WF_OWNER *o)
     }
     WF_RX_EVENT end = RxStep(o, o->pressure ? WfRxPause : WfRxEnd);
     ContinueReceive(o, end, !pages && (begin == WfRxMore || (o->lag && o->lag < 4)));
+    SchedulerWake(o);
 }
 
 static void WakeReceive(WDFDEVICE device)
@@ -94,6 +95,7 @@ static int StartReceiveMode(WDFDEVICE device, WF_PACKET_ID epoch, unsigned duple
     PacketEnter(o, 0);
     int ok = 0;
     if (o->packetAccess && !o->receiving && !p->automatic && p->rx &&
+        (!o->source.runtime || (duplex && !p->control.length && SchedulerMapping(o))) &&
         p->epoch == epoch && WfLifeCurrent(&o->life, epoch) && !p->held &&
         (!duplex || (o->watch.epoch == epoch && p->firstTx == o->life.queue.first &&
                      p->endTx == p->firstTx && p->endTx == o->life.nextTx)) &&
@@ -103,7 +105,8 @@ static int StartReceiveMode(WDFDEVICE device, WF_PACKET_ID epoch, unsigned duple
         p->duplex = duplex;
         p->published = WF_RX_SEED;
         if (p->taken > WF_RX_SEED || !WfDataHead(p) || p->observed != p->taken ||
-            (duplex && o->source.renew && !WfRenewEnable(p, &o->life, NextRequest()))) {
+            (duplex && o->source.renew && !WfRenewEnable(p, &o->life, NextRequest())) ||
+            (o->source.runtime && !WfRenewEnable(p, &o->life, o->scheduler.token))) {
             FailReceive(o);
         } else {
             o->receiving = TRUE;
