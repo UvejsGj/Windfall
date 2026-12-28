@@ -163,10 +163,16 @@ try {
     Invoke-SoftwareStep 'baseline' {
         & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $base -BuildReceiveDriver
     }
+    Invoke-SoftwareStep 'intel-radio-policy' {
+        & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output "$run/intel" -IntelRadioOnly -SanitizeHostTests
+        $results.sha256.intelDiagnostic = (Get-FileHash -LiteralPath "$run/intel/WindfallIntelRadio.exe").Hash
+    }
     Invoke-SoftwareStep 'libraries' {
         & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $full -BuildReceiveDriver -BuildLifecycleLibrary -BuildControllerLibrary -SanitizeHostTests @fixtureArgs
     }
     Invoke-SoftwareStep 'driver-boundaries' {
+        $null = Assert-SoftwareLog 'intel-radio-policy' '^PASS: 64 PHY sizes, target changes, notification ordering and counter bounds\. No WLAN calls\.$' 2
+        $results.counts.intelPhySizesPerRun = 64
         & "$PSScriptRoot/test-lab-state.ps1"
         $null = Assert-SoftwareLog 'baseline' '^PASS: Windows allocation samples, bounded memory descriptors and BAR checks\. No device access\.$'
         $null = Assert-SoftwareLog 'libraries' '^PASS: Windows allocation samples, bounded memory descriptors and BAR checks\. No device access\.$' 2

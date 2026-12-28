@@ -7,6 +7,7 @@ param(
     [switch] $SanitizeHostTests,
     [switch] $ProbeCallbacksOnly,
     [switch] $MappedHostOnly,
+    [switch] $IntelRadioOnly,
     [switch] $BuildReceiveDriver,
     [switch] $BuildStartupLibrary,
     [switch] $BuildControllerLibrary,
@@ -18,7 +19,8 @@ param(
     [string] $PnvmFixture
 )
 $ErrorActionPreference = 'Stop'
-if (($ProbeCallbacksOnly -or $MappedHostOnly) -and (($ProbeCallbacksOnly -and $MappedHostOnly) -or
+$hostModes = [int]$ProbeCallbacksOnly.IsPresent + [int]$MappedHostOnly.IsPresent + [int]$IntelRadioOnly.IsPresent
+if ($hostModes -and ($hostModes -gt 1 -or
     $BuildReceiveDriver -or $BuildStartupLibrary -or
     $BuildControllerLibrary -or $BuildPhysicalLibrary -or $BuildLifecycleLibrary -or
     $PrepareProbeSubmission -or $ProbeLinkRoot -or $FirmwareFixture -or $PnvmFixture)) {
@@ -43,6 +45,43 @@ $wdkHeaders = @('/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
 $userPaths = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
     "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64")
+
+if ($IntelRadioOnly) {
+    # Never launch the live diagnostic from a build. The offline fixture
+    # has no WLAN import and exercises only the evidence rules.
+    $windows = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
+    foreach ($name in @('intel-scan-tests','WindfallIntelRadio')) {
+        $unit = if ($name -eq 'WindfallIntelRadio') { 'intel-radio' } else { $name }
+        $libs = if ($name -eq 'WindfallIntelRadio') {
+            @('wlanapi.lib','cfgmgr32.lib','advapi32.lib','iphlpapi.lib','ole32.lib')
+        } else { @() }
+        & "$tools\cl.exe" @common @windows "$PSScriptRoot\$unit.c" "/Fo$bin\$name.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userPaths @libs
+        if ($LASTEXITCODE) { throw "$name compilation failed." }
+    }
+    $imports = & "$tools\dumpbin.exe" /nologo /imports "$bin\WindfallIntelRadio.exe"
+    if ($LASTEXITCODE) { throw 'Cannot check Native Wi-Fi imports.' }
+    $wlanCalls = foreach ($line in $imports) {
+        if ($line -match '^\s+[0-9A-Fa-f]+\s+(Wlan\w+)\s*$') { $Matches[1] }
+    }
+    $expected = 'WlanOpenHandle','WlanCloseHandle','WlanQueryInterface','WlanFreeMemory','WlanRegisterNotification','WlanScan'
+    if (!$wlanCalls -or (Compare-Object $expected $wlanCalls -CaseSensitive)) { throw 'Unexpected Native Wi-Fi imports.' }
+    $deps = & "$tools\dumpbin.exe" /nologo /dependents "$bin\intel-scan-tests.exe"
+    if ($LASTEXITCODE -or ($deps -match 'wlanapi\.dll')) { throw 'Offline tests cannot depend on WLAN.' }
+    & "$bin\intel-scan-tests.exe"
+    if ($LASTEXITCODE) { throw 'Intel radio policy tests failed.' }
+    if ($SanitizeHostTests) {
+        & "$tools\cl.exe" @common @windows /fsanitize=address /Z7 "$PSScriptRoot\intel-scan-tests.c" "/Fo$bin\intel-asan.obj" "/Fe$bin\intel-asan.exe" /link /WX /debug /incremental:no @userPaths
+        if ($LASTEXITCODE) { throw 'Intel radio AddressSanitizer build failed.' }
+        $previous = $env:PATH
+        try {
+            $env:PATH = "$tools;$previous"
+            & "$bin\intel-asan.exe"
+            if ($LASTEXITCODE) { throw 'Intel radio AddressSanitizer tests failed.' }
+        } finally { $env:PATH = $previous }
+    }
+    Write-Output 'Built user-mode Intel diagnostic. No live test or scan performed.'
+    return
+}
 
 if ($MappedHostOnly) {
     # Match the Rust simulator's dynamic CRT. No kernel objects or import libraries.

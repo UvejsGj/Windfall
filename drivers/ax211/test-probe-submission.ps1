@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string] $Submission)
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $Submission).FullName
 $stage = "$root\probe"
-$sample = (New-Item -ItemType Directory -Path "$root\negative-$([guid]::NewGuid())").FullName
+$sample = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "Windfall-Probe-$([guid]::NewGuid())")).FullName
 function Assert-ProbeRejected([string] $message) {
     try {
         & "$PSScriptRoot\verify-signed-probe.ps1" -Submission $root -Returned $sample

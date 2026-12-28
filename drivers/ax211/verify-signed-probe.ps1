@@ -11,25 +11,15 @@ $signTool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$SdkVersion\x64\signto
 if ($SdkVersion -notmatch '^\d+\.\d+\.\d+\.\d+$' -or !(Test-Path -LiteralPath $signTool -PathType Leaf)) {
     throw 'Windows SDK SignTool is required.'
 }
-$root = (Get-Item -LiteralPath $Submission).FullName
-$folder = (Get-Item -LiteralPath $Returned).FullName
-$manifest = Get-Content -LiteralPath "$root\manifest.json" -Raw | ConvertFrom-Json
+. "$PSScriptRoot/probe-review.ps1"
+$root = (Get-WindfallRegularItem $Submission $true).FullName
+$folder = (Get-WindfallRegularItem $Returned $true).FullName
+$null = Read-WindfallProbeSubmission $root
 $expected = 'WindfallAx211.inf','WindfallAx211.sys','WindfallAx211.cat'
-if ($manifest.hardwareId -cne 'PCI\VEN_8086&DEV_7A70&SUBSYS_00948086&REV_11' -or
-    $manifest.cab -cne 'WindfallAx211-probe-unsigned.cab' -or
-    $manifest.sha256 -ne (Get-FileHash -LiteralPath "$root\WindfallAx211-probe-unsigned.cab").Hash) {
-    throw 'The original identity probe submission does not match its manifest.'
-}
 $entries = @(Get-ChildItem -LiteralPath $folder -Force)
 if (($entries | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) -or
     !$entries.Count -or (Compare-Object $expected @($entries.Name))) {
     throw 'Provide a separate folder containing only the returned INF, SYS and CAT.'
-}
-foreach ($name in $expected) {
-    $member = @($manifest.members | Where-Object { $_.file -ceq $name })
-    if ($member.Count -ne 1 -or $member[0].sha256 -ne (Get-FileHash -LiteralPath "$root\probe\$name").Hash) {
-        throw "Original build file changed. $name"
-    }
 }
 if ((Get-FileHash -LiteralPath "$folder\WindfallAx211.inf").Hash -ne
     (Get-FileHash -LiteralPath "$root\probe\WindfallAx211.inf").Hash) {

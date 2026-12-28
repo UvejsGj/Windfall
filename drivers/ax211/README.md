@@ -7,8 +7,13 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
-We [checked a real AX211 through Windows](../../docs/ax211.md#checking-a-real-ax211-with-intel-in-control)
-while Intel's Wi-Fi driver stayed online. Windows assigned the card three
+We [ran one Wi-Fi scan on a real AX211](../../docs/ax211.md#one-windows-scan-with-intels-driver)
+with Intel's driver in control. Windows reported completion in 1.14 seconds.
+Ethernet stayed connected. This confirms that Windows can request a scan.
+We still need to test AirDrop on this card.
+
+We also [checked how Windows set up the card](../../docs/ax211.md#checking-a-real-ax211-with-intel-in-control).
+Windows assigned the card three
 interrupts, which let the card signal Windows when it needs attention.
 We [tested that arrangement in software](../../docs/ax211.md#three-interrupt-software-test),
 including what happens when an error arrives at the same time as a packet.
@@ -18,7 +23,7 @@ or the card stops responding, Windfall stops startup. A simulated card
 passed 64 power cycles with the settings erased each time. We still need
 to verify the settings and signal delivery on a real AX211.
 
-The next physical test is a [chip identity check on a separate lab PC](../../docs/ax211.md#first-physical-test-with-secure-boot).
+The first test of Windfall's own driver is a [chip identity check on a separate lab PC](../../docs/ax211.md#first-physical-test-with-secure-boot).
 It needs a Microsoft-signed test package. Windfall hasn't run its own
 driver on the card yet. Keep Secure Boot enabled.
 
