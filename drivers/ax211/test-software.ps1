@@ -112,7 +112,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum -Rejected:$false
             if ($Mapped) {
                 $frames = [long][Math]::Ceiling($randomBytes / 2346.0)
-                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -RequireVectors
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -RequireVectors -RequireRouting
                 if ($trace.retired -ne $results.renewals[$Name].local) {
                     throw 'Local simulator and Windows callback renewal counts disagree.'
                 }
@@ -126,7 +126,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum 1 -Rejected
             if ($Mapped) {
                 $frames = [long][Math]::Ceiling(160MB / 2346.0)
-                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -Rejected -RequireVectors
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -Rejected -RequireVectors -RequireRouting
                 if ($trace.retired -ne $results.renewals[$Name].local) {
                     throw 'The fresh simulator and Windows callback renewal counts disagree.'
                 }
@@ -217,6 +217,26 @@ try {
             $results.counts.threeVectorRoutesPerRun = 3
             $null = Assert-SoftwareLog 'libraries' '^PASS: KMDF MSI-X callbacks, six enable and disable orders\. RAM only\.$' 2
             $results.counts.msixCallbackOrdersPerRun = 6
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 21 interrupted or invalid final enables\. No context published\.$' 2
+            $results.counts.msixRejectedEnablesPerRun = 21
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 8192 table and pending offsets, 14 interrupt mapping cases\. RAM only\.$' 2
+            $results.counts.msixWindowCasesPerRun = 14
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 16 post-reset routing and DMA handoffs\. RAM only\.$' 2
+            $results.counts.msixHandoffsPerRun = 16
+            $null = Assert-SoftwareLog 'libraries' '^PASS: AX211 routing after 64 resets, 270 removal points and 42 injected faults\. RAM only\.$' 2
+            $results.counts.msixResetsPerRun = 64
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 64 controller cycles with route loss and 8 failed starts\. RAM only\.$' 2
+            $results.counts.msixControllerCyclesPerRun = 64
+            $results.counts.msixFailedStartsPerRun = 8
+            $results.counts.msixRemovalPointsPerRun = 270
+            $results.counts.msixFaultsPerRun = 42
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 18 ownership and removal faults before stop or reset\. RAM only\.$' 2
+            $results.counts.msixStopFaultsPerRun = 18
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 69 transient controller changes blocked all later register access\. RAM only\.$' 2
+            $results.counts.msixControllerChangesPerRun = 69
+            $null = Assert-SoftwareLog 'libraries' '^PASS: 91 removal points and 12 mode or route faults before mapping\. RAM only\.$' 2
+            $results.counts.msixConfirmRemovalPointsPerRun = 91
+            $results.counts.msixConfirmFaultsPerRun = 12
             $results.counts.threeVectorGenerationsPerRun = 64
             $results.counts.mixedIrqSequenceSendsPerRun = 65536
             $null = Assert-SoftwareLog 'libraries' '^PASS: 52 scheduler renewal scenarios, 2031616 sustained sends\. RAM only\.$' 2

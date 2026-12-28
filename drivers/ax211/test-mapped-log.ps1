@@ -13,11 +13,11 @@ $finish = 'Round 3 completed in 580 ms.'
 $close = 'AX211 mapped close tx=85000 rx=81000 commands=3 retired=1'
 $valid = @($open,$loop,$open,$start,$renew,$receive,$finish,$close)
 $samples = @{complete = 0; invalid = 0}
-function Test-MappedSample([string]$Name, [string[]]$Lines, [bool]$Pass = $false, [switch]$Rejected, [switch]$RequireVectors) {
+function Test-MappedSample([string]$Name, [string[]]$Lines, [bool]$Pass = $false, [switch]$Rejected, [switch]$RequireVectors, [switch]$RequireRouting) {
     $path = Join-Path $folder "$Name.log"
     [IO.File]::WriteAllLines($path, $Lines)
     try {
-        $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log $path -MinimumFrames 75000 -Rejected:$Rejected -RequireVectors:$RequireVectors
+        $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log $path -MinimumFrames 75000 -Rejected:$Rejected -RequireVectors:$RequireVectors -RequireRouting:$RequireRouting
     } catch {
         if ($Pass -or $_.Exception.Message -notmatch '^Mapped ') { throw }
         ++$samples.invalid
@@ -26,6 +26,8 @@ function Test-MappedSample([string]$Name, [string[]]$Lines, [bool]$Pass = $false
     if (!$Pass -or $trace.rejected -ne [bool]$Rejected -or $trace.sent -ne 85000 -or $trace.received -ne 81000 -or
         $trace.retired -ne 1 -or $trace.commands -ne 3) { throw "Incorrect evidence in $Name." }
     if ($RequireVectors -and ($trace.vectors -ne 3 -or $trace.q0 -ne 166002)) { throw "Missing vector counts in $Name." }
+    if ($RequireRouting -and ($trace.ivarWrites -ne 8 -or $trace.alive -ne 1 -or
+        $trace.acknowledged -ne 166002)) { throw "Missing routing counts in $Name." }
     ++$samples.complete
 }
 Test-MappedSample valid $valid $true
@@ -69,5 +71,16 @@ Test-MappedSample staleVector ($three -replace 'q0=166002','q0=166001') -Require
 Test-MappedSample missingRenewals ($three -replace 'q0=96538','q0=96536') -RequireVectors
 Test-MappedSample carriedOver @($three[0],"$denied vectors=3 q0=96538","$ended vectors=3 q0=96538",
     $clean,"$open vectors=3 q0=96538",$three[4],$three[5],$fresh,$three[7]) -RequireVectors -Rejected
-if ($samples.complete -ne 4 -or $samples.invalid -ne 28) { throw 'Incomplete mapped trace fixtures.' }
+$routed = $three -replace 'q0=(\d+)$','q0=$1 ivar=8 alive=1 ack=$1'
+Test-MappedSample routed $routed $true -RequireRouting
+Test-MappedSample routedRetry @($routed[0],"$denied vectors=3 q0=96538 ivar=8 alive=1 ack=96538",
+    "$ended vectors=3 q0=96538 ivar=8 alive=1 ack=96538",$clean,$routed[2],$routed[4],$routed[5],$fresh,$routed[7]) $true -RequireRouting -Rejected
+Test-MappedSample noRoutes $three -RequireRouting
+Test-MappedSample noVectors $valid -RequireRouting
+Test-MappedSample lostRoutes ($routed -replace ' ivar=8 alive=1 ack=253','')
+Test-MappedSample partial ($routed -replace 'ivar=8','ivar=7') -RequireRouting
+Test-MappedSample duplicateBoot ($routed -replace 'alive=1','alive=2') -RequireRouting
+Test-MappedSample missingAck ($routed -replace 'ack=166002','ack=166001') -RequireRouting
+Test-MappedSample staleAck ($routed -replace 'ack=0','ack=253') -RequireRouting
+if ($samples.complete -ne 6 -or $samples.invalid -ne 35) { throw 'Incomplete mapped trace fixtures.' }
 Write-Output "PASS: $($samples.complete) complete and $($samples.invalid) invalid callback traces."

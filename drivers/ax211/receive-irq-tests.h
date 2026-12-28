@@ -43,6 +43,11 @@ static int RuntimeRead(void *ctx, unsigned reg, unsigned *v)
 {
     CHECK(ctx == &hw && !hw.failed && (rig.irqLock || rig.inIsr));
     ++hw.reads;
+    if (irqStub.csr) {
+        if (reg == WfBootCtrl) return WfMxRead(irqStub.csr, reg, v);
+        CHECK(reg == WfCause && WfMxCause(irqStub.csr, v) && *v == rig.rxCause);
+        return 1;
+    }
     if (reg == WfBootCtrl) {
         *v = irqCase == IrqOwnerLost && hw.injected ? 0 : WF_HOST_OWN;
         if (!*v) hw.failed = 1; // assert no further access, even to mask
@@ -74,16 +79,19 @@ static int RuntimeWrite(void *ctx, unsigned reg, unsigned v)
             hw.failed = 1;
             return 0;
         }
+        if (irqStub.csr) CHECK(WfMxMask(irqStub.csr, v));
         rig.rxMask = v;
         if (irqCase == IrqRearm && hw.injected == 1 && v == WF_RUNTIME_MASK)
             InjectRx(1); // head races the unmask, with no fresh interrupt
         break;
     case WfCause:
         CHECK(!rig.rxMask && v && !(v & ~WF_RUNTIME_MASK));
+        if (irqStub.csr) CHECK(WfMxAck(irqStub.csr, v));
         rig.rxCause &= ~v;
         break;
     case WfFlow:
         CHECK(!rig.rxMask && v == 0x40030000u);
+        if (irqStub.csr) CHECK(!irqStub.csr->fh);
         ++hw.flow;
         break;
     case WfRxProducer: {
@@ -137,7 +145,17 @@ static void RuntimeSignal(unsigned cause)
         CHECK(cause);
     }
     rig.rxCause |= cause;
+    // The mapped file harness uses the actual split route. The independent
+    // vector model above predicts the cause and counts every delivery.
+    if (irqStub.csr) {
+        CHECK(cause == WF_CAUSE_RX && irqStub.connected == 7 && rig.rxMask == WF_RUNTIME_MASK);
+        CHECK(irqStub.csr->window[0x80] == 0x80 && !(MX_HOST_CSR(0x2804) & 1));
+        CHECK(!MX_HOST_CSR(0x2810) && !MX_HOST_CSR(0x2800));
+        MX_HOST_CSR(0x2800) = 1;
+        MX_HOST_CSR(0x2810) = 1;
+    }
     int result = FireInterrupt(0);
+    if (irqStub.csr) CHECK(!MX_HOST_CSR(0x2810) && !MX_HOST_CSR(0x2800) && WfMxMasked(irqStub.csr));
     CHECK(result == (irqCase != IrqReadLost && irqCase != IrqOwnerLost) && rig.irqQueued);
     CHECK(!rig.rxMask || hw.failed);
 }
@@ -166,8 +184,13 @@ static void SetupRuntime(void)
         CHECK(LabBankOpen(&bank, &WfOwner(rig.device)->vectors, bank.generation + 1, labRoute));
     memset(&hw, 0, sizeof(hw));
     hw.published = WF_RX_SEED;
-    irqStub.enabled = TRUE;
-    irqStub.cycle.phase = WfServing;
+    if (irqStub.csr) {
+        CHECK(irqStub.enabled && irqStub.cycle.phase == WfServing && irqStub.cycle.irq.state == WfIdentified);
+        MX_HOST_CSR(0x2800) = 1;
+    } else {
+        irqStub.enabled = TRUE;
+        irqStub.cycle.phase = WfServing;
+    }
     irqStub.cycle.irq.io = (WF_START_IO){&hw, RuntimeRead, RuntimeWrite, RuntimeFence};
     irqStub.cycle.irq.rx = &card.memory.rx;
     irqStub.cycle.irq.state = WfIdentified;

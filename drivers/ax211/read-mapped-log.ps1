@@ -6,11 +6,12 @@ param(
     [Parameter(Mandatory)][string]$Log,
     [Parameter(Mandatory)][ValidateRange(1,2147483647)][long]$MinimumFrames,
     [switch]$Rejected,
-    [switch]$RequireVectors
+    [switch]$RequireVectors,
+    [switch]$RequireRouting
 )
 $ErrorActionPreference = 'Stop'
-$pattern = '^AX211 mapped (open|renew|receive|rejected|close) tx=(0|[1-9]\d*) rx=(0|[1-9]\d*) commands=([1-9]\d*) retired=(0|[1-9]\d*)(?: vectors=3 q0=(0|[1-9]\d*))?$'
-$vectors = $null
+$pattern = '^AX211 mapped (open|renew|receive|rejected|close) tx=(0|[1-9]\d*) rx=(0|[1-9]\d*) commands=([1-9]\d*) retired=(0|[1-9]\d*)(?: vectors=3 q0=(0|[1-9]\d*)(?: ivar=8 alive=1 ack=(0|[1-9]\d*))?)?$'
+$vectors = $routing = $null
 $session = 0
 $active = $started = $finished = $denied = $cleared = $false
 $tx = $rx = $renewals = $received = 0L
@@ -42,6 +43,12 @@ foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $Log).FullName)) {
         $q0 = [long]$Matches[6]
         if ($q0 -ne $sent + $taken + 2L * $retired) { throw 'Mapped interrupt count disagrees.' }
     }
+    $hasRouting = $Matches.ContainsKey(7)
+    if ($null -eq $routing) { $routing = $hasRouting }
+    if ($routing -ne $hasRouting -or ($RequireRouting -and !$routing)) {
+        throw 'Mapped post-reset route evidence missing or inconsistent.'
+    }
+    if ($routing -and [long]$Matches[7] -ne $q0) { throw 'Mapped hardware acknowledgements disagree.' }
     if ($eventName -eq 'open') {
         if ($active -or $session -ge 2 -or $sent -or $taken) { throw 'Mapped open is unexpected.' }
         $session++
@@ -86,4 +93,5 @@ if ($session -ne 2 -or $active -or !$finished -or !$renewals -or !$received -or
     $tx -lt $MinimumFrames -or $rx -lt $MinimumFrames) { throw 'Mapped transfer evidence is incomplete.' }
 $result = [ordered]@{ sent = $tx; received = $rx; retired = $renewals; commands = $commands; rejected = $denied }
 if ($vectors) { $result.vectors = 3; $result.q0 = $q0 }
+if ($routing) { $result.ivarWrites = 8; $result.alive = 1; $result.acknowledged = $q0 }
 [pscustomobject]$result

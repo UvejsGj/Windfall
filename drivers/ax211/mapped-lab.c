@@ -10,6 +10,47 @@
 static volatile LONG labActive;
 static PUCHAR labImage, labPnvm;
 static int labRejected;
+static volatile LONG labGone;
+static WF_MSIX_CSR labCsr;
+static WF_POWER labPower;
+
+// The lab supplies a RAM power bus and an inert startup context.
+// All three enable callbacks and the ISR are shared code.
+static void LabStartInterrupts(WDFDEVICE d)
+{
+    WF_VECTOR_SET *vectors = &WfOwner(d)->vectors;
+    labGone = 0;
+    labCsr = (WF_MSIX_CSR){(PUCHAR)mxPage, &labGone, (PUCHAR)mxWindow};
+    CHECK(NT_SUCCESS(WfStartupAssign(irqStub.primary, vectors, &labCsr)));
+    CHECK(MxPowerBegin(&labCsr, &labPower, 0));
+    CHECK(WfStartupBinding(irqStub.primary, vectors, &labCsr));
+    CHECK(WfMxConfigure(&labCsr, &labPower.identity, MxHostDelay) == WfRouteConfigured);
+    MxHostCheckRoutes();
+    CHECK(!WfMxLaunchable(&labCsr) && WfMxConfirm(&labCsr, MxHostDelay));
+    CHECK(mxDevice.requests == 2 && mxDevice.releases == 2 && mxDevice.readbacks == 4);
+    CHECK(WfStartupBinding(irqStub.primary, vectors, &labCsr) && WfMxLaunchable(&labCsr));
+    labCsr.ready = 1;
+    WF_CYCLE *c = &irqStub.cycle;
+    c->phase = WfPrepared;
+    c->board.start = (WF_START_IO){&labCsr, MxTestRead, MxTestWrite, MxTestFence};
+    c->memory.stage.owner = &c->memory.rx;
+    c->memory.stage.ready = 1;
+    c->memory.rx.count = WfRxBlockCount;
+    c->memory.rx.prepared = WF_RX_SEED;
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(NT_SUCCESS(rig.interrupts.EvtInterruptEnable(irqStub.handles[i], d)));
+        CHECK(irqStub.enabled == (i == 2));
+    }
+    CHECK(c->phase == WfServing && c->memory.stage.published && !(MX_HOST_CSR(0x280c) & 1));
+    CHECK(labCsr.window[0xa0] == 0x82);
+    MX_HOST_CSR(0x2808) = 1;
+    MX_HOST_CSR(0x2810) = 4;
+    CHECK(MxFire(2, 2) && c->irq.pending == WF_CAUSE_ALIVE && WfMxVerify(&labCsr));
+    CHECK(!MX_HOST_CSR(0x2808) && !MX_HOST_CSR(0x2810));
+    // As with WfStartupWait below, the firmware identity is a fixture.
+    c->irq.pending = 0;
+    c->irq.state = WfIdentified;
+}
 
 static PUCHAR LabFixture(const wchar_t *name, size_t size)
 {
@@ -30,9 +71,13 @@ static void LabReport(const char *event)
     CHECK(!bank.delivered[LabFlow] && !bank.delivered[LabControl]);
     CHECK(bank.batches == bank.delivered[LabQ0] &&
           bank.batches == endpoint.published + endpoint.rx + 2ULL * endpoint.stopped);
-    fprintf(stderr, "AX211 mapped %s tx=%llu rx=%u commands=%u retired=%u vectors=%u q0=%llu\n",
+    CHECK(!labGone && !labCsr.failed && mxDevice.modeWrites == 1 && mxDevice.byteWrites == 8);
+    CHECK(mxDevice.acknowledged[0] == bank.delivered[LabQ0] &&
+          !mxDevice.acknowledged[1] && mxDevice.acknowledged[2] == 1);
+    fprintf(stderr, "AX211 mapped %s tx=%llu rx=%u commands=%u retired=%u vectors=%u q0=%llu ivar=%u alive=%llu ack=%llu\n",
             event, endpoint.published, endpoint.rx, endpoint.submitted, endpoint.stopped,
-            rig.vectors, bank.delivered[LabQ0]);
+            rig.vectors, bank.delivered[LabQ0], mxDevice.byteWrites, mxDevice.acknowledged[2],
+            mxDevice.acknowledged[0]);
     fflush(stderr);
 }
 
@@ -63,6 +108,7 @@ int WfLabOpen(const unsigned char local[6], const unsigned char remote[6],
     threeVectors = 1;
     WDFDEVICE d = PrepareRig(Normal);
     CHECK(rig.power.EvtDeviceD0Entry(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    LabStartInterrupts(d);
     CHECK(rig.power.EvtDeviceD0EntryPostInterruptsEnabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(rig.packets && mockPort.phase == WfPortDone);
     WF_QUEUE_PLAN plan;
@@ -159,7 +205,10 @@ void WfLabClose(void)
     MixResult(endpoint.epoch, labRejected ? WfStreamClosed : WfStreamEmpty, ~0ULL);
     CHECK(rig.power.EvtDeviceD0ExitPreInterruptsDisabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(!o->scheduler.mapping && !o->receiving && !o->packetAccess && !rig.packets);
-    CHECK(rig.interrupts.EvtInterruptDisable(o->irq, d) == STATUS_SUCCESS);
+    for (unsigned i = 3; i; --i)
+        CHECK(rig.interrupts.EvtInterruptDisable(irqStub.handles[i - 1], d) == STATUS_SUCCESS);
+    CHECK(!irqStub.enabled && !irqStub.connected && WfMxVerify(&labCsr) && WfMxQuiet(&labCsr));
+    MxPowerEnd(&labCsr, &labPower);
     CHECK(rig.power.EvtDeviceD0Exit(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
     ReleaseRig(d);
     memset(&source, 0, sizeof(source));
@@ -167,5 +216,6 @@ void WfLabClose(void)
     free(labPnvm);
     labImage = labPnvm = NULL;
     LabReport("close");
+    mxDevice.lost = NULL;
     CHECK(InterlockedExchange(&labActive, 0) == 1);
 }
