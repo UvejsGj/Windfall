@@ -1,0 +1,48 @@
+name: Review the AX211 identity probe
+
+# Manual, unsigned build. No self-hosted runner, publication or secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the chosen revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify and extract the pinned WDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'microsoft.windows.wdk.x64.10.0.26100.6584.nupkg'
+          $pkg = Join-Path $env:RUNNER_TEMP $file
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/10.0.26100.6584/$file" -OutFile $pkg
+          if ((Get-FileHash -LiteralPath $pkg).Hash -cne 'C393D03DFB640B5C92F546B32F6770EF68CD3AAF691956E7D66D8E2C28A1B55E') {
+              throw 'Unexpected WDK package.'
+          }
+          dotnet nuget verify --all $pkg
+          if ($LASTEXITCODE) { throw 'WDK signature verification failed.' }
+          [IO.Compression.ZipFile]::ExtractToDirectory($pkg, "$env:RUNNER_TEMP/wdk")
+      - name: Rebuild twice and check the unsigned packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "$env:RUNNER_TEMP/probe-review"
+          ./drivers/ax211/build-probe-review.ps1 -WdkRoot "$env:RUNNER_TEMP/wdk/c" -Output $out -ProbeLinkRoot $env:RUNNER_TEMP
+          $report = Get-Content -LiteralPath "$out/review.json" -Raw | ConvertFrom-Json
+          if ($report.matchingFiles.Count -ne 2) { throw 'Missing results.' }
+          # Only a revision and two digests leave this disposable build.
+          "Unsigned AX211 identity probe at $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($item in $report.matchingFiles) {
+              if ($item.sha256 -cnotmatch '\A[A-F0-9]{64}\z' -or $item.file -cnotin 'WindfallAx211.inf','WindfallAx211.sys') {
+                  throw 'Invalid comparison result.'
+              }
+              "- $($item.file) SHA-256 $($item.sha256)" >> $env:GITHUB_STEP_SUMMARY
+          }
+          'No driver signed, installed or tested on a device.' >> $env:GITHUB_STEP_SUMMARY
