@@ -24,7 +24,9 @@ static const struct { unsigned offset; UCHAR value; } WfMxRoutes[] = {
     {WfMsixRoute + 22, 0x82}, {WfMsixRoute + 23, 0x82},
     {WfMsixRoute + 41, 0x82}, {WfMsixRoute + 45, 0x82}
 };
-typedef enum { WfMxCold, WfMxResetting, WfMxRouting, WfMxRouted, WfMxRejected } WF_MX_PHASE;
+typedef enum {
+    WfMxCold, WfMxResetting, WfMxRouting, WfMxProgrammed, WfMxRouted, WfMxRejected
+} WF_MX_PHASE;
 
 typedef struct {
     PUCHAR base;

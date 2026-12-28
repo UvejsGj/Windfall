@@ -359,7 +359,8 @@ static int Grant(void *context, const WF_START_MEMORY *m)
 {
     WF_PHYSICAL *p = context;
     if (!Empty(p) || p->count != WF_DMA_SLOTS) return 0;
-    if (p->msix.base && (!RouteBinding(p) || !WfMxLaunchable(&p->msix))) {
+    if (p->msix.base && (!RouteBinding(p) || !WfMxConfirm(&p->msix, ControlDelay) ||
+                         !RouteBinding(p) || !WfMxLaunchable(&p->msix))) {
         p->msix.failed = 1;
         return 0;
     }

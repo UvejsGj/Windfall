@@ -15,11 +15,12 @@ static struct {
     unsigned mode, readAddress, writeAddress, modeWrites, byteWrites;
     unsigned corruptAt, modeDrift, readbacks, sleep, keepClock, foreign;
     WF_U64 acknowledged[3];
+    unsigned controllerSamples, wrongSample, changed;
 } mxDevice;
 
 static void MxHostStep(void)
 {
-    CHECK(!mxDevice.lost || !*mxDevice.lost);
+    CHECK(!mxDevice.changed && (!mxDevice.lost || !*mxDevice.lost));
     if (++mxDevice.steps == mxDevice.removeAt) {
         CHECK(mxDevice.lost);
         *mxDevice.lost = 1;
@@ -46,6 +47,13 @@ static ULONG TestMxRead(PULONG address)
 {
     unsigned reg = MxOffset(address);
     MxHostStep();
+    if ((reg == 0x28 || reg == 0x9c || reg == 0x20) &&
+        ++mxDevice.controllerSamples == mxDevice.wrongSample) {
+        // One transient bad sample. Any following register access fails
+        // the test even though RAM still contains the original identity.
+        mxDevice.changed = 1;
+        return *address ^ (reg == 0x20 ? 0x200u : 1u);
+    }
     if (reg == 0x450) {
         CHECK(mxDevice.readAddress == 0x03d05c00 && (mxPage[9] & 8));
         mxDevice.readAddress = 0;

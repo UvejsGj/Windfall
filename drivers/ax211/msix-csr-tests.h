@@ -88,6 +88,7 @@ static void TestMxCallbacks(void)
         CHECK(WfMxConfigure(&s, &chip, MxHostDelay) == WfRouteConfigured);
         CHECK(WfStartupBinding(irqStub.primary, &v, &s));
         MxHostCheckRoutes();
+        CHECK(WfMxConfirm(&s, MxHostDelay));
         mxWrites = 0;
         s.ready = 1;
         CHECK(!WfStartupBinding(irqStub.primary, &v, &s));
@@ -156,6 +157,7 @@ static void TestMxCallbacks(void)
         CHECK(NT_SUCCESS(WfStartupAssign(irqStub.primary, &WfOwner(d)->vectors, &s)));
         MxHostReset(&s, &lost);
         CHECK(WfMxConfigure(&s, &chip, MxHostDelay) == WfRouteConfigured);
+        CHECK(WfMxConfirm(&s, MxHostDelay));
         mxWrites = 0;
         s.ready = 1;
         CHECK(NT_SUCCESS(rig.interrupts.EvtInterruptEnable(irqStub.handles[1], d)));

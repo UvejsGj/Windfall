@@ -17,16 +17,28 @@ static inline int WfMxPowerTransition(WF_MSIX_CSR *s, unsigned reg, unsigned bef
 {
     if (!WfControlChange(reg, before, value) || !WfMxPresent(s)) return 0;
     if (reg == WfResetCsr) {
-        if (!WfMxMasked(s)) return 0;
+        // A disappearing adapter can return ~0 from both mask registers.
+        // Require a distinct, still-owned sample after the mask reads.
+        unsigned owner;
+        if (!WfMxMasked(s) || !WfMxRead(s, WfBootCtrl, &owner)) return 0;
+        if ((owner & (WF_HOST_OWN | WF_FOREIGN | WF_BOOT_BITS)) != WF_HOST_OWN) {
+            InterlockedExchange(s->lost, 1);
+            return 0;
+        }
         if (value & WF_RESET_REQUEST) WfMxInvalidate(s, WfMxResetting);
     }
     return WfMxPresent(s);
 }
 
+static inline int WfMxClockPhase(const WF_MSIX_CSR *s)
+{
+    return !s->ready && (s->phase == WfMxRouting || s->phase == WfMxProgrammed);
+}
+
 static inline int WfMxRouteRead(void *context, unsigned reg, unsigned *v)
 {
     WF_MSIX_CSR *s = context;
-    if (!WfMxPresent(s) || (s->phase != WfMxRouting && s->phase != WfMxRouted)) return 0;
+    if (!WfMxPresent(s) || (!WfMxClockPhase(s) && s->phase != WfMxRouted)) return 0;
     switch (reg) {
     case WfInterfaceCsr: case WfPowerCsr: case WfResetCsr: case WfInterruptMask:
     case WF_HW_REV: case WF_HW_RF_ID: case WfPrphReadData: break;
@@ -47,13 +59,23 @@ static inline int WfMxRouteOwner(WF_MSIX_CSR *s)
     return 0;
 }
 
+// A changed identity or a new reset request is terminal, even when a
+// subsequent sample would look healthy. No cleanup write is safe then.
+static inline int WfMxSameController(WF_MSIX_CSR *s, const WF_REPORT *id)
+{
+    unsigned rev, rf, reset;
+    if (WfMxRouteOwner(s) && WfMxRouteRead(s, WF_HW_REV, &rev) && rev == id->hardwareRevision &&
+        WfMxRouteRead(s, WF_HW_RF_ID, &rf) && rf == id->rfId &&
+        WfMxRouteRead(s, WfResetCsr, &reset) && !(reset & (0x83u | WF_STOP_MASTER))) return 1;
+    s->failed = 1;
+    return 0;
+}
+
 static inline int WfMxRouteDevice(WF_MSIX_CSR *s, const WF_REPORT *id, int request)
 {
-    unsigned rev, rf, reset, mask, power;
+    unsigned mask, power;
     unsigned expected = WF_INIT_DONE | WF_CLOCK_READY | (request ? WfMacRequest : 0u);
-    return WfMxRouteOwner(s) && WfMxRouteRead(s, WF_HW_REV, &rev) && rev == id->hardwareRevision &&
-           WfMxRouteRead(s, WF_HW_RF_ID, &rf) && rf == id->rfId &&
-           WfMxRouteRead(s, WfResetCsr, &reset) && !(reset & 0x83u) &&
+    return WfMxSameController(s, id) &&
            WfMxRouteRead(s, WfInterruptMask, &mask) && !mask &&
            WfMxRouteRead(s, WfPowerCsr, &power) &&
            (power & (WF_INIT_DONE | WF_CLOCK_READY | WF_SLEEPING | WfMacRequest)) == expected;
@@ -65,8 +87,8 @@ static inline int WfMxRouteClock(void *context, unsigned reg, unsigned value)
 {
     WF_MSIX_CSR *s = context;
     unsigned before;
-    if (reg != WfPowerCsr || s->phase != WfMxRouting ||
-        !WfMxRouteOwner(s) || !WfMxRouteRead(s, reg, &before) ||
+    if (reg != WfPowerCsr || !WfMxClockPhase(s) ||
+        !WfMxSameController(s, &s->identity) || !WfMxRouteRead(s, reg, &before) ||
         !(before & WF_INIT_DONE) || (before ^ value) != WfMacRequest) return 0;
     WRITE_REGISTER_ULONG((PULONG)(s->base + WfPowerCsr), value);
     return WfMxPresent(s);
@@ -74,7 +96,7 @@ static inline int WfMxRouteClock(void *context, unsigned reg, unsigned value)
 
 static inline int WfMxModeSafe(WF_MSIX_CSR *s, const WF_REPORT *id)
 {
-    return s->phase == WfMxRouting && WfMxRouteDevice(s, id, 1) && WfMxMasked(s) && WfMxQuiet(s);
+    return WfMxClockPhase(s) && WfMxRouteDevice(s, id, 1) && WfMxMasked(s) && WfMxQuiet(s);
 }
 
 static inline int WfMxReadMode(WF_MSIX_CSR *s, const WF_REPORT *id, unsigned *mode)
@@ -89,7 +111,8 @@ static inline int WfMxSetMode(WF_MSIX_CSR *s, const WF_REPORT *id)
     unsigned mode;
     // Refuse an unexpected mode or unrelated active features. Never echo
     // arbitrary peripheral data back to the device.
-    if (!WfMxReadMode(s, id, &mode) || (mode && mode != WF_MX_MODE_ENABLE)) return 0;
+    if (s->phase != WfMxRouting || !WfMxReadMode(s, id, &mode) ||
+        (mode && mode != WF_MX_MODE_ENABLE)) return 0;
     if (!mode) {
         if (!WfMxModeSafe(s, id)) return 0;
         WRITE_REGISTER_ULONG((PULONG)(s->base + WfPrphWriteAddress), WF_MX_MODE_ADDR);
@@ -101,7 +124,7 @@ static inline int WfMxSetMode(WF_MSIX_CSR *s, const WF_REPORT *id)
 
 static inline int WfMxProgram(WF_MSIX_CSR *s, const WF_REPORT *id, void (*waitUs)(unsigned))
 {
-    if (!WfMxRouteDevice(s, id, 0)) return 0;
+    if (s->phase != WfMxRouting || !WfMxRouteDevice(s, id, 0)) return 0;
     // Both sources stay masked until all Windows interrupt objects have
     // connected and the startup state machine explicitly unmasks them.
     WRITE_REGISTER_ULONG((PULONG)(s->window + (WfMsixFlowMask - WfMsixFlow)), ~0u);
@@ -136,9 +159,9 @@ static inline WF_ROUTE_RESULT WfMxConfigure(WF_MSIX_CSR *s, const WF_REPORT *id,
     if (!WfMxPresent(s) || !id || !WfRxTarget(id) || !waitUs || s->ready ||
         s->phase != WfMxResetting) return WfRouteUncertain;
     s->phase = WfMxRouting;
-    if (WfMxProgram(s, id, waitUs)) {
-        s->identity = *id;
-        s->phase = WfMxRouted;
+    s->identity = *id;
+    if (WfMxProgram(s, &s->identity, waitUs)) {
+        s->phase = WfMxProgrammed;
         return WfRouteConfigured;
     }
     // No repeated write and no attempt to reconstruct a previous owner's
@@ -156,6 +179,29 @@ static inline int WfMxLaunchable(WF_MSIX_CSR *s)
     if (!WfMxPresent(s) || s->phase != WfMxRouted || !WfRxTarget(&s->identity)) return 0;
     if (WfMxRouteDevice(s, &s->identity, 0) && WfMxVerify(s) && WfMxQuiet(s) &&
         WfMxRouteOwner(s)) return 1;
+    s->failed = 1;
+    return 0;
+}
+
+// Allocation and firmware staging may take time. Under the still-empty
+// domain, sample UREG_CHICK again just before the first mapping. Only
+// the clock request and read address may be written here. Never repair a
+// lost mode, clear a pending cause or retry a failed confirmation.
+static inline int WfMxConfirm(WF_MSIX_CSR *s, void (*waitUs)(unsigned))
+{
+    if (!WfMxPresent(s) || !waitUs || s->phase != WfMxProgrammed || s->ready) return 0;
+    const WF_REPORT *id = &s->identity;
+    WF_SHUTDOWN clock = {s, WfMxRouteRead, WfMxRouteClock, waitUs};
+    if (WfRxTarget(id) && WfMxRouteDevice(s, id, 0) && WfMxVerify(s) &&
+        WfMxQuiet(s) && WfTakeMac(&clock)) {
+        unsigned mode;
+        int ok = WfMxReadMode(s, id, &mode) && mode == WF_MX_MODE_ENABLE;
+        if (WfMxRouteDevice(s, id, 1) && WfDropMac(&clock) && ok) {
+            s->phase = WfMxRouted;
+            if (WfMxLaunchable(s)) return 1;
+        }
+    }
+    WfMxInvalidate(s, WfMxRejected);
     s->failed = 1;
     return 0;
 }

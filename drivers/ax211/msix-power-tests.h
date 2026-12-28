@@ -11,6 +11,7 @@ static int MxPowerRead(void *ctx, unsigned reg, unsigned *value)
 static int MxPowerWrite(void *ctx, unsigned reg, unsigned before, unsigned value)
 {
     WF_MSIX_CSR *s = ctx;
+    mxPage[0] = powerFixture.regs[0];
     if (!WfMxPowerTransition(s, reg, before, value)) return 0;
     if (reg == 0x20 && (value & 0x80)) {
         CHECK(s->phase == WfMxResetting && !s->ready && !s->identity.size && !s->fh && !s->hw);
@@ -76,6 +77,7 @@ static void TestMxPower(void)
     for (unsigned i = 0; i < 64; ++i) {
         CHECK(MxPowerBegin(&s, &power, 0));
         CHECK(WfMxConfigure(&s, &power.identity, MxHostDelay) == WfRouteConfigured);
+        CHECK(!WfMxLaunchable(&s) && WfMxConfirm(&s, MxHostDelay));
         CHECK(WfMxLaunchable(&s) && mxDevice.modeWrites == 1 && mxDevice.byteWrites == 8);
         s.ready = 1;
         CHECK(WfMxMask(&s, WF_START_MASK));
@@ -91,6 +93,31 @@ static void TestMxPower(void)
         CHECK(!mxWrites && !s.ready && !WfMxLaunchable(&s));
         CHECK(!mxDevice.requests && !mxDevice.byteWrites && !mxDevice.modeWrites);
     }
+    // Both mask registers legitimately read as all ones. Losing the
+    // adapter on either sample, or returning a disconnected owner value,
+    // must prevent both stop and reset writes.
+    for (unsigned op = 0; op < 2; ++op) {
+        for (unsigned fault = 0; fault < 9; ++fault) {
+            lost = 0;
+            s = (WF_MSIX_CSR){(PUCHAR)mxPage, &lost, (PUCHAR)mxWindow};
+            MxHostReset(&s, &lost);
+            s.phase = WfMxRouted;
+            s.ready = 1;
+            MX_HOST_CSR(0x2804) = MX_HOST_CSR(0x280c) = ~0u;
+            switch (fault) {
+            case 0: mxPage[0] = 0; break;
+            case 1: mxPage[0] = ~0u; break;
+            case 2: mxPage[0] = 0xa5a5a5a0u; break;
+            case 3: mxPage[0] |= 2; break;
+            case 4: mxPage[0] |= 0x02000000; break;
+            case 5: mxPage[0] |= 0x80; break;
+            default: mxDevice.removeAt = fault - 5; break;
+            }
+            CHECK(!WfMxPowerTransition(&s, 0x20, op ? 0x300 : 0, op ? 0x380 : 0x200));
+            CHECK(lost && !mxWrites && !WfMxPresent(&s));
+        }
+    }
     mxDevice.lost = NULL;
+    puts("PASS: 18 ownership and removal faults before stop or reset. RAM only.");
     puts("PASS: 64 controller cycles with route loss and 8 failed starts. RAM only.");
 }

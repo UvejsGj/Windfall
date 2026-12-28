@@ -29,16 +29,26 @@ static void TestMxProvision(void)
     WF_REPORT chip = MxHostIdentity();
     volatile LONG lost = 0;
     WF_MSIX_CSR s = {(PUCHAR)mxPage, &lost, (PUCHAR)mxWindow};
-    unsigned operations = 0;
+    unsigned operations = 0, samples = 0, checks = 0;
     for (unsigned boot = 0; boot < 64; ++boot) {
         MxHostReset(&s, &lost);
         if (boot & 1) mxDevice.mode = 0x02000000;
         CHECK(WfMxConfigure(&s, &chip, MxHostDelay) == WfRouteConfigured);
-        if (!boot) operations = mxDevice.steps;
-        CHECK(!lost && !s.ready && s.phase == WfMxRouted && WfMxLaunchable(&s));
+        if (!boot) {
+            operations = mxDevice.steps;
+            samples = mxDevice.controllerSamples;
+        }
+        CHECK(!lost && !s.ready && s.phase == WfMxProgrammed && !WfMxLaunchable(&s));
         CHECK(mxDevice.modeWrites == (unsigned)!(boot & 1));
         MxHostCheckRoutes();
+        CHECK(!WfMxSetMode(&s, &chip));
+        CHECK(WfMxConfirm(&s, MxHostDelay));
+        if (!boot) checks = mxDevice.steps - operations;
+        CHECK(mxDevice.requests == 2 && mxDevice.releases == 2 && mxDevice.byteWrites == 8);
+        CHECK(mxDevice.modeWrites == (unsigned)!(boot & 1) && mxDevice.readbacks == 4);
+        CHECK(s.phase == WfMxRouted && WfMxLaunchable(&s));
         unsigned before = mxWrites;
+        CHECK(!WfMxConfirm(&s, MxHostDelay) && before == mxWrites);
         CHECK(WfMxConfigure(&s, &chip, MxHostDelay) == WfRouteUncertain && before == mxWrites);
         CHECK(!WfMxMask(&s, WF_RUNTIME_MASK) && before == mxWrites && !s.failed);
         s.ready = 1;
@@ -46,7 +56,48 @@ static void TestMxProvision(void)
         WfMxInvalidate(&s, WfMxResetting);
         CHECK(!s.ready && !s.hw && !s.fh && !WfMxLaunchable(&s));
     }
-    CHECK(operations > 100 && operations < 1024);
+    CHECK(operations > 100 && operations < 1024 && checks >= 50 && checks < operations);
+    for (unsigned i = 1; i <= checks + 12; ++i) {
+        lost = 0;
+        s = (WF_MSIX_CSR){(PUCHAR)mxPage, &lost, (PUCHAR)mxWindow};
+        MxHostReset(&s, &lost);
+        CHECK(WfMxConfigure(&s, &chip, MxHostDelay) == WfRouteConfigured);
+        if (i <= checks) mxDevice.removeAt = mxDevice.steps + i;
+        else switch (i - checks) {
+        case 1: mxDevice.mode = 0; break;
+        case 2: mxDevice.mode = 0x01000000; break;
+        case 3: mxDevice.modeDrift = 4; break;
+        case 4: mxDevice.mode = 0x02000001; break;
+        case 5: mxDevice.keepClock = 1; break;
+        case 6: mxDevice.sleep = 1; break;
+        case 7: MX_HOST_CSR(0x2800) = 1; break;
+        case 8: MX_HOST_CSR(0x2808) = 4; break;
+        case 9: MX_HOST_CSR(0x2804) ^= 1; break;
+        case 10: mxPage[9] |= 8; break;
+        case 11: mxPage[0x28 / 4]++; break;
+        case 12: s.window[0x80] ^= 1; break;
+        }
+        CHECK(!WfMxConfirm(&s, MxHostDelay));
+        CHECK(!s.ready && s.failed && s.phase == WfMxRejected);
+        CHECK(mxDevice.byteWrites == 8 && mxDevice.modeWrites == 1);
+        if (i <= checks) CHECK(lost && mxDevice.steps == mxDevice.removeAt);
+        else if (i - checks <= 4) CHECK(!lost && mxDevice.releases == 2 && mxPage[9] == 5);
+        else if (i - checks > 6) CHECK(mxDevice.requests == 1);
+        unsigned writes = mxWrites;
+        CHECK(!WfMxConfirm(&s, MxHostDelay) && !WfMxLaunchable(&s) && writes == mxWrites);
+    }
+    printf("PASS: %u removal points and 12 mode or route faults before mapping. RAM only.\n", checks);
+    CHECK(samples >= 48 && samples < operations);
+    for (unsigned cut = 1; cut <= samples; ++cut) {
+        lost = 0;
+        s = (WF_MSIX_CSR){(PUCHAR)mxPage, &lost, (PUCHAR)mxWindow};
+        MxHostReset(&s, &lost);
+        mxDevice.wrongSample = cut;
+        CHECK(WfMxConfigure(&s, &chip, MxHostDelay) == WfRouteUncertain);
+        CHECK(mxDevice.changed && mxDevice.controllerSamples == cut && s.failed);
+        CHECK(!s.ready && !WfMxLaunchable(&s) && !WfMxMask(&s, 0));
+    }
+    printf("PASS: %u transient controller changes blocked all later register access. RAM only.\n", samples);
     // At every access boundary the simulated adapter can disappear. The
     // next register access after loss would fail in MxHostStep.
     for (unsigned cut = 1; cut <= operations; ++cut) {
