@@ -54,6 +54,11 @@ Write-Output "Secure Boot enabled. Memory integrity running: $($after.memoryInte
 Write-Output "Intel $($after.package.version) matched the recovery archive. Restoration untested."
 Write-Output "Memory bytes: $($r.memoryBytes). Probe window fits. Controller span fits: $($r.controllerSpan)."
 Write-Output "Interrupt descriptors: $($r.irqDescriptors). Hardware message maximum: $($r.maximumMessages)."
+if (Test-WindfallThreeInterruptSample $r) {
+    Write-Output 'Windows reports three distinct edge-triggered interrupts with no sharing. The simulator matches those properties. MSI-X routing remains unknown.'
+} elseif (!$r.singleIrqDescriptor) {
+    Write-Output 'No verified match to the three-interrupt simulation. Check the resource details and checker version.'
+}
 if (!$r.singleIrqDescriptor) { Write-Output 'This allocation would fail the single-interrupt radio path.' }
 if ($Returned) { Write-Output 'Returned identity package passed local catalog checks. Lab review still required.' }
 else { Write-Output 'No signed return checked. Driver test blocked.' }

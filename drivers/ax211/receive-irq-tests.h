@@ -124,6 +124,18 @@ static void RunInterruptWork(WDFDEVICE d)
 
 static void RuntimeSignal(unsigned cause)
 {
+    if (rig.vectors == WfLabVectors) {
+        // Take one snapshot per signalled vector, even if the same vector
+        // carries both a packet and a condition that must stop delivery.
+        unsigned fh[WfLabVectors] = {0}, hwCause[WfLabVectors] = {0};
+        if (cause & WF_RUNTIME_RX) fh[LabQ0] |= LAB_FH_Q0;
+        if (cause & WF_CAUSE_FATAL) fh[bank.flow] |= LAB_FH_ERROR;
+        if (cause & WF_CAUSE_ALIVE) hwCause[bank.control] |= LAB_HW_ALIVE;
+        for (unsigned i = 0; i < WfLabVectors; ++i)
+            if (fh[i] || hwCause[i]) CHECK(LabBankPost(&bank, bank.handles[i], fh[i], hwCause[i]));
+        cause = LabBankTake(&bank);
+        CHECK(cause);
+    }
     rig.rxCause |= cause;
     int result = FireInterrupt(0);
     CHECK(result == (irqCase != IrqReadLost && irqCase != IrqOwnerLost) && rig.irqQueued);
@@ -150,6 +162,8 @@ static void RuntimePacket(WF_PACKET_ID epoch, unsigned expected)
 
 static void SetupRuntime(void)
 {
+    if (rig.vectors == WfLabVectors)
+        CHECK(LabBankOpen(&bank, &WfOwner(rig.device)->vectors, bank.generation + 1, labRoute));
     memset(&hw, 0, sizeof(hw));
     hw.published = WF_RX_SEED;
     irqStub.enabled = TRUE;

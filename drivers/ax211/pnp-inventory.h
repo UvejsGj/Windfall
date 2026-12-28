@@ -13,7 +13,18 @@ static int WfPnpDescriptor(RES_DES handle, RESOURCEID kind, WF_PNP_SAMPLE *s)
 {
     switch (kind) {
     case ResType_IO: ++s->io; break;
-    case ResType_IRQ: ++s->irq; break;
+    case ResType_IRQ: {
+        IRQ_RESOURCE irq = {0};
+        ULONG size = 0;
+        if (CM_Get_Res_Des_Data_Size(&size, handle, 0) != CR_SUCCESS ||
+            size < sizeof(IRQ_DES) || size > sizeof(irq) ||
+            CM_Get_Res_Des_Data(handle, &irq, size, 0) != CR_SUCCESS || !WfPnpInterrupt(s, &irq, size)) {
+            fprintf(stderr, "Unexpected IRQ descriptor size %lu, count %lu, type %lu.\n",
+                    size, irq.IRQ_Header.IRQD_Count, irq.IRQ_Header.IRQD_Type);
+            return 0;
+        }
+        break;
+    }
     case ResType_MemLarge: ++s->large; break;
     case ResType_Mem: {
         MEM_RESOURCE mem = {0};
@@ -85,10 +96,11 @@ static int WfPnpCheck(DEVINST device)
     printf("{\"schema\":1,\"deviceType\":%lu,\"baseClass\":%lu,\"subClass\":%lu,\"progIf\":%lu,"
            "\"barTypes\":%lu,\"interruptSupport\":%lu,\"maximumMessages\":%lu,"
            "\"memoryRanges\":%u,\"largeRanges\":%u,\"ioRanges\":%u,\"irqDescriptors\":%u,"
+           "\"edgeIrqs\":%u,\"sharedIrqs\":%u,\"distinctIrqNumbers\":%u,"
            "\"memoryBytes\":%u,\"probeWindow\":%s,\"controllerSpan\":%s,"
            "\"singleIrqDescriptor\":%s,\"hardwareReady\":false}\n",
            a.type, a.baseClass, a.subClass, a.progIf, a.bars, a.support, a.maximum, a.memory,
-           a.large, a.io, a.irq, a.memory == 1 ? a.length : 0,
+           a.large, a.io, a.irq, a.edge, a.shared, a.distinct, a.memory == 1 ? a.length : 0,
            WfPnpWindow(&a) ? "true" : "false", WfPnpSpan(&a) ? "true" : "false",
            a.irq == 1 ? "true" : "false");
     return WfPnpWindow(&a) ? 0 : 6;

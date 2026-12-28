@@ -9,6 +9,7 @@
 #include "startup-kmdf.h"
 #include "physical-kmdf.h"
 #include "lifecycle.h"
+#include "vector-kmdf.h"
 #include "packet-transport.h"
 
 typedef struct {
@@ -33,7 +34,7 @@ typedef struct {
     WF_PNVM_ID boot;
     WF_PNVM_WAIT wait;
     WF_RADIO_SCRATCH *scratch;
-    WF_VECTOR_MODE mode;
+    WF_VECTOR_SET vectors;
     WDFCMRESLIST raw, translated; // Borrowed only inside PrepareHardware.
     NTSTATUS error;
     BOOLEAN ownsSlot;
@@ -143,7 +144,10 @@ static int VerifyVector(WF_OWNER *o)
     ULONG bytes = Lost(o) ? 0 :
         bus.GetBusData(bus.Context, PCI_WHICHSPACE_CONFIG, pci, 0, sizeof(pci));
     bus.InterfaceDereference(bus.Context);
-    return !Lost(o) && WfLifeVector(pci, bytes, o->mode);
+    if (Lost(o)) return 0;
+    if (o->vectors.count == WfLabVectors)
+        return WfVectorLayout(pci, bytes, &o->vectors);
+    return o->vectors.count == 1 && WfLifeVector(pci, bytes, o->vectors.single);
 }
 
 static int Bind(void *context)
@@ -151,21 +155,7 @@ static int Bind(void *context)
     WF_OWNER *o = context;
     if (InterlockedCompareExchange(&occupied, 1, 0)) return Record(o, STATUS_DEVICE_BUSY);
     o->ownsSlot = TRUE;
-    o->mode = WfUnknownMode;
-    if (!o->raw || !o->translated || !o->irq ||
-        WdfCmResourceListGetCount(o->raw) != WdfCmResourceListGetCount(o->translated)) return 0;
-    for (ULONG i = 0; i < WdfCmResourceListGetCount(o->raw); ++i) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR a = WdfCmResourceListGetDescriptor(o->raw, i);
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR b = WdfCmResourceListGetDescriptor(o->translated, i);
-        if (!a || !b || a->Type != b->Type) return 0;
-        if (a->Type != CmResourceTypeInterrupt) continue;
-        if (o->mode != WfUnknownMode) return 0;
-        int message = a->Flags & CM_RESOURCE_INTERRUPT_MESSAGE;
-        o->mode = message ? WfOneMsi : WfIntx;
-        if (!WfVectorAllowed(o->mode, message, b->Flags & CM_RESOURCE_INTERRUPT_MESSAGE,
-                             message ? a->u.MessageInterrupt.Raw.MessageCount : 0)) return 0;
-    }
-    return o->mode != WfUnknownMode && VerifyVector(o) &&
+    return o->irq && WfVectorResources(o->raw, o->translated, &o->vectors) && VerifyVector(o) &&
            Record(o, WfPhysicalOpen(o->device, o->raw, o->translated, &o->lost, &o->physical));
 }
 
@@ -208,7 +198,7 @@ static int Offline(void *context, int powered)
 static int Close(void *context)
 {
     WF_OWNER *o = context;
-    o->mode = WfUnknownMode;
+    RtlZeroMemory(&o->vectors, sizeof(o->vectors));
     return !o->physical || Record(o, WfPhysicalClose(&o->physical));
 }
 

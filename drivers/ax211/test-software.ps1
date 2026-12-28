@@ -112,7 +112,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum -Rejected:$false
             if ($Mapped) {
                 $frames = [long][Math]::Ceiling($randomBytes / 2346.0)
-                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -RequireVectors
                 if ($trace.retired -ne $results.renewals[$Name].local) {
                     throw 'Local simulator and Windows callback renewal counts disagree.'
                 }
@@ -126,7 +126,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum 1 -Rejected
             if ($Mapped) {
                 $frames = [long][Math]::Ceiling(160MB / 2346.0)
-                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -Rejected
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -Rejected -RequireVectors
                 if ($trace.retired -ne $results.renewals[$Name].local) {
                     throw 'The fresh simulator and Windows callback renewal counts disagree.'
                 }
@@ -212,6 +212,10 @@ try {
             $null = Assert-SoftwareLog 'libraries' '^PASS: 24 receive IRQ scenarios, 8200 frames and two ring wraps\. RAM only\.$' 2
             $null = Assert-SoftwareLog 'libraries' '^PASS: 28 mixed IRQ scenarios, 65536 sends and 16 ring wraps\. RAM only\.$' 2
             $results.counts.mixedIrqScenariosPerRun = 28
+            $null = Assert-SoftwareLog 'libraries' '^PASS: three interrupt descriptors, 64 generations and 52 RX/TX scenarios per route \(3 routes\)\. RAM only\.$' 2
+            $results.counts.threeVectorScenariosPerRoute = 52
+            $results.counts.threeVectorRoutesPerRun = 3
+            $results.counts.threeVectorGenerationsPerRun = 64
             $results.counts.mixedIrqSequenceSendsPerRun = 65536
             $null = Assert-SoftwareLog 'libraries' '^PASS: 52 scheduler renewal scenarios, 2031616 sustained sends\. RAM only\.$' 2
             $null = Assert-SoftwareLog 'libraries' '^PASS: 65537 more sends after queue ID exhaustion and a fresh DMA lifetime\. RAM only\.$' 2

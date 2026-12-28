@@ -5,10 +5,12 @@
 param(
     [Parameter(Mandatory)][string]$Log,
     [Parameter(Mandatory)][ValidateRange(1,2147483647)][long]$MinimumFrames,
-    [switch]$Rejected
+    [switch]$Rejected,
+    [switch]$RequireVectors
 )
 $ErrorActionPreference = 'Stop'
-$pattern = '^AX211 mapped (open|renew|receive|rejected|close) tx=(0|[1-9]\d*) rx=(0|[1-9]\d*) commands=([1-9]\d*) retired=(0|[1-9]\d*)$'
+$pattern = '^AX211 mapped (open|renew|receive|rejected|close) tx=(0|[1-9]\d*) rx=(0|[1-9]\d*) commands=([1-9]\d*) retired=(0|[1-9]\d*)(?: vectors=3 q0=(0|[1-9]\d*))?$'
+$vectors = $null
 $session = 0
 $active = $started = $finished = $denied = $cleared = $false
 $tx = $rx = $renewals = $received = 0L
@@ -31,6 +33,15 @@ foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $Log).FullName)) {
     if ($line -cnotmatch $pattern) { throw 'Mapped trace is malformed.' }
     $eventName = $Matches[1]
     $sent, $taken, $commands, $retired = [long]$Matches[2], [long]$Matches[3], [long]$Matches[4], [long]$Matches[5]
+    $hasVectors = $Matches.ContainsKey(6)
+    if ($null -eq $vectors) { $vectors = $hasVectors }
+    if ($vectors -ne $hasVectors -or ($RequireVectors -and !$vectors)) {
+        throw 'Mapped vector evidence missing or inconsistent.'
+    }
+    if ($vectors) {
+        $q0 = [long]$Matches[6]
+        if ($q0 -ne $sent + $taken + 2L * $retired) { throw 'Mapped interrupt count disagrees.' }
+    }
     if ($eventName -eq 'open') {
         if ($active -or $session -ge 2 -or $sent -or $taken) { throw 'Mapped open is unexpected.' }
         $session++
@@ -73,4 +84,6 @@ foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $Log).FullName)) {
 }
 if ($session -ne 2 -or $active -or !$finished -or !$renewals -or !$received -or
     $tx -lt $MinimumFrames -or $rx -lt $MinimumFrames) { throw 'Mapped transfer evidence is incomplete.' }
-[pscustomobject]@{ sent = $tx; received = $rx; retired = $renewals; commands = $commands; rejected = $denied }
+$result = [ordered]@{ sent = $tx; received = $rx; retired = $renewals; commands = $commands; rejected = $denied }
+if ($vectors) { $result.vectors = 3; $result.q0 = $q0 }
+[pscustomobject]$result

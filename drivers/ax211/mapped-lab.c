@@ -23,8 +23,16 @@ static PUCHAR LabFixture(const wchar_t *name, size_t size)
 
 static void LabReport(const char *event)
 {
-    fprintf(stderr, "AX211 mapped %s tx=%llu rx=%u commands=%u retired=%u\n",
-            event, endpoint.published, endpoint.rx, endpoint.submitted, endpoint.stopped);
+    // This serialized endpoint delivers one Q0 wake per confirmation,
+    // inbound packet and scheduler reply after the polled initial ADD.
+    // Real hardware may coalesce interrupts.
+    CHECK(rig.vectors == WfLabVectors && !bank.pending && !bank.stopped);
+    CHECK(!bank.delivered[LabFlow] && !bank.delivered[LabControl]);
+    CHECK(bank.batches == bank.delivered[LabQ0] &&
+          bank.batches == endpoint.published + endpoint.rx + 2ULL * endpoint.stopped);
+    fprintf(stderr, "AX211 mapped %s tx=%llu rx=%u commands=%u retired=%u vectors=%u q0=%llu\n",
+            event, endpoint.published, endpoint.rx, endpoint.submitted, endpoint.stopped,
+            rig.vectors, bank.delivered[LabQ0]);
     fflush(stderr);
 }
 
@@ -52,6 +60,7 @@ int WfLabOpen(const unsigned char local[6], const unsigned char remote[6],
     source.runtime = &testRuntime;
     irqCase = IrqEnd;
     ringCase = RingFile;
+    threeVectors = 1;
     WDFDEVICE d = PrepareRig(Normal);
     CHECK(rig.power.EvtDeviceD0Entry(d, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(rig.power.EvtDeviceD0EntryPostInterruptsEnabled(d, WdfPowerDeviceD3) == STATUS_SUCCESS);

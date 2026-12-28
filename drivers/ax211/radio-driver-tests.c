@@ -44,6 +44,10 @@ static struct {
     PFN_WDF_WORKITEM worker[2];
     WDFTIMER lastTimer;
     CM_PARTIAL_RESOURCE_DESCRIPTOR resource;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR raw[6], translated[6];
+    ULONG rawCount, translatedCount;
+    unsigned vectors;
+    int movedTable, singleOnly;
     const WF_RADIO_PACKETS *packets;
 } rig;
 
@@ -71,6 +75,15 @@ static ULONG BusRead(PVOID ctx, ULONG space, PVOID buffer, ULONG offset, ULONG s
     memcpy(p, prefix, sizeof(prefix));
     p[44] = 0x86; p[45] = 0x80; p[46] = 0x94;
     p[0x34] = 0x40; p[0x40] = 1; p[0x3d] = 1;
+    if (rig.rawCount) {
+        p[0x10] = 4; p[0x11] = 0x40; p[0x14] = 1; // synthetic 64-bit BAR0
+        p[0x41] = 0x50;
+        p[0x50] = 5; // MSI inactive
+        p[0x51] = 0x70;
+        p[0x70] = 0x11; p[0x72] = 15; p[0x73] = 0x80;
+        p[0x75] = rig.movedTable ? 0x2f : 0x30;
+        p[0x79] = 0x31; // synthetic BAR0 offsets
+    }
     return size;
 }
 static void Dereference(PVOID ctx) { CHECK(ctx == &rig); }
@@ -107,8 +120,20 @@ static ULONGLONG TestInterruptTime(void)
 #define WdfDeviceInitSetPnpPowerEventCallbacks(i,p) (rig.power = *(p))
 #define WdfDeviceCreate(i,a,d) MakeDevice(a,d)
 #define WdfFdoQueryForInterface(d,id,b,s,v,x) Bus(b)
-#define WdfCmResourceListGetCount(l) 1u
-#define WdfCmResourceListGetDescriptor(l,i) (&rig.resource)
+static ULONG TestResourceCount(WDFCMRESLIST list)
+{
+    if (list == (WDFCMRESLIST)rig.raw) return rig.rawCount;
+    if (list == (WDFCMRESLIST)rig.translated) return rig.translatedCount;
+    CHECK(list == (WDFCMRESLIST)&rig.resource);
+    return 1;
+}
+static PCM_PARTIAL_RESOURCE_DESCRIPTOR TestResource(WDFCMRESLIST list, ULONG i)
+{
+    CHECK(i < TestResourceCount(list));
+    return (PCM_PARTIAL_RESOURCE_DESCRIPTOR)list + i;
+}
+#define WdfCmResourceListGetCount(l) TestResourceCount(l)
+#define WdfCmResourceListGetDescriptor(l,i) TestResource(l,i)
 #define WdfMemoryCreate(a,p,t,s,m,b) ((void)(m), Allocate(s,b))
 #define WdfWaitLockCreate(a,l) (*(l) = (WDFWAITLOCK)&rig, STATUS_SUCCESS)
 #define WdfWaitLockAcquire(l,t) Lock(1)
@@ -172,6 +197,7 @@ static void TestInterruptLock(int take)
 #include "interrupt-kmdf.h"
 #include "lifecycle-kmdf.c"
 #include "radio-driver.c"
+#include "msix-model.h"
 
 static WF_RADIO_SOURCE source;
 static WF_TRANSPORT mockPort;
@@ -206,6 +232,11 @@ NTSTATUS WfPhysicalOpen(WDFDEVICE d, WDFCMRESLIST raw, WDFCMRESLIST translated,
                         volatile LONG *lost, WF_PHYSICAL **out)
 {
     CHECK(d == rig.device && raw && translated && !*lost && !rig.locked);
+    CHECK(WfSingleInterruptResources(raw, translated) == !rig.rawCount);
+    if (rig.singleOnly && !WfSingleInterruptResources(raw, translated))
+        return STATUS_NOT_SUPPORTED;
+    rig.vectors = WfOwner(d)->vectors.count;
+    CHECK(rig.vectors == (rig.rawCount ? (unsigned)WfLabVectors : 1u));
     *out = (WF_PHYSICAL *)&rig;
     return STATUS_SUCCESS;
 }
@@ -236,8 +267,9 @@ NTSTATUS WfStartupRelease(WDFINTERRUPT irq)
 }
 NTSTATUS WfStartupOffline(WDFINTERRUPT irq, int powered)
 {
+    LabBankClose(&bank);
     CHECK(irq && !rig.locked && !rig.packets);
-    CHECK(powered == !Lost(WfOwner(rig.device)));
+    CHECK(powered == (!rig.movedTable && !Lost(WfOwner(rig.device))));
     // Mirror the successful disconnect boundary in startup-kmdf.c.
     memset(&irqStub, 0, FIELD_OFFSET(WF_KM_START, wake));
     return STATUS_SUCCESS;
@@ -422,13 +454,19 @@ static WDFDEVICE PrepareRig(int fault)
     CHECK(rig.add(NULL, (PWDFDEVICE_INIT)&rig) == STATUS_SUCCESS);
     WDFDEVICE d = rig.device;
     WDFCMRESLIST list = (WDFCMRESLIST)&rig.resource;
-    CHECK(rig.power.EvtDevicePrepareHardware(d, list, list) == STATUS_SUCCESS);
+    if (threeVectors) {
+        LabResources();
+        CHECK(rig.power.EvtDevicePrepareHardware(d, (WDFCMRESLIST)rig.raw,
+                                                  (WDFCMRESLIST)rig.translated) == STATUS_SUCCESS);
+        CHECK(rig.vectors == WfLabVectors && WfOwner(d)->vectors.layout.entries == WfLabMessages);
+    } else CHECK(rig.power.EvtDevicePrepareHardware(d, list, list) == STATUS_SUCCESS);
     return d;
 }
 
 static void ReleaseRig(WDFDEVICE d)
 {
-    WDFCMRESLIST list = (WDFCMRESLIST)&rig.resource;
+    WDFCMRESLIST list = rig.rawCount ? (WDFCMRESLIST)rig.translated : (WDFCMRESLIST)&rig.resource;
+    CHECK(!bank.active);
     CHECK(rig.power.EvtDeviceReleaseHardware(d, list) == STATUS_SUCCESS);
     CHECK(!occupied && !rig.locked && !rig.packets && rig.attaches == rig.detaches);
     for (unsigned i = 0; i < rig.allocations; ++i) free(rig.pool[i]);
@@ -493,6 +531,8 @@ static PUCHAR LoadFixture(const wchar_t *path, size_t size)
     return data;
 }
 
+#include "msix-tests.h"
+
 int wmain(int argc, wchar_t **argv)
 {
     CHECK(argc == 3);
@@ -535,6 +575,7 @@ int wmain(int argc, wchar_t **argv)
     for (mixCase = 1; mixCase < MixEnd; ++mixCase) Run(Normal, mixCase == MixRestart ? 2 : 1);
     printf("PASS: %u mixed IRQ scenarios, 65536 sends and 16 ring wraps. RAM only.\n", (unsigned)MixEnd-1);
     mixCase = 0;
+    TestMsix();
     source.renew = TestScheduler;
     for (renewCase = 1; renewCase < RenewEnd; ++renewCase)
         Run(Normal, renewCase == RenewSustained ? 2 : 1);

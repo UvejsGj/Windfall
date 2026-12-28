@@ -8,6 +8,7 @@
 #include "physical.h"
 #include "radio-transport.h"
 #include "pci-kmdf.h"
+#include "vector-kmdf.h"
 
 #define WF_PHYS_TAG 'pAfW'
 #define WF_BAR_BYTES (WfRxProducer + sizeof(ULONG))
@@ -397,6 +398,9 @@ NTSTATUS WfPhysicalOpen(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST transla
         InterlockedCompareExchange(removed, 0, 0) ||
         WdfCmResourceListGetCount(raw) != WdfCmResourceListGetCount(translated))
         return STATUS_INVALID_PARAMETER;
+    // Recheck the actual lists here. This backend has one interrupt object
+    // and no verified MSI-X routing. Never map a multi-vector device.
+    if (!WfSingleInterruptResources(raw, translated)) return STATUS_NOT_SUPPORTED;
     unsigned char pci[WF_PCI_BYTES];
     if (!ReadControllerPci(device, pci)) return STATUS_DEVICE_CONFIGURATION_ERROR;
     ULONG count = 0, length = 0;

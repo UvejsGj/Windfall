@@ -3,6 +3,32 @@
 
 static int PnpTests(void)
 {
+    IRQ_RESOURCE irq = {0};
+    irq.IRQ_Header.IRQD_Type = IRQType_Range;
+    irq.IRQ_Header.IRQD_Flags = fIRQD_Edge;
+    WF_PNP_SAMPLE assigned = {0};
+    for (ULONG bytes = 0; bytes <= sizeof(irq) + 1; ++bytes) {
+        WF_PNP_SAMPLE snapshot = {0};
+        int valid = bytes == sizeof(IRQ_DES) || bytes == sizeof(irq);
+        CHECK(WfPnpInterrupt(&snapshot, &irq, bytes) == valid);
+        CHECK(snapshot.irq == (unsigned)valid && snapshot.edge == (unsigned)valid && !snapshot.shared);
+    }
+    irq.IRQ_Header.IRQD_Count = 1;
+    CHECK(!WfPnpInterrupt(&assigned, &irq, sizeof(irq)));
+    irq.IRQ_Header.IRQD_Count = 0;
+    irq.IRQ_Header.IRQD_Type = 0;
+    CHECK(!WfPnpInterrupt(&assigned, &irq, sizeof(irq)));
+    irq.IRQ_Header.IRQD_Type = IRQType_Range;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (i == 3) {
+            CHECK(assigned.distinct == 3 && assigned.edge == 3 && !assigned.shared);
+            irq.IRQ_Header.IRQD_Flags = fIRQD_Share;
+        }
+        irq.IRQ_Header.IRQD_Alloc_Num = 32 + (i % 3);
+        CHECK(WfPnpInterrupt(&assigned, &irq, sizeof(irq)));
+    }
+    CHECK(!WfPnpInterrupt(&assigned, &irq, sizeof(irq)));
+    CHECK(assigned.irq == 16 && assigned.distinct == 3 && assigned.edge == 3 && assigned.shared == 13);
     // Representative sizes and counts, synthetic base above 4 GiB.
     WF_PNP_SAMPLE s = {0};
     s.type = 4;

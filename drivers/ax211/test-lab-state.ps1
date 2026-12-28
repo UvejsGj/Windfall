@@ -36,3 +36,16 @@ Test-WindfallRefusal $resources @{schema=0; hardwareReady=$true; probeWindow='fa
     irqDescriptors=1; singleIrqDescriptor=$null} $baseline 'No consistent'
 if ($cases -ne 25) { throw 'Missing refusal cases.' }
 Write-Output 'PASS: wired and Intel baselines plus 25 refusal cases. Offline only.'
+$cpu = $resources + @{deviceType=4; baseClass=2; subClass=128; progIf=0; barTypes=256; interruptSupport=7
+    maximumMessages=16; largeRanges=0; ioRanges=0; edgeIrqs=3; sharedIrqs=0; distinctIrqNumbers=3; controllerSpan=$true}
+$sample = $cpu | ConvertTo-Json | ConvertFrom-Json
+if (!(Test-WindfallThreeInterruptSample $sample)) { throw 'Missing three-interrupt sample.' }
+foreach ($key in $cpu.Keys) {
+    if ($key -in 'schema','singleIrqDescriptor') { continue }
+    $sample.$key = $null
+    if (Test-WindfallThreeInterruptSample $sample) { throw "Missing $key was accepted." }
+    $sample.$key = if ($cpu[$key] -is [bool]) { !$cpu[$key] } else { $cpu[$key] + 1 }
+    if (Test-WindfallThreeInterruptSample $sample) { throw "Changed $key was accepted." }
+    $sample.$key = $cpu[$key]
+}
+Write-Output 'PASS: three-interrupt comparison rejects incomplete or different samples.'

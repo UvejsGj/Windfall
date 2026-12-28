@@ -12,17 +12,21 @@ $receive = 'AX211 mapped receive tx=67000 rx=65536 commands=3 retired=1'
 $finish = 'Round 3 completed in 580 ms.'
 $close = 'AX211 mapped close tx=85000 rx=81000 commands=3 retired=1'
 $valid = @($open,$loop,$open,$start,$renew,$receive,$finish,$close)
-function Test-MappedSample([string]$Name, [string[]]$Lines, [bool]$Pass = $false, [switch]$Rejected) {
+$samples = @{complete = 0; invalid = 0}
+function Test-MappedSample([string]$Name, [string[]]$Lines, [bool]$Pass = $false, [switch]$Rejected, [switch]$RequireVectors) {
     $path = Join-Path $folder "$Name.log"
     [IO.File]::WriteAllLines($path, $Lines)
     try {
-        $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log $path -MinimumFrames 75000 -Rejected:$Rejected
+        $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log $path -MinimumFrames 75000 -Rejected:$Rejected -RequireVectors:$RequireVectors
     } catch {
         if ($Pass -or $_.Exception.Message -notmatch '^Mapped ') { throw }
+        ++$samples.invalid
         return
     }
     if (!$Pass -or $trace.rejected -ne [bool]$Rejected -or $trace.sent -ne 85000 -or $trace.received -ne 81000 -or
         $trace.retired -ne 1 -or $trace.commands -ne 3) { throw "Incorrect evidence in $Name." }
+    if ($RequireVectors -and ($trace.vectors -ne 3 -or $trace.q0 -ne 166002)) { throw "Missing vector counts in $Name." }
+    ++$samples.complete
 }
 Test-MappedSample valid $valid $true
 Test-MappedSample truncated $valid[0..6]
@@ -53,4 +57,17 @@ Test-MappedSample unsolicited $recovery[0,1,2,4,3,5,6,7,8] -Rejected
 Test-MappedSample noConsent $recovery[0,1,2,3,4,5,6,8] -Rejected
 Test-MappedSample openAfterReject $recovery[0,1,3,4,5,6,7,8] -Rejected
 Test-MappedSample wrongMode $recovery
-Write-Output 'PASS: two complete and 23 invalid callback traces.'
+$three = @("$open vectors=3 q0=0","$loop vectors=3 q0=253","$open vectors=3 q0=0",$start,
+    "$renew vectors=3 q0=96538","$receive vectors=3 q0=132538",$finish,"$close vectors=3 q0=166002")
+Test-MappedSample vectors $three $true -RequireVectors
+Test-MappedSample vectorRetry @($three[0],"$denied vectors=3 q0=96538","$ended vectors=3 q0=96538",
+    $clean,$three[2],$three[4],$three[5],$fresh,$three[7]) $true -RequireVectors -Rejected
+Test-MappedSample absent $valid -RequireVectors
+Test-MappedSample loseVector ($three -replace ' vectors=3 q0=253','')
+Test-MappedSample wrongVector ($three -replace 'vectors=3','vectors=1') -RequireVectors
+Test-MappedSample staleVector ($three -replace 'q0=166002','q0=166001') -RequireVectors
+Test-MappedSample missingRenewals ($three -replace 'q0=96538','q0=96536') -RequireVectors
+Test-MappedSample carriedOver @($three[0],"$denied vectors=3 q0=96538","$ended vectors=3 q0=96538",
+    $clean,"$open vectors=3 q0=96538",$three[4],$three[5],$fresh,$three[7]) -RequireVectors -Rejected
+if ($samples.complete -ne 4 -or $samples.invalid -ne 28) { throw 'Incomplete mapped trace fixtures.' }
+Write-Output "PASS: $($samples.complete) complete and $($samples.invalid) invalid callback traces."

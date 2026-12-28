@@ -10,8 +10,27 @@
 typedef struct {
     ULONG type, baseClass, subClass, progIf, bars, support, maximum;
     unsigned memory, large, io, irq, length;
+    unsigned edge, shared, distinct;
+    IRQ_DES assignments[16]; // local comparisons only, no vector or affinity in output
     ULONGLONG base; // for validation and comparison only, never printed or serialized
 } WF_PNP_SAMPLE;
+
+// Configuration Manager reports the assignment as seen by Windows.
+// These flags and counts do not identify MSI, MSI-X or an IVAR layout.
+static inline int WfPnpInterrupt(WF_PNP_SAMPLE *s, const IRQ_RESOURCE *record, ULONG size)
+{
+    const IRQ_DES *d = &record->IRQ_Header;
+    if (s->irq >= ARRAYSIZE(s->assignments) ||
+        (size != sizeof(*d) && size != sizeof(*record)) || d->IRQD_Count ||
+        d->IRQD_Type != IRQType_Range) return 0;
+    unsigned i = 0;
+    while (i < s->irq && s->assignments[i].IRQD_Alloc_Num != d->IRQD_Alloc_Num) ++i;
+    if (i == s->irq) ++s->distinct;
+    if (d->IRQD_Flags & mIRQD_Share) ++s->shared;
+    if (d->IRQD_Flags & mIRQD_Edge_Level) ++s->edge;
+    s->assignments[s->irq++] = *d;
+    return 1;
+}
 
 static inline int WfPnpRange(WF_PNP_SAMPLE *s, ULONGLONG base, ULONGLONG end)
 {

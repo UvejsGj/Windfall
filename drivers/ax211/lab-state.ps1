@@ -1,4 +1,19 @@
 # Interpret local snapshots. No hardware queries here. A match never authorizes a driver change.
+function Test-WindfallThreeInterruptSample($Resources) {
+    # Compare the observable portion of the lab fixture. There is no
+    # inference about the active interrupt mode or the routing table.
+    $expected = @{deviceType=4; baseClass=2; subClass=128; progIf=0; barTypes=256
+        interruptSupport=7; maximumMessages=16; memoryRanges=1; memoryBytes=16384
+        largeRanges=0; ioRanges=0; irqDescriptors=3; edgeIrqs=3; sharedIrqs=0; distinctIrqNumbers=3}
+    foreach ($key in $expected.Keys) {
+        $value = $Resources.$key
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -ne $expected[$key]) { return $false }
+    }
+    return $Resources.controllerSpan -is [bool] -and $Resources.controllerSpan -and
+        $Resources.probeWindow -is [bool] -and $Resources.probeWindow -and
+        $Resources.hardwareReady -is [bool] -and !$Resources.hardwareReady
+}
+
 function Select-WindfallWiredIndex {
     param([array]$Adapters, [array]$Profiles, [array]$Routes)
     $indices = foreach ($adapter in $Adapters) {
