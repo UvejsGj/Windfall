@@ -15,7 +15,7 @@ typedef struct {
     unsigned offset, entries, table, pending;
 } WF_MSIX_LAYOUT;
 
-typedef struct {
+typedef struct WF_VECTOR_SET {
     WF_VECTOR_MODE single;
     unsigned count, bytes;
     WF_U64 rawBase, translatedBase;
@@ -23,7 +23,7 @@ typedef struct {
     WF_MSIX_LAYOUT layout;
 } WF_VECTOR_SET;
 
-// Only the three-message lab model consumes the extra records. A single
+// Only the three-message path consumes the extra records. A single
 // message still needs the independent PCI mode check in WfLifeVector.
 static inline int WfVectorResources(WDFCMRESLIST raw, WDFCMRESLIST translated, WF_VECTOR_SET *out)
 {
@@ -139,4 +139,12 @@ static inline int WfVectorLayout(const unsigned char *pci, size_t bytes, WF_VECT
     return bytes == 256 && set->count == WfLabVectors &&
            WfControlResource(pci, WF_PCI_BYTES, 1, set->rawBase, set->translatedBase, set->bytes) &&
            WfMsixSnapshot(pci, bytes, set->bytes, &set->layout);
+}
+
+// Keep the entire message table and pending bitmap outside mapped pages.
+static inline int WfMxAperture(const WF_VECTOR_SET *s)
+{
+    return s->bytes == 16384 && s->count == WfLabVectors &&
+           s->layout.entries == WfLabMessages && s->layout.table >= 0x3000 &&
+           s->layout.pending >= 0x3000;
 }

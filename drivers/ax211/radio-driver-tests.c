@@ -10,6 +10,13 @@
 #include <stdlib.h>
 #include "lifecycle-kmdf.h"
 #include "physical-kmdf.h"
+static void TestMxWrite(PULONG address, ULONG value);
+#undef READ_REGISTER_UCHAR
+#undef READ_REGISTER_ULONG
+#undef WRITE_REGISTER_ULONG
+#define READ_REGISTER_UCHAR(p) (*(p))
+#define READ_REGISTER_ULONG(p) (*(p))
+#define WRITE_REGISTER_ULONG(p,v) TestMxWrite(p,v)
 #include "startup-kmdf.h"
 #include "packet-fixture.h"
 #include "renewal-thread.h"
@@ -22,6 +29,19 @@ static void Require(int ok, int line, const char *expr)
     }
 }
 #define CHECK(expr) Require(!!(expr), __LINE__, #expr)
+static ULONG mxPage[WfMsixSpan / sizeof(ULONG)];
+static unsigned mxWrites;
+static void TestMxWrite(PULONG address, ULONG value)
+{
+    CHECK(address >= mxPage && address < mxPage + RTL_NUMBER_OF(mxPage));
+    unsigned reg = (unsigned)(address - mxPage) * 4u;
+    ++mxWrites;
+    if (reg == WfMsixFlow || reg == WfMsixHw || reg == WfMsixAuto) *address &= ~value;
+    else {
+        CHECK(reg == WfMsixFlowMask || reg == WfMsixHwMask);
+        *address = value;
+    }
+}
 enum {
     Normal, UnknownSku, OtherChip, NoAlive, BadIssue, Early, WrongOwner, Duplicate,
     BadTail, BadStatus, Restart, Overflow, Timeout, LostRead, BadChannel, OldChannel,
@@ -47,6 +67,7 @@ static struct {
     CM_PARTIAL_RESOURCE_DESCRIPTOR raw[6], translated[6];
     ULONG rawCount, translatedCount;
     unsigned vectors;
+    unsigned created;
     int movedTable, singleOnly;
     const WF_RADIO_PACKETS *packets;
 } rig;
@@ -191,6 +212,9 @@ static void TestInterruptLock(int take)
     rig.irqLock = take;
 }
 #define WdfInterruptCreate(d,c,a,h) ((void)(a), TestInterruptCreate(d,c,h))
+#define WdfSpinLockCreate(a,h) ((void)(a), *(h) = (WDFSPINLOCK)&rig, STATUS_SUCCESS)
+static void TestIrqInfo(WDFINTERRUPT irq, WDF_INTERRUPT_INFO *info);
+#define WdfInterruptGetInfo(h,i) TestIrqInfo(h,i)
 #define WdfInterruptAcquireLock(h) TestInterruptLock(1)
 #define WdfInterruptReleaseLock(h) TestInterruptLock(0)
 #define WdfInterruptQueueWorkItemForIsr(h) do { CHECK(rig.inIsr); rig.irqQueued = 1; } while (0)
@@ -219,13 +243,27 @@ static const unsigned char sender[6] = {2,1,2,3,4,5}, peer[6] = {2};
 
 const WF_RADIO_SOURCE *WfRadioSource(void) { return &source; }
 static WF_KM_START irqStub;
+static WF_KM_START extraIrqs[2];
+static void TestIrqInfo(WDFINTERRUPT irq, WDF_INTERRUPT_INFO *info)
+{
+    unsigned i = WfStartContext(irq)->index;
+    CHECK(i < rig.created && irqStub.handles[i] == irq);
+    info->MessageSignaled = TRUE;
+    info->MessageNumber = i;
+    info->Vector = i ? 0x81 + i : 0x80;
+    info->TargetProcessorSet = 1;
+    info->Irql = 6;
+}
 static NTSTATUS TestInterruptCreate(WDFDEVICE d, const WDF_INTERRUPT_CONFIG *cfg, WDFINTERRUPT *out)
 {
     CHECK(d == rig.device && !cfg->AutomaticSerialization && !cfg->EvtInterruptDpc);
     CHECK(cfg->EvtInterruptIsr && cfg->EvtInterruptWorkItem && cfg->EvtInterruptDisable);
-    memset(&irqStub, 0, sizeof(irqStub));
+    CHECK(rig.created < 3 && cfg->SpinLock == (WDFSPINLOCK)&rig);
+    WF_KM_START *slot = rig.created ? &extraIrqs[rig.created-1] : &irqStub;
+    ++rig.created;
+    memset(slot, 0, sizeof(*slot));
     rig.interrupts = *cfg;
-    *out = (WDFINTERRUPT)&irqStub;
+    *out = (WDFINTERRUPT)slot;
     return STATUS_SUCCESS;
 }
 NTSTATUS WfPhysicalOpen(WDFDEVICE d, WDFCMRESLIST raw, WDFCMRESLIST translated,

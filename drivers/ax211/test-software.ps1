@@ -215,6 +215,8 @@ try {
             $null = Assert-SoftwareLog 'libraries' '^PASS: three interrupt descriptors, 64 generations and 52 RX/TX scenarios per route \(3 routes\)\. RAM only\.$' 2
             $results.counts.threeVectorScenariosPerRoute = 52
             $results.counts.threeVectorRoutesPerRun = 3
+            $null = Assert-SoftwareLog 'libraries' '^PASS: KMDF MSI-X callbacks, six enable and disable orders\. RAM only\.$' 2
+            $results.counts.msixCallbackOrdersPerRun = 6
             $results.counts.threeVectorGenerationsPerRun = 64
             $results.counts.mixedIrqSequenceSendsPerRun = 65536
             $null = Assert-SoftwareLog 'libraries' '^PASS: 52 scheduler renewal scenarios, 2031616 sustained sends\. RAM only\.$' 2

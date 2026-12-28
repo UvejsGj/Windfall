@@ -59,7 +59,9 @@ if (Test-WindfallThreeInterruptSample $r) {
 } elseif (!$r.singleIrqDescriptor) {
     Write-Output 'No verified match to the three-interrupt simulation. Check the resource details and checker version.'
 }
-if (!$r.singleIrqDescriptor) { Write-Output 'This allocation would fail the single-interrupt radio path.' }
+if ($r.irqDescriptors -eq 3) {
+    Write-Output 'The experimental driver requires matching Windows messages and verified hardware routes. Inventory cannot establish either.'
+} elseif (!$r.singleIrqDescriptor) { Write-Output 'Unsupported interrupt count for the radio driver.' }
 if ($Returned) { Write-Output 'Returned identity package passed local catalog checks. Lab review still required.' }
 else { Write-Output 'No signed return checked. Driver test blocked.' }
 Write-Output 'Intel remains in control. Inventory only. No installation or transmit approval.'

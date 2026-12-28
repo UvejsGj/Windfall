@@ -131,7 +131,7 @@ static void CheckVectorReassignment(void)
         case 1: rig.translated[2] = rig.translated[0]; break;
         case 2: rig.raw[3].u.MessageInterrupt.Raw.MessageCount = 2; break;
         case 3: rig.raw[1].u.Memory.Start.QuadPart += 16384; break;
-        case 4: rig.singleOnly = 1; break; // same gate as the physical backend
+        case 4: rig.singleOnly = 1; break; // legacy backend refusal
         }
         CHECK(rig.power.EvtDevicePrepareHardware(d, raw, translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
         CHECK(!o->raw && !o->translated && !o->physical && !o->packetAccess && !rig.attaches);
@@ -149,10 +149,12 @@ static void CheckVectorReassignment(void)
     ReleaseRig(d);
 }
 
+#include "msix-csr-tests.h"
 static void TestMsix(void)
 {
     CheckVectorResources();
     threeVectors = 1;
+    TestMxCallbacks();
     CheckVectorReassignment();
     WDFDEVICE d = PrepareRig(Normal);
     rig.movedTable = 1;

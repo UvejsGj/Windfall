@@ -12,8 +12,10 @@ while Intel's Wi-Fi driver stayed online. Windows assigned the card three
 interrupts, which let the card signal Windows when it needs attention.
 We [tested that arrangement in software](../../docs/ax211.md#three-interrupt-software-test),
 including what happens when an error arrives at the same time as a packet.
-Windfall's hardware code still accepts only one interrupt. We need to
-verify how the card routes those signals before we can use all three.
+The [experimental Windows driver](../../docs/ax211.md#three-windows-interrupt-objects)
+now has handlers for all three. We tested those handlers on a simulated
+card. We still need to verify how a real AX211 routes the signals.
+Windfall stops startup if it cannot confirm the expected arrangement.
 
 The next physical test is a [chip identity check on a separate lab PC](../../docs/ax211.md#first-physical-test-with-secure-boot).
 It needs a Microsoft-signed test package. Windfall hasn't run its own
