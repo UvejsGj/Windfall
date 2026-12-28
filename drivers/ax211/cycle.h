@@ -6,6 +6,9 @@
 #include "startup-irq.h"
 
 enum { WfStopFailed, WfStopSucceeded, WfStopTimedOut };
+// Only a confirmed quiet, owned device may unwind through an ordinary
+// power-down. Uncertain register state requires independent containment.
+typedef enum { WfRouteUncertain, WfRouteRefused, WfRouteConfigured } WF_ROUTE_RESULT;
 
 typedef struct {
     WF_POWER_BUS power;
@@ -27,6 +30,9 @@ typedef struct {
     // Optional, after disconnect only. A firmware timeout is the sole
     // eligible cause. Never reset a lost device or an uncertain domain.
     int (*functionReset)(void *);
+    // Optional. Runs once per cold or resumed boot after controller reset,
+    // with empty translations, before allocation or firmware publication.
+    WF_ROUTE_RESULT (*route)(void *, const WF_REPORT *);
 } WF_BOARD;
 
 typedef enum {
@@ -113,7 +119,7 @@ static inline int WfCyclePrepare(WF_CYCLE *c, const WF_BOARD *b, const WF_ALLOCA
         !b->start.fence || !b->power.context || b->power.context != b->start.context) return 0;
     // The kernel caller has already verified the private firmware copy.
     // Translated mode requires the entire ownership contract.
-    if (b->emptyDomain || b->attachDomain || b->released) {
+    if (b->emptyDomain || b->attachDomain || b->released || b->route) {
         if (!b->emptyDomain || !b->attachDomain || !b->released ||
             !b->attachDomain(b->power.context)) return 0;
     }
@@ -121,7 +127,19 @@ static inline int WfCyclePrepare(WF_CYCLE *c, const WF_BOARD *b, const WF_ALLOCA
     c->board = *b;
     if (!WfPowerEnterCore(&c->power, &c->board.power, pci, sizeof(pci), b->emptyDomain != NULL))
         return WfCycleHold(c);
-    if (!WfPrepareMemory(&c->memory, &c->power.identity, a, view, image, bytes)) {
+    int routed = 1;
+    if (b->route) {
+        if (!WfCyclePci(b, pci, 2) || !WfControlIdentity(&c->power, &b->power))
+            return WfCycleHold(c);
+        WF_ROUTE_RESULT result = b->route(b->power.context, &c->power.identity);
+        if ((result != WfRouteConfigured && result != WfRouteRefused) ||
+            !WfCyclePci(b, pci, 2) || !WfControlIdentity(&c->power, &b->power) ||
+            !WfControlPoll(&c->power, &b->power, WfInterfaceCsr, WF_HOST_OWN, WF_HOST_OWN, 0, 0) ||
+            !WfControlPoll(&c->power, &b->power, WfPowerCsr, 0x1du, WF_INIT_DONE | WF_CLOCK_READY, 0, 0))
+            return WfCycleHold(c);
+        routed = result == WfRouteConfigured;
+    }
+    if (!routed || !WfPrepareMemory(&c->memory, &c->power.identity, a, view, image, bytes)) {
         // Entry failure may skip D0Exit. No addresses were published.
         if (WfCyclePci(b, pci, 2) && WfPowerExit(&c->power, &c->board.power) &&
             WfCyclePci(b, pci, 2)) {

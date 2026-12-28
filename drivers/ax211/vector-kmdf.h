@@ -141,10 +141,13 @@ static inline int WfVectorLayout(const unsigned char *pci, size_t bytes, WF_VECT
            WfMsixSnapshot(pci, bytes, set->bytes, &set->layout);
 }
 
-// Keep the entire message table and pending bitmap outside mapped pages.
+// Accept only known positions outside the two requested register spans.
+// The table can share a physical page with the interrupt registers. Never
+// request the gap between the controller prefix and those registers.
 static inline int WfMxAperture(const WF_VECTOR_SET *s)
 {
     return s->bytes == 16384 && s->count == WfLabVectors &&
-           s->layout.entries == WfLabMessages && s->layout.table >= 0x3000 &&
-           s->layout.pending >= 0x3000;
+           s->layout.entries == WfLabMessages &&
+           ((s->layout.table == 0x2000 && s->layout.pending == 0x3000) ||
+            (s->layout.table == 0x3000 && s->layout.pending == 0x3100));
 }

@@ -11,13 +11,19 @@
 #include "lifecycle-kmdf.h"
 #include "physical-kmdf.h"
 static void TestMxWrite(PULONG address, ULONG value);
+static ULONG TestMxRead(PULONG address);
+static UCHAR TestMxByte(PUCHAR address);
+static void TestMxRouteByte(PUCHAR address, UCHAR value);
 #undef READ_REGISTER_UCHAR
 #undef READ_REGISTER_ULONG
+#undef WRITE_REGISTER_UCHAR
 #undef WRITE_REGISTER_ULONG
-#define READ_REGISTER_UCHAR(p) (*(p))
-#define READ_REGISTER_ULONG(p) (*(p))
+#define READ_REGISTER_UCHAR(p) TestMxByte(p)
+#define READ_REGISTER_ULONG(p) TestMxRead(p)
+#define WRITE_REGISTER_UCHAR(p,v) TestMxRouteByte(p,v)
 #define WRITE_REGISTER_ULONG(p,v) TestMxWrite(p,v)
 #include "startup-kmdf.h"
+#include "msix-route.h"
 #include "packet-fixture.h"
 #include "renewal-thread.h"
 
@@ -29,19 +35,7 @@ static void Require(int ok, int line, const char *expr)
     }
 }
 #define CHECK(expr) Require(!!(expr), __LINE__, #expr)
-static ULONG mxPage[WfMsixSpan / sizeof(ULONG)];
-static unsigned mxWrites;
-static void TestMxWrite(PULONG address, ULONG value)
-{
-    CHECK(address >= mxPage && address < mxPage + RTL_NUMBER_OF(mxPage));
-    unsigned reg = (unsigned)(address - mxPage) * 4u;
-    ++mxWrites;
-    if (reg == WfMsixFlow || reg == WfMsixHw || reg == WfMsixAuto) *address &= ~value;
-    else {
-        CHECK(reg == WfMsixFlowMask || reg == WfMsixHwMask);
-        *address = value;
-    }
-}
+#include "msix-host.h"
 enum {
     Normal, UnknownSku, OtherChip, NoAlive, BadIssue, Early, WrongOwner, Duplicate,
     BadTail, BadStatus, Restart, Overflow, Timeout, LostRead, BadChannel, OldChannel,

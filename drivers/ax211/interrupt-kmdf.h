@@ -3,6 +3,7 @@
 #pragma once
 #include "startup-kmdf.h"
 #include "vector-kmdf.h"
+#include "msix-route.h"
 
 typedef struct {
     WF_CYCLE cycle;
@@ -60,15 +61,12 @@ NTSTATUS WfStartupCreate(WDFDEVICE device, WDFINTERRUPT *interrupt, WF_RX_WAKE w
 // Called at passive level before power-up or a DMA grant. A common DIRQL
 // and a common lock serialize the three ISRs and all passive transitions.
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS WfStartupAssign(WDFINTERRUPT primary, const WF_VECTOR_SET *v, WF_MSIX_CSR *csr)
+static int WfMessageInfo(WF_KM_START *root, const WF_VECTOR_SET *v)
 {
-    if (!primary || !v || !csr || !WfMxAperture(v) ||
-        !WfMxPresent(csr) || csr->ready) return STATUS_INVALID_PARAMETER;
-    WF_KM_START *root = WfStartContext(primary);
-    if (root->primary != primary || root->csr || root->connected || root->enabled ||
-        root->retired || root->cycle.phase != WfUnused) return STATUS_INVALID_DEVICE_STATE;
     for (unsigned i = 0; i < WfLabVectors; ++i) {
         WDF_INTERRUPT_INFO info;
+        if (!root->handles[i] || WfStartContext(root->handles[i])->index != i ||
+            WfStartContext(root->handles[i])->primary != root->primary) return 0;
         WDF_INTERRUPT_INFO_INIT(&info);
         WdfInterruptGetInfo(root->handles[i], &info);
         const WF_MESSAGE_SLOT *slot = &v->slots[i];
@@ -76,10 +74,34 @@ NTSTATUS WfStartupAssign(WDFINTERRUPT primary, const WF_VECTOR_SET *v, WF_MSIX_C
             info.Vector != slot->vector || info.Irql <= DISPATCH_LEVEL ||
             info.Irql != slot->level || info.Irql != v->slots[0].level ||
             info.Group != slot->group || info.TargetProcessorSet != slot->affinity)
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+            return 0;
     }
+    return 1;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS WfStartupAssign(WDFINTERRUPT primary, const WF_VECTOR_SET *v, WF_MSIX_CSR *csr)
+{
+    if (!primary || !v || !csr || !WfMxAperture(v) ||
+        !WfMxPresent(csr) || csr->ready || csr->phase != WfMxCold) return STATUS_INVALID_PARAMETER;
+    WF_KM_START *root = WfStartContext(primary);
+    if (root->primary != primary || root->csr || root->connected || root->enabled ||
+        root->retired || root->cycle.phase != WfUnused) return STATUS_INVALID_DEVICE_STATE;
+    if (!WfMessageInfo(root, v)) return STATUS_DEVICE_CONFIGURATION_ERROR;
     root->csr = csr;
     return STATUS_SUCCESS;
+}
+
+// D0 entry only. Never query WDF for the resource assignment in the ISR
+// or enable callback, where the shared interrupt lock is already held.
+_IRQL_requires_(PASSIVE_LEVEL)
+int WfStartupBinding(WDFINTERRUPT primary, const WF_VECTOR_SET *v, WF_MSIX_CSR *csr)
+{
+    if (!primary || !v || !WfMxAperture(v) || !WfMxPresent(csr) || csr->ready) return 0;
+    WF_KM_START *root = WfStartContext(primary);
+    return root->primary == primary && root->csr == csr && !root->connected &&
+           !root->enabled && !root->retired && root->cycle.phase == WfUnused &&
+           WfMessageInfo(root, v);
 }
 
 // The framework holds the interrupt lock for enable, disable and ISR.
@@ -95,7 +117,7 @@ static NTSTATUS WfEnable(WDFINTERRUPT interrupt, WDFDEVICE device)
     ctx->connected |= bit;
     if (ctx->csr) {
         if (ctx->connected != 7u) return STATUS_SUCCESS;
-        if (!ctx->csr->ready || !WfMxVerify(ctx->csr)) {
+        if (!ctx->csr->ready || !WfMxLaunchable(ctx->csr)) {
             ctx->retired = TRUE;
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }

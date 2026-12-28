@@ -12,12 +12,14 @@ typedef struct {
     unsigned stale, noAck, fatal, stuckAck, deny, noClock, nonempty, busy, config;
     int refuse, attached, released;
     unsigned oldDuringClock, lateFault, persistentFlush;
+    unsigned routing, routeCalls;
 } PHYS_TEST;
 
 static int SimDmaTake(void *context, unsigned bytes, WF_BLOCK *out)
 {
     PHYS_TEST *t = context;
     unsigned index = t->rig.pool.count;
+    if (t->routing && t->routeCalls != 1) ++t->bad;
     if (!HostTake(&t->rig.pool, bytes, out)) return 0;
     out->logical = 0x10000000ULL + index * 0x40000u;
     return 1;
@@ -136,6 +138,7 @@ static void SimPhysicalInit(PHYS_TEST *t)
 static int SimPhysicalGrant(void *context, const WF_START_MEMORY *m)
 {
     PHYS_TEST *t = context;
+    if (t->routing && t->routeCalls != 1) ++t->bad;
     return WfGrantPages(&t->domain, m);
 }
 
@@ -268,6 +271,75 @@ static int PhysicalCycles(const unsigned char *original, const unsigned char *fw
     return 0;
 }
 
+// The register tests separately cover each device access. Exercise the
+// handoff across reset, private domain, allocation, grant and teardown here.
+static WF_ROUTE_RESULT SimRouteAfterReset(void *context, const WF_REPORT *id)
+{
+    PHYS_TEST *t = context;
+    if (++t->routeCalls != 1 || !SimPhysicalEmpty(t) || t->domain.consumed ||
+        t->rig.pool.count || powerFixture.resets != 1 || !WfRxTarget(id) ||
+        (powerFixture.regs[9] & 0x1d) != 5 || (powerFixture.regs[0] & 0x00400082) != 0x00400000 ||
+        t->rig.pciReads != 2) ++t->bad;
+    switch (t->routing) {
+    case 2: return WfRouteRefused;
+    case 3: return WfRouteUncertain;
+    case 4: return (WF_ROUTE_RESULT)99;
+    case 5: t->rig.pci[17] ^= 0x40; break;
+    case 6: powerFixture.regs[0x28 / 4]++; break;
+    case 7: t->nonempty = 1; break;
+    case 8: powerFixture.regs[0] |= 2; break;
+    case 9: powerFixture.regs[9] |= 8; break;
+    case 10: t->nonempty = 1; return WfRouteRefused;
+    }
+    return WfRouteConfigured;
+}
+
+static int PhysicalRouteCycles(const unsigned char *pci, const unsigned char *fw, size_t bytes)
+{
+    for (unsigned i = 1; i <= 16; ++i) {
+        PHYS_TEST t;
+        SimPhysicalInit(&t);
+        t.routing = i;
+        PowerDefaults();
+        WF_BOARD b = {
+            {&t, RigRead, SimPowerWrite, PowerDelay}, {&t, RigStartRead, RigStartWrite, RigFence},
+            0x100004000ULL, 0x8000, 0x4000, RigPci, SimPhysicalGrant, SimPhysicalRevoke,
+            SimPhysicalStop, SimPhysicalStatus, SimPhysicalEmpty, SimAttach, SimReleased, NULL, SimRouteAfterReset
+        };
+        WF_ALLOCATOR a = {&t, SimDmaTake, SimDmaReturn, 0xffffffffu, WF_RX_PAGE};
+        WF_CYCLE c = {0};
+        memcpy(t.rig.pci, pci, WF_PCI_BYTES);
+        t.rig.pci[4] = 6;
+        WfStore32(t.rig.pci + 16, 0x4004);
+        WfStore32(t.rig.pci + 20, 1);
+        switch (i) {
+        case 11: t.rig.pool.failAt = 4; break;
+        case 12: t.failMap = 4; break;
+        case 13: powerFixture.stuckReset = 1; break;
+        case 14: t.rig.fault = RigBeforeGrant; break;
+        case 15: t.refuse = 1; break;
+        case 16: b.emptyDomain = NULL; b.attachDomain = NULL; b.released = NULL; t.rig.pci[4] = 2; break;
+        }
+        CHECK(WfCyclePrepare(&c, &b, &a, HostView, fw, bytes) == (i == 1));
+        if (i == 1) {
+            CHECK(t.mapped == 79 && !c.memory.stage.published);
+            WfCycleClose(&c);
+            CHECK(WfCycleTakeStop(&c) && WfCycleShutdown(&c));
+        }
+        CHECK(!t.bad && !t.rig.invalid && !t.rig.pool.errors && !powerFixture.invalid);
+        CHECK(!t.mapped && !t.rig.pool.count && !t.rig.irq.n && t.routeCalls == (i <= 12 ? 1u : 0u));
+        CHECK(t.unmaps == (i == 1 ? 79u : i == 12 ? 4u : 0u));
+        CHECK(t.rig.revocations == (i == 1 || i == 12 ? 1u : 0u));
+        if (i == 1 || i == 2 || i == 11 || i == 12)
+            CHECK(c.phase == WfReleased && t.released == 1 && powerFixture.resets == 2);
+        else if (i >= 15) CHECK(!t.attached && !powerFixture.accesses && c.phase == WfUnused);
+        else CHECK(c.phase == WfHeld && !t.released && powerFixture.resets <= 1);
+        if (i == 3 || i == 4) CHECK(t.rig.pciReads == 2);
+    }
+    printf("PASS: 16 post-reset routing and DMA handoffs. RAM only.\n");
+    return 0;
+}
+
 static int PhysicalTests(const unsigned char *pci, const unsigned char *fw, size_t bytes)
 {
     CHECK(!WfDmaSpan(0) && !WfDmaSpan(131073) && WfDmaSpan(13944) == 16384);
@@ -328,6 +400,7 @@ static int PhysicalTests(const unsigned char *pci, const unsigned char *fw, size
         }
     }
     CHECK(PhysicalCycles(pci, fw, bytes) == 0);
+    CHECK(PhysicalRouteCycles(pci, fw, bytes) == 0);
     printf("PASS: 158 DMA faults, %u shutdown access failures and 16 translated cycles. RAM only.\n", points);
     return 0;
 }

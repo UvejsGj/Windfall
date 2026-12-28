@@ -1,6 +1,7 @@
 // Windows host test, using paired WDK descriptor types and the lifecycle
 // callbacks. None of these PCI bytes came from a running machine.
 #pragma once
+#include "msix-window-tests.h"
 
 static int LabVectorPlan(WF_VECTOR_SET *set)
 {
@@ -63,6 +64,7 @@ static void CheckVectorResources(void)
     CHECK(WfVectorLayout(pci, sizeof(pci), &set));
     CHECK(!WfLifeVector(pci, sizeof(pci), WfOneMsi) && !WfLifeVector(pci, sizeof(pci), WfIntx));
     CHECK(set.layout.entries == 16 && set.layout.table == 0x3000 && set.layout.pending == 0x3100);
+    TestMxWindows(&set);
     for (unsigned i = 0; i < 256; ++i)
         CHECK(!WfMsixSnapshot(pci, i, set.bytes, &set.layout));
     const UCHAR changes[][2] = {
@@ -149,11 +151,15 @@ static void CheckVectorReassignment(void)
     ReleaseRig(d);
 }
 
+#include "msix-route-tests.h"
+#include "msix-power-tests.h"
 #include "msix-csr-tests.h"
 static void TestMsix(void)
 {
     CheckVectorResources();
     threeVectors = 1;
+    TestMxProvision();
+    TestMxPower();
     TestMxCallbacks();
     CheckVectorReassignment();
     WDFDEVICE d = PrepareRig(Normal);

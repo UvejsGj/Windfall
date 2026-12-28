@@ -1,35 +1,59 @@
 // AX211 interrupt registers in BAR0, separate from the OS-owned PCI
 // message table and pending bitmap. All accesses run under the shared
-// interrupt lock or while the device is disconnected. No IVAR writes.
+// interrupt lock or while the device is disconnected. Only the passive
+// post-reset routine in msix-route.h can write the routing bytes.
 #pragma once
 #include "receive-irq.h"
 
 enum {
     WfMsixFlow = 0x2800, WfMsixFlowMask = 0x2804,
     WfMsixHw = 0x2808, WfMsixHwMask = 0x280c, WfMsixAuto = 0x2810,
-    WfMsixRxRoute = 0x2880, WfMsixRoute = 0x2890, WfMsixSpan = 0x3000
+    WfMsixRxRoute = 0x2880, WfMsixRoute = 0x2890, WfMsixBytes = 0xc0
 };
 #define WF_MX_RX 1u
 #define WF_MX_FLOW_ERROR (1u << 21)
 #define WF_MX_HW_ERROR (WF_CAUSE_FATAL | 8u)
 #define WF_MX_HW (WF_MX_HW_ERROR | WF_CAUSE_ALIVE)
 
+// Queue zero, flow error, then ALIVE and pre-BZ faults. The high bit
+// requests explicit acknowledgement. The low bits are message ordinals,
+// never processor vectors, physical addresses or caller-supplied indices.
+static const struct { unsigned offset; UCHAR value; } WfMxRoutes[] = {
+    {WfMsixRxRoute, 0x80}, {WfMsixRoute + 5, 0x81},
+    {WfMsixRoute + 16, 0x82}, {WfMsixRoute + 19, 0x82},
+    {WfMsixRoute + 22, 0x82}, {WfMsixRoute + 23, 0x82},
+    {WfMsixRoute + 41, 0x82}, {WfMsixRoute + 45, 0x82}
+};
+typedef enum { WfMxCold, WfMxResetting, WfMxRouting, WfMxRouted, WfMxRejected } WF_MX_PHASE;
+
 typedef struct {
     PUCHAR base;
     volatile LONG *lost;
+    PUCHAR window; // separate mapping, offset zero is WfMsixFlow
     unsigned fh, hw, ready, failed;
+    WF_MX_PHASE phase;
+    WF_REPORT identity;
 } WF_MSIX_CSR;
+
+static inline void WfMxInvalidate(WF_MSIX_CSR *s, WF_MX_PHASE phase)
+{
+    s->ready = s->fh = s->hw = 0;
+    memset(&s->identity, 0, sizeof(s->identity));
+    s->phase = phase;
+}
 
 static inline int WfMxPresent(WF_MSIX_CSR *s)
 {
-    return s && s->base && s->lost && !s->failed && !InterlockedCompareExchange(s->lost, 0, 0);
+    return s && s->base && s->window && s->lost && !s->failed &&
+           !InterlockedCompareExchange(s->lost, 0, 0);
 }
 
 static inline int WfMxRead(WF_MSIX_CSR *s, unsigned reg, unsigned *value)
 {
     if (!WfMxPresent(s) || (reg & 3u) || reg > WfMsixHwMask ||
         (reg != WfBootCtrl && reg < WfMsixFlow)) return 0;
-    unsigned v = READ_REGISTER_ULONG((PULONG)(s->base + reg));
+    PUCHAR p = reg == WfBootCtrl ? s->base : s->window + (reg - WfMsixFlow);
+    unsigned v = READ_REGISTER_ULONG((PULONG)p);
     // All bits set is legal in the active-low mask registers only.
     if ((v == ~0u && reg != WfMsixFlowMask && reg != WfMsixHwMask) ||
         (v & ~15u) == 0xa5a5a5a0u || (v & ~15u) == 0x5a5a5a50u)
@@ -47,29 +71,36 @@ static inline int WfMxOwn(WF_MSIX_CSR *s)
     return 0;
 }
 
-// Require one exact, already provisioned, non-auto-clear layout. Do not
-// guess table indices from CPU vector numbers or program the radio.
-static inline int WfMxVerify(WF_MSIX_CSR *s)
+static inline int WfMxMasked(WF_MSIX_CSR *s)
 {
     unsigned fh, hw;
-    if (!WfMxOwn(s) || !WfMxRead(s, WfMsixFlowMask, &fh) ||
-        !WfMxRead(s, WfMsixHwMask, &hw) || fh != ~0u || hw != ~0u) return 0;
-    static const struct { unsigned offset, value; } routes[] = {
-        {WfMsixRxRoute, 0x80}, {WfMsixRoute + 5, 0x81},
-        {WfMsixRoute + 16, 0x82}, {WfMsixRoute + 19, 0x82},
-        {WfMsixRoute + 22, 0x82}, {WfMsixRoute + 23, 0x82},
-        {WfMsixRoute + 41, 0x82}, {WfMsixRoute + 45, 0x82}
-    };
-    for (unsigned i = 0; i < RTL_NUMBER_OF(routes); ++i) {
+    return WfMxRead(s, WfMsixFlowMask, &fh) && WfMxRead(s, WfMsixHwMask, &hw) &&
+           fh == ~0u && hw == ~0u;
+}
+
+static inline int WfMxVerify(WF_MSIX_CSR *s)
+{
+    if (!WfMxOwn(s) || !WfMxMasked(s)) return 0;
+    for (unsigned i = 0; i < RTL_NUMBER_OF(WfMxRoutes); ++i) {
         if (!WfMxPresent(s) ||
-            READ_REGISTER_UCHAR(s->base + routes[i].offset) != routes[i].value) return 0;
+            READ_REGISTER_UCHAR(s->window + (WfMxRoutes[i].offset - WfMsixFlow)) !=
+            WfMxRoutes[i].value) return 0;
     }
     return WfMxOwn(s);
 }
 
+// Never clear stale packets, firmware responses, reset indications or
+// safety events to manufacture a clean boot. Shutdown has separate rules.
+static inline int WfMxQuiet(WF_MSIX_CSR *s)
+{
+    unsigned fh, hw;
+    return WfMxRead(s, WfMsixFlow, &fh) && WfMxRead(s, WfMsixHw, &hw) &&
+           !fh && !hw && WfMxOwn(s);
+}
+
 static inline int WfMxWrite(WF_MSIX_CSR *s, unsigned reg, unsigned v)
 {
-    if (!s->ready || !WfMxOwn(s)) return 0;
+    if (!s->ready || s->phase != WfMxRouted || !WfMxOwn(s)) return 0;
     switch (reg) {
     case WfMsixFlowMask: if ((~v) & ~(WF_MX_RX | WF_MX_FLOW_ERROR)) return 0; break;
     case WfMsixHwMask: if ((~v) & ~WF_MX_HW) return 0; break;
@@ -78,12 +109,13 @@ static inline int WfMxWrite(WF_MSIX_CSR *s, unsigned reg, unsigned v)
     case WfMsixAuto: if (v != 1 && v != 2 && v != 4) return 0; break;
     default: return 0;
     }
-    WRITE_REGISTER_ULONG((PULONG)(s->base + reg), v);
+    WRITE_REGISTER_ULONG((PULONG)(s->window + (reg - WfMsixFlow)), v);
     return WfMxPresent(s);
 }
 
 static inline int WfMxMask(WF_MSIX_CSR *s, unsigned mask)
 {
+    if (!WfMxPresent(s) || !s->ready || s->phase != WfMxRouted) return 0;
     if (mask && mask != WF_START_MASK && mask != WF_RUNTIME_MASK && mask != WF_RUNTIME_STOP) return 0;
     unsigned fh = ~((mask ? WF_MX_FLOW_ERROR : 0u) | ((mask & WF_CAUSE_RX) ? WF_MX_RX : 0u));
     unsigned hw = mask ? ~WF_MX_HW : ~0u, a, b;
@@ -134,6 +166,6 @@ static inline int WfMxResetAck(WF_MSIX_CSR *s)
     unsigned hw;
     if (!s->ready || !WfMxVerify(s) || !WfMxRead(s, WfMsixHw, &hw) ||
         (hw & (WF_MX_HW_ERROR | 4u)) != 4u || !WfMxOwn(s)) return 0;
-    WRITE_REGISTER_ULONG((PULONG)(s->base + WfMsixHw), 4u);
+    WRITE_REGISTER_ULONG((PULONG)(s->window + (WfMsixHw - WfMsixFlow)), 4u);
     return WfMxPresent(s);
 }

@@ -14,6 +14,9 @@ NTSTATUS WfStartupCreate(WDFDEVICE device, WDFINTERRUPT *interrupt, WF_RX_WAKE w
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS WfStartupAssign(WDFINTERRUPT primary, const struct WF_VECTOR_SET *vectors, WF_MSIX_CSR *csr);
 
+_IRQL_requires_(PASSIVE_LEVEL)
+int WfStartupBinding(WDFINTERRUPT primary, const struct WF_VECTOR_SET *vectors, WF_MSIX_CSR *csr);
+
 // Caller serializes against D0 exit. Pass a stack snapshot, never a
 // pointer to paged packet state. No polling under the interrupt lock.
 _IRQL_requires_(PASSIVE_LEVEL)

@@ -10,6 +10,8 @@
 #include "radio-transport.h"
 #include "pci-kmdf.h"
 #include "vector-kmdf.h"
+#include "msix-route.h"
+#include "msix-window.h"
 
 #define WF_PHYS_TAG 'pAfW'
 #define WF_BAR_BYTES (WfRxProducer + sizeof(ULONG))
@@ -26,9 +28,9 @@ typedef struct {
 struct WF_PHYSICAL {
     WDFDEVICE device;
     PUCHAR base;
-    ULONG mappedBytes;
     WF_VECTOR_SET vectors;
     WF_MSIX_CSR msix;
+    WDFINTERRUPT primary;
     volatile LONG *removed;
     WF_BOARD board;
     WF_SHUTDOWN stop;
@@ -68,13 +70,17 @@ static int WriteBar(WF_PHYSICAL *p, unsigned reg, unsigned v)
 
 static int PowerReadBar(void *context, unsigned reg, unsigned *v)
 {
-    return WfControlReadable(reg) && ReadBar(context, reg, v);
+    WF_PHYSICAL *p = context;
+    return !p->msix.failed && WfControlReadable(reg) && ReadBar(context, reg, v);
 }
 
 static int PowerWriteBar(void *context, unsigned reg, unsigned before, unsigned value)
 {
     WF_PHYSICAL *p = context;
-    if (!p->attached || !WfControlChange(reg, before, value)) return 0;
+    if (!p->attached) return 0;
+    if (p->msix.base) {
+        if (!WfMxPowerTransition(&p->msix, reg, before, value)) return 0;
+    } else if (!WfControlChange(reg, before, value)) return 0;
     p->retain = TRUE;
     return WriteBar(p, reg, value);
 }
@@ -188,7 +194,7 @@ static int RxStatus(void *context, unsigned *cfg, unsigned *status)
 static int ReadPci(void *context, unsigned char *pci)
 {
     WF_PHYSICAL *p = context;
-    return Present(p) && ReadControllerPci(p->device, pci) && Present(p);
+    return !p->msix.failed && Present(p) && ReadControllerPci(p->device, pci) && Present(p);
 }
 
 // Private locked pages, never WDF common buffers mapped a second time.
@@ -321,16 +327,50 @@ WF_TRANSPORT *WfPhysicalPort(WF_PHYSICAL *p)
     return p && PortMapped(p) && p->transport.io.memory ? &p->transport : NULL;
 }
 
+// The PCI configuration and device resources belong to Windows. Do not
+// restore a table, a command bit or a previous driver's interrupt setup.
+_IRQL_requires_(PASSIVE_LEVEL)
+static int RouteResources(WF_PHYSICAL *p)
+{
+    UCHAR pci[256] = {0};
+    return Present(p) && p->attempted && p->domain && p->token && p->attached &&
+           p->msix.base == p->base && WfStartupBinding(p->primary, &p->vectors, &p->msix) &&
+           ReadControllerSpan(p->device, pci, sizeof(pci)) && (pci[4] & 7u) == 6u &&
+           WfVectorLayout(pci, sizeof(pci), &p->vectors) && Present(p);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static int RouteBinding(WF_PHYSICAL *p)
+{
+    return Empty(p) && !p->remap.consumed && !p->remap.revoked && RouteResources(p);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static WF_ROUTE_RESULT RouteAfterReset(void *context, const WF_REPORT *identity)
+{
+    WF_PHYSICAL *p = context;
+    if (p->count || !RouteBinding(p)) return WfRouteUncertain;
+    WF_ROUTE_RESULT result = WfMxConfigure(&p->msix, identity, ControlDelay);
+    if (result == WfRouteUncertain || !RouteBinding(p)) return WfRouteUncertain;
+    return result;
+}
+
 static int Grant(void *context, const WF_START_MEMORY *m)
 {
     WF_PHYSICAL *p = context;
-    // A controller reset can erase routing. Verify again before granting DMA.
+    if (!Empty(p) || p->count != WF_DMA_SLOTS) return 0;
+    if (p->msix.base && (!RouteBinding(p) || !WfMxLaunchable(&p->msix))) {
+        p->msix.failed = 1;
+        return 0;
+    }
+    if (!WfGrantPages(&p->remap, m) || !PortMapped(p)) return 0;
     if (p->msix.base) {
-        if (!WfMxVerify(&p->msix)) return 0;
+        if (!RouteResources(p) || !WfMxLaunchable(&p->msix)) {
+            p->msix.failed = 1;
+            return 0;
+        }
         p->msix.ready = 1;
     }
-    if (!Empty(p) || p->count != WF_DMA_SLOTS || !WfGrantPages(&p->remap, m) ||
-        !PortMapped(p)) return 0;
     WF_RADIO_PORT port = {m, ViewPage, &p->stop, p, PortClock, PortMapped,
                           OrderMemory, PortPause, PortWrite};
     p->transport.io = port;
@@ -361,8 +401,11 @@ static int FunctionReset(void *context)
     int done = 0;
     if (iface.Size >= size && iface.Version == DEVICE_RESET_INTERFACE_VERSION_1 &&
         iface.DeviceReset && (iface.SupportedResetTypes & (1u << FunctionLevelDeviceReset)) &&
-        Present(p) && WfStopQuiet(s) && WfStopOwner(s) && Present(p))
+        Present(p) && WfStopQuiet(s) && WfStopOwner(s) && Present(p)) {
+        // Recovery is a stop operation. A later D0 entry must reconfigure.
+        if (p->msix.base) WfMxInvalidate(&p->msix, WfMxCold);
         done = iface.DeviceReset(iface.Context, FunctionLevelDeviceReset, 0, NULL) == STATUS_SUCCESS;
+    }
     iface.InterfaceDereference(iface.Context);
     return done && Present(p) && Empty(p) && Flush(p);
 }
@@ -410,6 +453,7 @@ static int AttachVerified(void *context)
         !ReadBar(p, WfPowerCsr, &gp) || (gp & 0x1d) ||
         !ReadBar(p, WfResetCsr, &reset) || (reset & 0x83u) ||
         !ReadBar(p, WfInterruptMask, &mask) || mask) return 0;
+    if (p->msix.base && !WfMxMasked(&p->msix)) return 0;
     return Present(p) && NT_SUCCESS(AttachEmpty(p)) && Present(p);
 }
 
@@ -456,23 +500,23 @@ NTSTATUS WfPhysicalOpen(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST transla
     WF_PHYSICAL *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), WF_PHYS_TAG);
     if (!p) return STATUS_INSUFFICIENT_RESOURCES;
     p->vectors = vectors;
-    p->mappedBytes = multi ? WfMsixSpan : WF_BAR_BYTES;
-    p->base = MmMapIoSpaceEx(address, p->mappedBytes, PAGE_READWRITE | PAGE_NOCACHE);
+    p->base = MmMapIoSpaceEx(address, WF_BAR_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
     if (!p->base) {
         ExFreePoolWithTag(p, WF_PHYS_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     p->device = device;
     p->removed = removed;
-    if (multi) {
-        p->msix.base = p->base;
-        p->msix.lost = removed;
+    if (multi && !WfMxMapWindow(&p->msix, &p->vectors, address, p->base, removed)) {
+        MmUnmapIoSpace(p->base, WF_BAR_BYTES);
+        ExFreePoolWithTag(p, WF_PHYS_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     WF_BOARD board = {
         {p, PowerReadBar, PowerWriteBar, ControlDelay},
         {p, StartReadBar, StartWriteBar, OrderMemory},
         bar, (WF_U64)address.QuadPart, length, ReadPci, Grant, Revoke, StopRx, RxStatus,
-        Empty, AttachVerified, Released, FunctionReset
+        Empty, AttachVerified, Released, FunctionReset, multi ? RouteAfterReset : NULL
     };
     p->board = board;
     WF_SHUTDOWN stop = {p, ShutdownRead, ShutdownWrite, ControlDelay};
@@ -496,7 +540,7 @@ NTSTATUS WfPhysicalPrepare(WF_PHYSICAL *p, WDFINTERRUPT interrupt,
             !WfVectorLayout(pci, sizeof(pci), &p->vectors)) return STATUS_DEVICE_CONFIGURATION_ERROR;
         NTSTATUS status = WfStartupAssign(interrupt, &p->vectors, &p->msix);
         if (!NT_SUCCESS(status)) return status;
-        if (!WfMxVerify(&p->msix)) return STATUS_NOT_SUPPORTED;
+        p->primary = interrupt;
     }
     p->attempted = TRUE;
     WF_ALLOCATOR a = {p, TakePage, ReturnPage, MAXULONG, PAGE_SIZE};
@@ -544,7 +588,8 @@ NTSTATUS WfPhysicalSleep(WF_PHYSICAL *p)
     p->remap = remap;
     RtlZeroMemory(&p->api, sizeof(p->api));
     p->attempted = FALSE;
-    p->msix.ready = p->msix.hw = p->msix.fh = 0;
+    p->primary = NULL;
+    WfMxInvalidate(&p->msix, WfMxCold);
     return STATUS_SUCCESS;
 }
 
@@ -554,7 +599,8 @@ NTSTATUS WfPhysicalClose(WF_PHYSICAL **owner)
     if (!owner || !*owner || !(*owner)->base) return STATUS_INVALID_PARAMETER;
     WF_PHYSICAL *p = *owner;
     NTSTATUS status = DropDomain(p);
-    MmUnmapIoSpace(p->base, p->mappedBytes);
+    WfMxUnmapWindow(&p->msix);
+    MmUnmapIoSpace(p->base, WF_BAR_BYTES);
     p->base = NULL;
     p->removed = NULL;
     p->device = NULL;
