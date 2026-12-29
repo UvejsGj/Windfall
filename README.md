@@ -5,6 +5,17 @@
 
 # Windfall
 
+[![Release status](https://img.shields.io/badge/release-unreleased-007ec6)](https://github.com/UvejsGj/Windfall/releases)
+[![GitHub release asset downloads](https://img.shields.io/badge/downloads-0-97ca00)](https://github.com/UvejsGj/Windfall/releases)
+[![CI not configured](https://img.shields.io/badge/CI-not%20configured-lightgrey?logo=github&logoColor=white)](https://github.com/UvejsGj/Windfall/actions)
+[![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)](docs/technical-guide.md#start-the-windows-app)
+[![MIT license](https://img.shields.io/github/license/UvejsGj/Windfall?color=007c65)](LICENSE)
+
+<!-- At the first GitHub release, switch the first two badge images to
+https://img.shields.io/github/v/release/UvejsGj/Windfall?include_prereleases&label=release
+https://img.shields.io/github/downloads/UvejsGj/Windfall/total?label=downloads&color=97ca00
+-->
+
 Windfall is an open-source app for sharing photos, videos and other files between your computer and iPhone. **You don't need to install anything on your iPhone.**
 
 ## Which version should I use?
