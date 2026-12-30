@@ -4,13 +4,16 @@
 param(
     [Parameter(Mandatory)][string] $Submission,
     [Parameter(Mandatory)][string] $Returned,
-    [string] $SdkVersion = '10.0.26100.0'
+    [string] $SdkVersion = '10.0.26100.0',
+    [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
 )
 $ErrorActionPreference = 'Stop'
-$signTool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$SdkVersion\x64\signtool.exe"
+$signTool = "$SdkRoot\bin\$SdkVersion\x64\signtool.exe"
 if ($SdkVersion -notmatch '^\d+\.\d+\.\d+\.\d+$' -or !(Test-Path -LiteralPath $signTool -PathType Leaf)) {
     throw 'Windows SDK SignTool is required.'
 }
+. "$PSScriptRoot/sdk-sign-tool.ps1"
+$signTool = Get-WindfallSignTool $signTool
 . "$PSScriptRoot/probe-review.ps1"
 $root = (Get-WindfallRegularItem $Submission $true).FullName
 $folder = (Get-WindfallRegularItem $Returned $true).FullName

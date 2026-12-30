@@ -152,6 +152,20 @@ with an iPhone and keep your normal Wi-Fi connection working.
 
 ## Check a PC without changing Wi-Fi
 
+To build just the checker, use PowerShell 7.2 or later with Visual Studio
+2022 C++ x64 tools and Windows SDK 10.0.26100.0. From the repository root
+choose a fresh directory and run
+
+```powershell
+./drivers/ax211/build.ps1 -CheckerOnly -Output ../inventory
+../inventory/WindfallAx211Check.exe --driver-info
+```
+
+This build needs no Windows Driver Kit. It produces an EXE and an object
+file and stops before running either tests or device inventory. See the
+[tool paths and offline checks](../../docs/ax211.md#building-only-the-inventory-checker)
+for a separate Windows installation.
+
 Run `WindfallAx211Check.exe` as a normal Windows user. It checks Windows
 device information and reports whether the matching card is connected.
 It doesn't scan nearby networks, display your network name, or change
@@ -166,6 +180,12 @@ card is disconnected, leave the Intel driver installed.
 Keep a [recovery plan](../../docs/ax211.md#recovery-plan-for-a-future-lab-session)
 and a verified copy of the Intel driver on a separate drive before any
 future hardware trial. The backup does not include your personal files.
+
+The backup tool recognizes the 10 files shipped with Intel 23.60.1.2 and
+the previous 17-file package layout seen with 24.90.0.3. Keep
+`recovery-layout.ps1` and `sdk-sign-tool.ps1` beside `save-recovery.ps1`.
+If the files differ,
+leave the installed driver in place and review the package before retrying.
 
 After a Windows update, use the [backup tool](../../docs/ax211.md#local-driver-backup)
 with `-VerifyOnly` to compare your saved ZIP with the installed Intel driver.

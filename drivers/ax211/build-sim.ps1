@@ -5,7 +5,9 @@
 param(
     [Parameter(Mandatory)][string]$RadioSource,
     [Parameter(Mandatory)][string]$Stage,
-    [string]$MappedWdkRoot
+    [string]$MappedWdkRoot,
+    [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
+    [string]$VisualStudioRoot
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The simulator uses Windows local named pipes.' }
@@ -64,7 +66,8 @@ if ($MappedWdkRoot) {
     # Never overwrite the portable simulator used by the ordinary suite.
     $target = Join-Path $target 'mapped-lab'
     $objects = Join-Path $root 'mapped-objects'
-    & "$PSScriptRoot/build.ps1" -WdkRoot $MappedWdkRoot -Output $objects -MappedHostOnly
+    $toolRoots = @{SdkRoot=$SdkRoot; VisualStudioRoot=$VisualStudioRoot}
+    & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $MappedWdkRoot -Output $objects -MappedHostOnly
 }
 $flags = @('--manifest-path', "$root/Cargo.toml", '--locked', '--offline', '--release',
     '--bin', 'windfall-sim', '--target-dir', $target)

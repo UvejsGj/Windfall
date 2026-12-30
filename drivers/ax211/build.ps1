@@ -1,6 +1,6 @@
 # Build only. No driver staging, device changes, signing or elevation.
 param(
-    [Parameter(Mandatory)][string] $WdkRoot,
+    [string] $WdkRoot,
     [string] $SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
     [string] $SdkVersion = '10.0.26100.0',
     [string] $Output = "$PSScriptRoot\bin",
@@ -16,10 +16,13 @@ param(
     [switch] $PrepareProbeSubmission,
     [string] $ProbeLinkRoot,
     [string] $FirmwareFixture,
-    [string] $PnvmFixture
+    [string] $PnvmFixture,
+    [string] $VisualStudioRoot,
+    [switch] $CheckerOnly
 )
 $ErrorActionPreference = 'Stop'
-$hostModes = [int]$ProbeCallbacksOnly.IsPresent + [int]$MappedHostOnly.IsPresent + [int]$IntelRadioOnly.IsPresent
+$hostModes = [int]$ProbeCallbacksOnly.IsPresent + [int]$MappedHostOnly.IsPresent + [int]$IntelRadioOnly.IsPresent +
+    [int]$CheckerOnly.IsPresent
 if ($hostModes -and ($hostModes -gt 1 -or
     $BuildReceiveDriver -or $BuildStartupLibrary -or
     $BuildControllerLibrary -or $BuildPhysicalLibrary -or $BuildLifecycleLibrary -or
@@ -27,9 +30,20 @@ if ($hostModes -and ($hostModes -gt 1 -or
     throw 'Choose one host test target without driver, library, package or fixture options.'
 }
 if ($PnvmFixture -and !$FirmwareFixture) { throw 'Provide the pinned firmware with its calibration fixture.' }
-$wdk = (Resolve-Path $WdkRoot).Path
-$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if ($CheckerOnly) {
+    if ($SanitizeHostTests) { throw 'Checker-only builds do not run tests.' }
+    if (Test-Path -LiteralPath $Output) { throw 'Choose a fresh checker output directory.' }
+} else {
+    if (!$WdkRoot) { throw 'Provide -WdkRoot or select -CheckerOnly.' }
+    $wdk = (Resolve-Path -LiteralPath $WdkRoot).Path
+}
+if ($VisualStudioRoot) {
+    $vs = (Get-Item -LiteralPath $VisualStudioRoot).FullName
+} else {
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+}
+$SdkRoot = (Get-Item -LiteralPath $SdkRoot).FullName
 if (!$vs) { throw 'Install Visual Studio C++ x64 build tools.' }
 $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
 $vc = "$vs\VC\Tools\MSVC\$version"
@@ -39,12 +53,25 @@ $km = "$wdk\Lib\$SdkVersion\km\x64"
 $wdf = "$wdk\Lib\wdf\kmdf\x64\1.33"
 $common = @('/nologo','/std:c17','/W4','/WX','/O2','/GS','/guard:cf','/external:W0',
     "/external:I$vc\include","/external:I$SdkRoot\Include\$SdkVersion\shared",
-    "/external:I$SdkRoot\Include\$SdkVersion\ucrt","/external:I$wdk\Include\$SdkVersion\shared")
+    "/external:I$SdkRoot\Include\$SdkVersion\ucrt")
+if (!$CheckerOnly) { $common += "/external:I$wdk\Include\$SdkVersion\shared" }
 $wdkHeaders = @('/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
     '/DNTDDI_VERSION=0x0A00000B','/DKMDF_VERSION_MAJOR=1','/DKMDF_VERSION_MINOR=33',
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
 $userPaths = @("/libpath:$vc\lib\x64", "/libpath:$SdkRoot\Lib\$SdkVersion\ucrt\x64",
     "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64")
+
+$user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
+$userLibs = $userPaths + @('cfgmgr32.lib', 'bcrypt.lib','advapi32.lib', 'iphlpapi.lib', 'ole32.lib')
+function Build-WindfallUserProgram([string]$Target, [string]$Name) {
+    & "$tools\cl.exe" @common @user "$PSScriptRoot\$Target.c" "/Fo$bin\$Target.obj" "/Fe$bin\$Name.exe" /link /WX /guard:cf /Brepro @userLibs
+    if ($LASTEXITCODE) { throw "$Name compilation failed." }
+}
+if ($CheckerOnly) {
+    Build-WindfallUserProgram 'check' 'WindfallAx211Check'
+    Write-Output 'Built the Windows inventory checker only. No device access or driver build.'
+    return
+}
 
 if ($IntelRadioOnly) {
     # Never launch the live diagnostic from a build. The offline fixture
@@ -288,13 +315,8 @@ try {
     [IO.Directory]::Delete($package, $false)
 }
 
-$user = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
-$userLibs = $userPaths + @('cfgmgr32.lib', 'bcrypt.lib','advapi32.lib', 'iphlpapi.lib', 'ole32.lib')
-foreach ($target in 'check','tests') {
-    $name = if ($target -eq 'check') { 'WindfallAx211Check' } else { 'WindfallAx211Tests' }
-    & "$tools\cl.exe" @common @user "$PSScriptRoot\$target.c" "/Fo$bin\$target.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userLibs
-    if ($LASTEXITCODE) { throw "$target compilation failed." }
-}
+Build-WindfallUserProgram 'check' 'WindfallAx211Check'
+Build-WindfallUserProgram 'tests' 'WindfallAx211Tests'
 $hostArgs = @()
 if ($FirmwareFixture) {
     $hostArgs = @('--cycle-file', (Get-Item -LiteralPath $FirmwareFixture).FullName)

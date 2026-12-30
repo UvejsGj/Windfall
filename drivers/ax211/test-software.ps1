@@ -10,7 +10,9 @@ param(
     [ValidateRange(1,50)][int]$Rounds = 10,
     [switch]$Stress,
     [switch]$MappedTransfers,
-    [switch]$Sustained
+    [switch]$Sustained,
+    [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
+    [string]$VisualStudioRoot
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -158,22 +160,24 @@ Push-Location -LiteralPath $repo
 try {
     $env:CARGO_TARGET_DIR = $target
     $env:CARGO_NET_OFFLINE = 'true'
+    $toolRoots = @{SdkRoot=$SdkRoot; VisualStudioRoot=$VisualStudioRoot}
     $base = "$run/baseline"
     $full = "$run/full"
     Invoke-SoftwareStep 'baseline' {
-        & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $base -BuildReceiveDriver
+        & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $wdk -Output $base -BuildReceiveDriver
     }
     Invoke-SoftwareStep 'intel-radio-policy' {
-        & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output "$run/intel" -IntelRadioOnly -SanitizeHostTests
+        & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $wdk -Output "$run/intel" -IntelRadioOnly -SanitizeHostTests
         $results.sha256.intelDiagnostic = (Get-FileHash -LiteralPath "$run/intel/WindfallIntelRadio.exe").Hash
     }
     Invoke-SoftwareStep 'libraries' {
-        & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $full -BuildReceiveDriver -BuildLifecycleLibrary -BuildControllerLibrary -SanitizeHostTests @fixtureArgs
+        & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $wdk -Output $full -BuildReceiveDriver -BuildLifecycleLibrary -BuildControllerLibrary -SanitizeHostTests @fixtureArgs
     }
     Invoke-SoftwareStep 'driver-boundaries' {
         $null = Assert-SoftwareLog 'intel-radio-policy' '^PASS: 64 PHY sizes, target changes, notification ordering and counter bounds\. No WLAN calls\.$' 2
         $results.counts.intelPhySizesPerRun = 64
         & "$PSScriptRoot/test-lab-state.ps1"
+        & "$PSScriptRoot/test-recovery-layout.ps1"
         $null = Assert-SoftwareLog 'baseline' '^PASS: Windows allocation samples, bounded memory descriptors and BAR checks\. No device access\.$'
         $null = Assert-SoftwareLog 'libraries' '^PASS: Windows allocation samples, bounded memory descriptors and BAR checks\. No device access\.$' 2
         $normal = Assert-SoftwareLog 'baseline' '^PASS: (\d+) host checks,'
@@ -340,7 +344,7 @@ try {
             & "$PSScriptRoot/test-mapped-log.ps1" -Output "$run/mapped-samples"
         }
         Invoke-SoftwareStep 'mapped-build' {
-            & "$PSScriptRoot/build-sim.ps1" -RadioSource $radio -Stage "$run/mapped-radio" -MappedWdkRoot $wdk
+            & "$PSScriptRoot/build-sim.ps1" @toolRoots -RadioSource $radio -Stage "$run/mapped-radio" -MappedWdkRoot $wdk
             Copy-Item -LiteralPath "$target/mapped-lab/release/windfall-sim.exe" -Destination $mappedSim
             $results.sha256.mapped = (Get-FileHash -LiteralPath $mappedSim).Hash
             if ($results.sha256.mapped -eq $results.sha256.simulator) { throw 'Missing Windows packet harness.' }

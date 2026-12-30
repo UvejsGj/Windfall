@@ -1,12 +1,15 @@
 # Negative cases only. This suite never signs a file or installs a driver.
-param([Parameter(Mandatory)][string] $Submission)
+param(
+    [Parameter(Mandatory)][string] $Submission,
+    [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
+)
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $Submission).FullName
 $stage = "$root\probe"
 $sample = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "Windfall-Probe-$([guid]::NewGuid())")).FullName
 function Assert-ProbeRejected([string] $message) {
     try {
-        & "$PSScriptRoot\verify-signed-probe.ps1" -Submission $root -Returned $sample
+        & "$PSScriptRoot\verify-signed-probe.ps1" -Submission $root -Returned $sample -SdkRoot $SdkRoot
     } catch {
         if ($_.Exception.Message -notlike "$message*") { throw }
         return

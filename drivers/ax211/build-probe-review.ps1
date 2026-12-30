@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory)][string]$WdkRoot,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][string]$ProbeLinkRoot,
-    [string]$OriginalSubmission
+    [string]$OriginalSubmission,
+    [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
+    [string]$VisualStudioRoot
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/probe-review.ps1"
@@ -32,7 +34,7 @@ function Get-ProbeSourceHashes {
     $hashes = [ordered]@{}
     foreach ($name in 'driver.c','session.h','probe.h','WindfallAx211.inx','build.ps1','prepare-probe.ps1',
             'probe-review.ps1','build-probe-review.ps1','verify-signed-probe.ps1','test-probe-submission.ps1',
-            'test-probe-review.ps1') {
+            'test-probe-review.ps1','sdk-sign-tool.ps1') {
         $inputFile = Get-WindfallRegularItem "$PSScriptRoot/$name"
         # Compare the same repository text on LF and CRLF checkouts.
         $source = [IO.File]::ReadAllText($inputFile.FullName).Replace([string][char]13 + [char]10, [string][char]10)
@@ -42,10 +44,11 @@ function Get-ProbeSourceHashes {
 }
 $inputs = Get-ProbeSourceHashes
 $builds = [ordered]@{}
+$toolRoots = @{SdkRoot=$SdkRoot; VisualStudioRoot=$VisualStudioRoot}
 foreach ($name in 'first','second') {
     $run = Join-Path $dest $name
     $instrument = $name -eq 'first'
-    & "$PSScriptRoot/build.ps1" -WdkRoot $wdk -Output $run -PrepareProbeSubmission -ProbeLinkRoot $neutral -SanitizeHostTests:$instrument *> "$dest/$name.log"
+    & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $wdk -Output $run -PrepareProbeSubmission -ProbeLinkRoot $neutral -SanitizeHostTests:$instrument *> "$dest/$name.log"
     $log = [IO.File]::ReadAllLines("$dest/$name.log")
     foreach ($pattern in '^PASS: identity probe callbacks, 64 power cycles, 128 simulated reads\. No driver loaded\.$',
             '^PASS: \d+ host checks, including 1000 simulated sleep/resume cycles\. No driver loaded\.$') {
@@ -58,7 +61,7 @@ foreach ($name in 'first','second') {
         throw 'Missing sanitized host test results.'
     }
     $builds[$name] = Read-WindfallProbeSubmission "$run/submission"
-    & "$PSScriptRoot/test-probe-submission.ps1" -Submission "$run/submission"
+    & "$PSScriptRoot/test-probe-submission.ps1" -Submission "$run/submission" -SdkRoot $SdkRoot
     Write-Output "PASS: identity-only candidate $name."
 }
 Compare-WindfallProbeBuilds $builds.first $builds.second

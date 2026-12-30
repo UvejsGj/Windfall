@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$RecoveryDirectory,
     [string]$Checker = "$PSScriptRoot/bin/WindfallAx211Check.exe",
     [string]$Submission,
-    [string]$Returned
+    [string]$Returned,
+    [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
@@ -40,10 +41,11 @@ function Read-WindfallBaseline {
 }
 
 $before = Read-WindfallBaseline
-$verified = @(& "$PSScriptRoot/save-recovery.ps1" -VerifyOnly -OutputDirectory $RecoveryDirectory -Checker $exe)
+$signTool = "$SdkRoot\bin\10.0.26100.0\x64\signtool.exe"
+$verified = @(& "$PSScriptRoot/save-recovery.ps1" -VerifyOnly -OutputDirectory $RecoveryDirectory -Checker $exe -SignTool $signTool)
 if (!($verified -match '^PASS: \d+ signed package files match the installed Intel ')) { throw 'Unverified Intel archive.' }
 if ($Returned) {
-    $null = & "$PSScriptRoot/verify-signed-probe.ps1" -Submission $Submission -Returned $Returned
+    $null = & "$PSScriptRoot/verify-signed-probe.ps1" -Submission $Submission -Returned $Returned -SdkRoot $SdkRoot
 }
 $after = Read-WindfallBaseline
 if (($before | ConvertTo-Json -Compress) -cne ($after | ConvertTo-Json -Compress)) {
