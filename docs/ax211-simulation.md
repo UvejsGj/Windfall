@@ -64,6 +64,36 @@ Use the same temporary space allowance for these.
   data and verifies both files by name and SHA-256. The current pair
   is removed before the next round starts.
 
+### Mixed file selections
+
+After building the simulator and test harness above, run the following
+with at least 1 GiB free in the temporary directory.
+
+```powershell
+dotnet $test --ax211 $sim --file-cases
+if ($LASTEXITCODE) { throw 'File selection checks failed' }
+```
+
+The test generates all 19 files in temporary storage. It sends three
+selections from .NET to Rust and back using the same simulated radios.
+
+| Files | Bytes per direction | Coverage |
+| ---: | ---: | --- |
+| 1 | 0 | An empty file on its own |
+| 10 | 13,192 | Spaces, accents, Chinese characters, emoji, sizes around 4 KiB and an empty companion |
+| 8 | 169,803,776 | Sizes around 64 KiB and 256 KiB, a 160 MiB random file and 1 MiB of zeros |
+
+The receiver checks the exact set of names in each return offer. For
+example, Rust returns the decomposed accent in `Cafe\u0301.bin` as
+`Café.bin` in Unicode NFC. The test also checks the length and SHA-256
+of each returned file and the byte total for the selection.
+
+Add `-FileCases` to the [offline suite](ax211.md#run-the-complete-offline-suite)
+to check the transfer summaries and queue renewals. Include `-MappedTransfers`
+and the pinned fixtures to exercise the Windows callbacks in memory too.
+The suite also tests the log reader with a complete example and nine
+invalid examples. These results cover software behavior only.
+
 ### Interrupted uploads
 
 The first two [interruption checks](../tests/Windfall.UsbCheck/InterruptedUpload.cs)

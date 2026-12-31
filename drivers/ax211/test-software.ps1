@@ -12,7 +12,8 @@ param(
     [switch]$MappedTransfers,
     [switch]$Sustained,
     [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
-    [string]$VisualStudioRoot
+    [string]$VisualStudioRoot,
+    [switch]$FileCases
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -48,6 +49,7 @@ $results = [ordered]@{
     fixtures = [bool]$FirmwareFixture
     stress = [bool]$Stress
     sustained = [bool]$Sustained
+    fileCases = [bool]$FileCases
     mapped = [ordered]@{}
     rounds = $Rounds
     startedUtc = [DateTime]::UtcNow.ToString('o')
@@ -104,9 +106,11 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             if ($Name -eq 'repeated') { $parameters.Rounds = $Expected }
             $measurements = @(& "$PSScriptRoot/read-transfer-log.ps1" -Log "$run/$Name.log" -Mode $mode @parameters)
             if ($measurements.Count -ne $Expected) { throw "Incomplete $Name run." }
-            # Conservative lower bound using only the random member and
-            # the maximum frame size. Both endpoints send each pair once.
-            $randomBytes = ($measurements | Measure-Object -Property pairBytes -Sum).Sum - (200001L * $Expected)
+            # Count only the large incompressible members for the lower bound.
+            # The file cases have one such member in the last selection.
+            $randomBytes = if ($mode -eq 'file-cases') { 160MB } else {
+                ($measurements | Measure-Object -Property pairBytes -Sum).Sum - (200001L * $Expected)
+            }
             $minimum = [int][Math]::Floor(($randomBytes - 1) / (2346L * 65536L))
             if ($Name -eq 'sustained' -and $minimum -lt 31) {
                 throw 'Sustained transfer must exhaust all queue IDs on both RAM endpoints.'
@@ -333,6 +337,12 @@ try {
     Invoke-SimulatedTransfers 'recovery' @('--recovery') 0
     Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds
     Invoke-SimulatedTransfers 'large' @('--large') 3
+    if ($FileCases) {
+        Invoke-SoftwareStep 'file-log' {
+            & "$PSScriptRoot/test-file-log.ps1" -Output "$run/file-samples"
+        }
+        Invoke-SimulatedTransfers 'file-cases' @('--file-cases') 3
+    }
     if ($Stress) {
         Invoke-SimulatedTransfers 'rejected-renewal' @('--reject-renewal') 0
         Invoke-SimulatedTransfers 'stress' @('--stress') 3
@@ -355,6 +365,7 @@ try {
             $env:WINDFALL_TEST_UCODE = $fixtureArgs.FirmwareFixture
             $env:WINDFALL_TEST_PNVM = $fixtureArgs.PnvmFixture
             Invoke-SimulatedTransfers 'large' @('--large') 3 -Mapped
+            if ($FileCases) { Invoke-SimulatedTransfers 'file-cases' @('--file-cases') 3 -Mapped }
             if ($Stress) {
                 Invoke-SimulatedTransfers 'rejected-renewal' @('--reject-renewal') 0 -Mapped
                 Invoke-SimulatedTransfers 'stress' @('--stress') 3 -Mapped

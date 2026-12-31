@@ -9,8 +9,46 @@ using Windfall.Protocol.Tls;
 // Both radios are in memory, there is no route to the host network or USB.
 internal static class Interop
 {
-    public static async Task RunAsync(string helper, int rounds, int[]? sizesMiB, CancellationToken ct)
+    private sealed record Sample(string Name, int Length, bool ZeroFill = false, string? ReturnedName = null)
     {
+        public string ExpectedName => ReturnedName ?? Name;
+    }
+
+    public static Task RunAsync(string helper, int rounds, int[]? sizesMiB, CancellationToken ct)
+    {
+        Sample[] Pair(int n) => [
+            new($"picture-{n}.bin", sizesMiB is null ? 3 * 1024 * 1024 + 19 : checked(sizesMiB[n - 1] * 1024 * 1024)),
+            new($"notes-{n}.txt", 200001, ZeroFill: true)
+        ];
+        return RunPlanAsync(helper, Enumerable.Range(1, rounds).Select(Pair).ToArray(), false, ct);
+    }
+
+    public static Task RunFileCasesAsync(string helper, CancellationToken ct)
+    {
+        // Rust returns NFC names. Spell out the expected composed accent so that
+        // the test does not depend on the host's Unicode normalization settings.
+        Sample[][] cases = [
+            [new("empty.txt", 0)],
+            [
+                new("one byte.bin", 1), new("旅行 01.bin", 7),
+                new("Cafe\u0301.bin", 128, ReturnedName: "Café.bin"),
+                new("📷.bin", 255), new("résumé.bin", 256), new("naïve.bin", 257),
+                new("before.bin", 4095), new("exact.bin", 4096), new("after.bin", 4097),
+                new("empty companion.txt", 0)
+            ],
+            [
+                new("small-1.bin", 65535), new("small-2.bin", 65536), new("small-3.bin", 65537),
+                new("block-1.bin", 262143), new("block-2.bin", 262144), new("block-3.bin", 262145),
+                // Force queue renewal in both directions while this selection is in flight.
+                new("large.bin", 160 * 1024 * 1024), new("zeros.bin", 1024 * 1024, ZeroFill: true)
+            ]
+        ];
+        return RunPlanAsync(helper, cases, true, ct);
+    }
+
+    private static async Task RunPlanAsync(string helper, Sample[][] plan, bool fileCases, CancellationToken ct)
+    {
+        int rounds = plan.Length;
         var folder = Directory.CreateTempSubdirectory("windfall-independent-");
         try
         {
@@ -27,9 +65,9 @@ internal static class Interop
             bool ExpectedOffer(AirDropAskRequest ask)
             {
                 int n = Interlocked.Increment(ref requests);
-                return n <= rounds && ask.Files.Count == 2
-                    && ask.Files.Any(f => f.FileName == $"picture-{n}.bin")
-                    && ask.Files.Any(f => f.FileName == $"notes-{n}.txt");
+                if (n > rounds || ask.Files.Count != plan[n - 1].Length) return false;
+                var expected = plan[n - 1].Select(f => f.ExpectedName).ToHashSet(StringComparer.Ordinal);
+                return ask.Files.All(f => !f.IsDirectory && expected.Remove(f.FileName)) && expected.Count == 0;
             }
             var receiver = new AirDropReceiver(new AirDropReceiverOptions
             {
@@ -99,35 +137,32 @@ internal static class Interop
 
             async Task RoundTripAsync(int n, AirDropPeer peer)
             {
-                int bytes = sizesMiB is not null ? checked(sizesMiB[n - 1] * 1024 * 1024)
-                    : 3 * 1024 * 1024 + 19;
-                Console.WriteLine($"Generating {bytes:N0} random bytes and a companion file.");
-                var sizes = new Dictionary<string, int>
-                {
-                    [$"picture-{n}.bin"] = bytes,
-                    [$"notes-{n}.txt"] = 200001,
-                };
-                var source = new Dictionary<string, byte[]>();
+                Sample[] selection = plan[n - 1];
+                if (fileCases)
+                    Console.WriteLine($"Generating selection {n}.");
+                else
+                    Console.WriteLine($"Generating {selection[0].Length:N0} random bytes and a companion file.");
+                var source = new Dictionary<string, (int Length, byte[] Digest)>(StringComparer.Ordinal);
                 var outgoing = new List<AirDropOutgoingFile>();
                 var buffer = new byte[256 * 1024];
-                foreach (var (name, size) in sizes)
+                foreach (var sample in selection)
                 {
-                    string path = Path.Combine(folder.FullName, name);
+                    string path = Path.Combine(folder.FullName, sample.Name);
                     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     await using (var file = File.Create(path))
                     {
-                        if (name.EndsWith(".txt", StringComparison.Ordinal)) Array.Clear(buffer);
-                        for (int left = size; left > 0;)
+                        if (sample.ZeroFill) Array.Clear(buffer);
+                        for (int left = sample.Length; left > 0;)
                         {
                             int count = Math.Min(left, buffer.Length);
-                            if (name.EndsWith(".bin", StringComparison.Ordinal))
+                            if (!sample.ZeroFill)
                                 RandomNumberGenerator.Fill(buffer.AsSpan(0, count));
                             hash.AppendData(buffer, 0, count);
                             await file.WriteAsync(buffer.AsMemory(0, count), ct);
                             left -= count;
                         }
                     }
-                    source.Add(name, hash.GetHashAndReset());
+                    source.Add(sample.ExpectedName, (sample.Length, hash.GetHashAndReset()));
                     outgoing.Add(AirDropOutgoingFile.FromPath(path));
                 }
                 long preparing = Stopwatch.GetTimestamp();
@@ -153,11 +188,16 @@ internal static class Interop
                 {
                     await using var returned = File.OpenRead(path);
                     if (!source.Remove(Path.GetFileName(path), out var data)
-                        || !data.SequenceEqual(await SHA256.HashDataAsync(returned, ct))) throw new IOException("Round trip mismatch.");
+                        || returned.Length != data.Length
+                        || !data.Digest.SequenceEqual(await SHA256.HashDataAsync(returned, ct))) throw new IOException("Round trip mismatch.");
                 }
-                if (source.Count != 0 || received.TotalBytes != prepared.FileBytes)
+                if (source.Count != 0 || received.TotalBytes != prepared.FileBytes
+                    || received.TotalBytes != selection.Sum(f => (long)f.Length))
                     throw new IOException("Returned selection is incomplete.");
-                Console.WriteLine($"PASS: Rust and .NET transferred {received.TotalBytes} bytes across two files in both directions. SHA-256 matched.");
+                if (fileCases)
+                    Console.WriteLine($"PASS: selection {n}, files={selection.Length}, bytes={received.TotalBytes}. Names, lengths and SHA-256 matched.");
+                else
+                    Console.WriteLine($"PASS: Rust and .NET transferred {received.TotalBytes} bytes across two files in both directions. SHA-256 matched.");
                 foreach (var path in received.Files) File.Delete(path);
                 foreach (var file in outgoing) File.Delete(file.LocalPath);
             }

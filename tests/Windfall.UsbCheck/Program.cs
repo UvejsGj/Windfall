@@ -8,6 +8,18 @@ using Windfall.Protocol.Tls;
 if (args is ["--simulate"]) return await RecoveryCheck.RunChildAsync();
 bool ax211 = args is ["--ax211", ..];
 if (ax211) args = args[1..];
+if (ax211 && args is [var simulator, "--file-cases"])
+{
+    if (new DriveInfo(Path.GetTempPath()).AvailableFreeSpace < 1024L * 1024 * 1024)
+    {
+        Console.Error.WriteLine("The file selection test needs 1 GiB of free temporary space.");
+        return 2;
+    }
+    using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+    await LoopbackAsync(simulator, "Simulated-AX211", false, timeout.Token);
+    await Interop.RunFileCasesAsync(simulator, timeout.Token);
+    return 0;
+}
 if (ax211 && args is [var helper, "--revoke" or "--lose-reply" or "--lose-confirmation" or "--recovery" or "--reject-renewal"])
 {
     int seconds = args[1] switch { "--recovery" => 120, "--reject-renewal" => 300, _ => 60 };
@@ -31,7 +43,7 @@ else if (args.Length != 1 && (args.Length != 3 || args[1] != "--rounds"
 {
     Console.Error.WriteLine("Usage: Windfall.UsbCheck [--ax211] <helper.exe> [--rounds 1..50 | --large | --stress]");
     Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --revoke | --lose-reply | --lose-confirmation | --recovery | --reject-renewal");
-    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --sustained");
+    Console.Error.WriteLine("       Windfall.UsbCheck --ax211 <helper.exe> --sustained | --file-cases");
     return 2;
 }
 if (sizesMiB is not null)
