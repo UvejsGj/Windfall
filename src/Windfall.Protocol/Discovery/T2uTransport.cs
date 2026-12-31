@@ -138,6 +138,13 @@ public sealed class T2uTransport : IAirDropTransport
     internal Task RejectSimulatedRenewalAsync(CancellationToken ct)
         => InjectAsync("reject-renewal", ct);
 
+    internal void WatchSimulatedSendLimit()
+    {
+        if (_simulationControl is null || _pump is null || RadioStopped)
+            throw new InvalidOperationException("Expected a running loopback simulator.");
+        _simulationControl.WatchSendLimit();
+    }
+
     private async Task InjectAsync(string op, CancellationToken ct)
     {
         if (_simulationControl is null || _pump is null || RadioStopped)

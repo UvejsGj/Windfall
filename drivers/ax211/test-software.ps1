@@ -13,13 +13,15 @@ param(
     [switch]$Sustained,
     [string]$SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10",
     [string]$VisualStudioRoot,
-    [switch]$FileCases
+    [switch]$FileCases,
+    [switch]$MappedLimit
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
 if ([bool]$FirmwareFixture -ne [bool]$PnvmFixture) { throw 'Provide both fixtures or neither.' }
 if ($MappedTransfers -and !$FirmwareFixture) { throw 'The mapped transfer test needs both pinned fixtures.' }
+if ($MappedLimit -and !$MappedTransfers) { throw 'Use -MappedLimit with -MappedTransfers.' }
 $repo = (Get-Item -LiteralPath "$PSScriptRoot/../..").FullName
 $wdk = (Get-Item -LiteralPath $WdkRoot).FullName
 $radio = (Get-Item -LiteralPath $RadioSource).FullName
@@ -50,6 +52,7 @@ $results = [ordered]@{
     stress = [bool]$Stress
     sustained = [bool]$Sustained
     fileCases = [bool]$FileCases
+    mappedLimit = [bool]$MappedLimit
     mapped = [ordered]@{}
     rounds = $Rounds
     startedUtc = [DateTime]::UtcNow.ToString('o')
@@ -103,7 +106,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
     Invoke-SoftwareStep "$Name-evidence" {
         if ($Expected) {
             $parameters = @{}
-            if ($Name -eq 'repeated') { $parameters.Rounds = $Expected }
+            if ($mode -eq 'repeated') { $parameters.Rounds = $Expected }
             $measurements = @(& "$PSScriptRoot/read-transfer-log.ps1" -Log "$run/$Name.log" -Mode $mode @parameters)
             if ($measurements.Count -ne $Expected) { throw "Incomplete $Name run." }
             # Count only the large incompressible members for the lower bound.
@@ -118,7 +121,7 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             $results.renewals[$Name] = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum $minimum -Rejected:$false
             if ($Mapped) {
                 $frames = [long][Math]::Ceiling($randomBytes / 2346.0)
-                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -RequireVectors -RequireRouting
+                $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -RequireVectors -RequireRouting @parameters
                 if ($trace.retired -ne $results.renewals[$Name].local) {
                     throw 'Local simulator and Windows callback renewal counts disagree.'
                 }
@@ -126,6 +129,15 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
             }
             $results.transfers[$Name] = $measurements
             $results.counts[$Name] = $Expected
+        } elseif ($mode -eq 'limit') {
+            # Check the original link and the retry independently. The fresh
+            # upload must carry a full 384 MiB random member both ways.
+            $frames = [long][Math]::Ceiling(384MB / 2346.0)
+            $trace = & "$PSScriptRoot/read-mapped-log.ps1" -Log "$run/$Name.log" -MinimumFrames $frames -RequireVectors -RequireRouting -Exhausted
+            $changes = & "$PSScriptRoot/read-renewal-log.ps1" -Log "$run/$Name.log" -Minimum 2 -Exhausted
+            if ($trace.retired -ne $changes.local) { throw 'Inconsistent queue counts after exhaustion.' }
+            $results.renewals[$Name] = $changes
+            $results.mapped[$mode] = $trace
         } elseif ($mode -eq 'rejected-renewal') {
             $null = Assert-SoftwareLog $Name '^PASS: Queue renewal rejected during upload\. Clean inbox, no rediscovery and no replay\.$'
             $null = Assert-SoftwareLog $Name '^PASS: Fresh discovery and consent\. Both original names and hashes matched\.$'
@@ -138,23 +150,10 @@ function Invoke-SimulatedTransfers([string]$Name, [string[]]$Flags, [int]$Expect
                 }
                 $results.mapped[$mode] = $trace
             }
-        } elseif ($Name -eq 'recovery') {
-            $faults = 'Missing','BeforeReady','Exit','Cancel','Close','Connect','Timeout'
-            foreach ($fault in $faults) {
-                $null = Assert-SoftwareLog $Name "^PASS: Replacement $fault\. No stale link, helper or replay\.$"
-            }
-            $results.counts.recovery = $faults.Count
-        } elseif ($Name -eq 'confirmation-loss') {
-            $null = Assert-SoftwareLog $Name '^PASS: Final confirmation lost after commit\. Sender unconfirmed, automatic rediscovery and no replay\.$'
-            $null = Assert-SoftwareLog $Name '^PASS: New offer declined\. Exactly one copy of each committed file, both hashes matched\.$'
         } else {
-            if ($Name -eq 'reply-loss') {
-                $null = Assert-SoftwareLog $Name '^PASS: TX reply expired during upload\. Clean inbox, automatic rediscovery and no replay\.$'
-                $null = Assert-SoftwareLog $Name '^PASS: New offer declined on the recovered link\. No files retained\.$'
-            } else {
-                $null = Assert-SoftwareLog $Name '^PASS: Confirmed channel withdrawal during upload\. No files retained\.$'
-            }
-            $null = Assert-SoftwareLog $Name '^PASS: Fresh discovery and consent\. Both original names and hashes matched\.$'
+            $trace = & "$PSScriptRoot/read-interruption-log.ps1" -Log "$run/$Name.log" -Mode $mode -Mapped:$Mapped
+            if ($mode -eq 'recovery') { $results.counts[$Name] = $trace.summaries }
+            if ($Mapped) { $results.mapped[$mode] = $trace }
         }
     }
 }
@@ -169,6 +168,9 @@ try {
     $full = "$run/full"
     Invoke-SoftwareStep 'baseline' {
         & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $wdk -Output $base -BuildReceiveDriver
+    }
+    Invoke-SoftwareStep 'saved-probe' {
+        & "$PSScriptRoot/test-saved-probe.ps1" -Checker "$base/WindfallAx211Check.exe" -Output "$run/probe-samples"
     }
     Invoke-SoftwareStep 'intel-radio-policy' {
         & "$PSScriptRoot/build.ps1" @toolRoots -WdkRoot $wdk -Output "$run/intel" -IntelRadioOnly -SanitizeHostTests
@@ -331,12 +333,18 @@ try {
         if ($LASTEXITCODE) { throw "Build returned $LASTEXITCODE." }
         $results.sha256.harness = (Get-FileHash -LiteralPath $test).Hash
     }
-    Invoke-SimulatedTransfers 'withdrawal' @('--revoke') 0
-    Invoke-SimulatedTransfers 'reply-loss' @('--lose-reply') 0
-    Invoke-SimulatedTransfers 'confirmation-loss' @('--lose-confirmation') 0
-    Invoke-SimulatedTransfers 'recovery' @('--recovery') 0
-    Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds
-    Invoke-SimulatedTransfers 'large' @('--large') 3
+    Invoke-SoftwareStep 'interruption-log' {
+        & "$PSScriptRoot/test-interruption-log.ps1" -Output "$run/interruption-samples"
+    }
+    function Invoke-StandardTransfers([switch]$Mapped) {
+        Invoke-SimulatedTransfers 'withdrawal' @('--revoke') 0 -Mapped:$Mapped
+        Invoke-SimulatedTransfers 'reply-loss' @('--lose-reply') 0 -Mapped:$Mapped
+        Invoke-SimulatedTransfers 'confirmation-loss' @('--lose-confirmation') 0 -Mapped:$Mapped
+        Invoke-SimulatedTransfers 'recovery' @('--recovery') 0 -Mapped:$Mapped
+        Invoke-SimulatedTransfers 'repeated' @('--rounds',[string]$Rounds) $Rounds -Mapped:$Mapped
+        Invoke-SimulatedTransfers 'large' @('--large') 3 -Mapped:$Mapped
+    }
+    Invoke-StandardTransfers
     if ($FileCases) {
         Invoke-SoftwareStep 'file-log' {
             & "$PSScriptRoot/test-file-log.ps1" -Output "$run/file-samples"
@@ -352,6 +360,7 @@ try {
         $mappedSim = "$run/windfall-mapped.exe"
         Invoke-SoftwareStep 'mapped-log' {
             & "$PSScriptRoot/test-mapped-log.ps1" -Output "$run/mapped-samples"
+            & "$PSScriptRoot/test-mapped-limit-log.ps1" -Output "$run/limit-samples"
         }
         Invoke-SoftwareStep 'mapped-build' {
             & "$PSScriptRoot/build-sim.ps1" @toolRoots -RadioSource $radio -Stage "$run/mapped-radio" -MappedWdkRoot $wdk
@@ -364,8 +373,9 @@ try {
         try {
             $env:WINDFALL_TEST_UCODE = $fixtureArgs.FirmwareFixture
             $env:WINDFALL_TEST_PNVM = $fixtureArgs.PnvmFixture
-            Invoke-SimulatedTransfers 'large' @('--large') 3 -Mapped
+            Invoke-StandardTransfers -Mapped
             if ($FileCases) { Invoke-SimulatedTransfers 'file-cases' @('--file-cases') 3 -Mapped }
+            if ($MappedLimit) { Invoke-SimulatedTransfers 'limit' @('--mapped-limit') 0 -Mapped }
             if ($Stress) {
                 Invoke-SimulatedTransfers 'rejected-renewal' @('--reject-renewal') 0 -Mapped
                 Invoke-SimulatedTransfers 'stress' @('--stress') 3 -Mapped

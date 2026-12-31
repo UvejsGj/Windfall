@@ -260,8 +260,13 @@ unsigned WfSimCheckRenewTx(WF_LIFE *l, WF_PACKET_ID epoch, const unsigned char *
         return WfPacketClosed;
     WF_PACKET_KIND kind = WfLifeInspectTx(l, frame, length, channel);
 #ifdef WF_MAPPED_LAB
-    if (((WF_SIM_PORT *)l)->mapped && (kind == WfPacketData || kind == WfPacketAction))
-        WfLabRequest(l->nextTx, frame, length);
+    if (((WF_SIM_PORT *)l)->mapped && (kind == WfPacketData || kind == WfPacketAction) &&
+        !WfLabRequest(l->nextTx, frame, length)) {
+        // Simulator-only result outside WF_PACKET_KIND. No command was
+        // submitted and the original queue must not be used again.
+        WfLifeDrain(l);
+        return 0x100u; // MAPPED_EXHAUSTED in scheduler.rs
+    }
 #endif
     return (unsigned)kind;
 }

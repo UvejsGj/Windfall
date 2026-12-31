@@ -8,7 +8,7 @@ internal sealed class Ax211SimulationControl
     private enum Phase
     {
         Idle, AwaitWithdrawal, AwaitLoss, AwaitRejection,
-        LossArmed, RejectionArmed, Withdrawn, Expired, Rejected, Invalid
+        LossArmed, RejectionArmed, WatchingLimit, Withdrawn, Expired, Rejected, Invalid
     }
 
     private readonly object _gate = new();
@@ -22,6 +22,19 @@ internal sealed class Ax211SimulationControl
     // The test still requires a positive rejection to claim a verified fault.
     internal bool Retired => _phase is Phase.AwaitWithdrawal or Phase.Withdrawn or Phase.AwaitRejection
         or Phase.RejectionArmed or Phase.Rejected or Phase.Invalid;
+
+    // Passive opt-in for the bounded Windows simulator. No command or
+    // acknowledgement is sent. The harness verifies the actual ticket
+    // and all queue changes separately from this terminal notification.
+    internal void WatchSendLimit()
+    {
+        lock (_gate)
+        {
+            if (_phase != Phase.Idle)
+                throw new InvalidOperationException("Expected a fresh simulated session.");
+            _phase = Phase.WatchingLimit;
+        }
+    }
 
     internal Task Request(string operation)
     {
@@ -53,7 +66,7 @@ internal sealed class Ax211SimulationControl
                 (Phase.AwaitWithdrawal, "channel-revoked") => Phase.Withdrawn,
                 (Phase.AwaitLoss, "reply-loss-armed") => Phase.LossArmed,
                 (Phase.AwaitRejection, "renewal-fault-armed") => Phase.RejectionArmed,
-                (Phase.RejectionArmed, "renewal-failed") => Phase.Rejected,
+                (Phase.RejectionArmed or Phase.WatchingLimit, "renewal-failed") => Phase.Rejected,
                 (Phase.Idle or Phase.LossArmed, "reply-expired") => Phase.Expired,
                 _ => Phase.Invalid
             };

@@ -120,15 +120,27 @@ int WfLabOpen(const unsigned char local[6], const unsigned char remote[6],
     return 1;
 }
 
-void WfLabRequest(unsigned long long ticket, const unsigned char *mac, size_t length)
+int WfLabRequest(unsigned long long ticket, const unsigned char *mac, size_t length)
 {
     CHECK(labActive && !labRejected && length >= 24 && length <= WF_MPDU_MAX && !rig.renewQueued);
     CHECK(ticket && !(ticket % 65536) && ticket == endpoint.published && ticket == endpoint.consumed);
     WF_PACKET_ID issued;
     WF_TX_PLAN plan;
-    CHECK(rig.packets->tx(rig.device, endpoint.epoch, mac, length, 6, &issued, &plan) == WfPacketFull);
+    WF_PACKET_KIND kind = rig.packets->tx(rig.device, endpoint.epoch, mac, length, 6, &issued, &plan);
     CHECK(issued == ~0ULL && !fileTx.length && !WfDword(plan.bytes));
+    // The portable endpoint has generation tags. The Windows callbacks
+    // deliberately retire each ID for the lifetime of this packet session.
+    if (ticket == 31ULL * 65536) {
+        WF_OWNER *o = WfOwner(rig.device);
+        CHECK(kind == WfPacketClosed && !rig.renewQueued && o->receiving);
+        CHECK(endpoint.submitted == 61 && endpoint.stopped == 30 && endpoint.published == ticket);
+        CHECK(endpoint.notifications == ticket && o->scheduler.confirmed == ticket);
+        LabReport("exhausted");
+        return 0;
+    }
+    CHECK(kind == WfPacketFull);
     CHECK(ticket == endpoint.published && rig.renewQueued);
+    return 1;
 }
 
 int WfLabAllocate(unsigned long long ticket, unsigned index, const unsigned char *response, size_t bytes)

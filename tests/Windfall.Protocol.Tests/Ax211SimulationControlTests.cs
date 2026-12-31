@@ -5,6 +5,37 @@ namespace Windfall.Protocol.Tests;
 public sealed class Ax211SimulationControlTests
 {
     [Fact]
+    public void Watching_the_send_limit_never_injects_a_rejection_or_allows_a_restart()
+    {
+        var control = new Ax211SimulationControl();
+        control.WatchSendLimit();
+        Assert.False(control.Retired);
+        Assert.False(control.RenewalFailed);
+        Assert.False(control.Handle("mdns"));
+        Assert.Throws<InvalidOperationException>(() => control.WatchSendLimit());
+        Assert.Throws<InvalidOperationException>(() => { _ = control.Request("reject-renewal"); });
+        Assert.Throws<IOException>(() => control.Handle("renewal-failed"));
+        Assert.True(control.Retired);
+        Assert.True(control.RenewalFailed);
+        Assert.False(control.ReplyExpired);
+    }
+
+    [Theory]
+    [InlineData("reply-expired")]
+    [InlineData("reply-loss-armed")]
+    [InlineData("renewal-fault-armed")]
+    [InlineData("channel-revoked")]
+    public void Watching_the_limit_rejects_unrelated_control_events(string kind)
+    {
+        var control = new Ax211SimulationControl();
+        control.WatchSendLimit();
+        Assert.Throws<IOException>(() => control.Handle(kind));
+        Assert.True(control.Retired);
+        Assert.False(control.RenewalFailed);
+        Assert.False(control.ReplyExpired);
+    }
+
+    [Fact]
     public void Rejection_requires_both_events_and_retires_even_if_the_pipe_breaks()
     {
         var control = new Ax211SimulationControl();

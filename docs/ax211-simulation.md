@@ -94,6 +94,31 @@ and the pinned fixtures to exercise the Windows callbacks in memory too.
 The suite also tests the log reader with a complete example and nine
 invalid examples. These results cover software behavior only.
 
+### Reaching the Windows send limit
+
+The portable simulator can distinguish old replies using a generation
+number. The Windows callback endpoint retires each of its 31 send
+queue IDs for the entire packet session. Each ID allows 65,536
+submissions. The next send after 2,031,616 confirmed submissions must
+stop without issuing a packet, reusing an ID or starting a new queue.
+
+Add `-MappedLimit` and `-MappedTransfers` to the
+[complete offline suite](ax211.md#run-the-complete-offline-suite)
+with both pinned fixtures. This opt-in test sends a 65,537-byte file
+and a 384 MiB random file repeatedly over one link. It checks both
+files after each completed offer, removes the copies and changes
+the first file for the next offer. It never advances a counter or
+injects a failed allocation to reach the limit.
+
+When the endpoint stops during an upload, the test requires an empty
+inbox and no automatic rediscovery or replay. It starts a separate
+session, declines the first offer and checks for an empty inbox again.
+After fresh consent it checks both original files by name, size and
+SHA-256. The log readers check the 30 queue changes, 61 scheduler
+commands, final ticket, interrupt acknowledgements, cleanup and fresh
+queue sequence. These counts describe a simulated session. They do
+not predict a physical card's file size limit.
+
 ### Interrupted uploads
 
 The first two [interruption checks](../tests/Windfall.UsbCheck/InterruptedUpload.cs)

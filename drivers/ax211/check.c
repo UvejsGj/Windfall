@@ -38,6 +38,39 @@ static DWORD ReadReply(const WCHAR *path, BYTE *out, DWORD capacity)
     return ok ? read : 0;
 }
 
+// A first identity-only trial cannot supply a firmware ALIVE or SKU.
+// Accept only saved v2 reports. Never enumerate devices in this path.
+static int InspectProbe(const WCHAR *first, const WCHAR *second)
+{
+    const WCHAR *paths[] = {first, second};
+    WF_REPORT reports[2] = {0};
+    WF_IMAGE target = {0};
+    target.mac = WF_MAC_TYPE;
+    target.rf = WF_RF_TYPE;
+    puts("Saved probe data only. Origin and hardware operation are unverified.");
+    for (unsigned i = 0; i < (second ? 2u : 1u); ++i) {
+        DWORD bytes = ReadReply(paths[i], (BYTE *)&reports[i], sizeof(reports[i]));
+        if (!WfValidReply(&reports[i], bytes)) {
+            puts("Missing or malformed inactive v2 probe report.");
+            return 5;
+        }
+        if (!WfTypeMatch(&reports[i], &target)) {
+            puts("Stop. Chip types differ from the identity target.");
+            return 6;
+        }
+    }
+    // Do not discard stepping bits just because both type masks match.
+    if (second && (reports[0].hardwareRevision != reports[1].hardwareRevision ||
+                   reports[0].rfId != reports[1].rfId)) {
+        puts("Stop. Saved chip revision fields differ.");
+        return 6;
+    }
+    if (second) puts("Both saved reports agree on the full revision fields.");
+    printf("Probe v2. MAC type %03X, RF type %03X. Radio inactive in report. SKU unknown.\n",
+           target.mac, target.rf);
+    return 0;
+}
+
 static int TraceCount(const WCHAR *s, unsigned *value)
 {
     if (!*s || (*s == L'0' && s[1])) return 0;
@@ -323,6 +356,8 @@ static int CheckPresent(BOOL query, BOOL package, BOOL receive, BOOL resources)
 
 int wmain(int argc, wchar_t **argv)
 {
+    if ((argc == 3 || argc == 4) && !wcscmp(argv[1], L"--inspect-probe"))
+        return InspectProbe(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 4 + WfSavedCount && !wcscmp(argv[1], L"--inspect-retirement"))
         return InspectRetirement(argv + 2);
     if (argc == 4 && !wcscmp(argv[1], L"--inspect-channel"))
@@ -340,6 +375,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc != 1 && !package && !query && !receive && !resources) {
         puts("Usage: WindfallAx211Check [--driver-info | --check-resources | --query-driver | --query-rx]");
         puts("       WindfallAx211Check --inspect-pair <ucode file> <pnvm file>");
+        puts("       WindfallAx211Check --inspect-probe <v2 report> [second v2 report]");
         puts("       WindfallAx211Check --inspect-identity <ucode file> <pnvm file> <report> <ALIVE>");
         puts("       WindfallAx211Check --inspect-calibration <ucode file> <pnvm file> <report> <ALIVE> <completion>");
         puts("       WindfallAx211Check --inspect-channel <NVM v4 body> <MCC v6 body>");

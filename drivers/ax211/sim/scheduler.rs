@@ -10,6 +10,8 @@ const SPAN: u64 = 1 << 16;
 const ISSUE: u32 = 2;
 const DONE: u32 = 3;
 const FAILED: u32 = 4;
+// WfSimCheckRenewTx only. The Windows endpoint cannot reuse its first ID.
+const MAPPED_EXHAUSTED: u32 = 0x100;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -171,6 +173,15 @@ impl Scheduler {
             };
             match kind {
                 2 | 3 => self.renew(state, now)?,
+                MAPPED_EXHAUSTED => {
+                    // Report a terminal scheduler failure only after an
+                    // independently confirmed full lap and closed session.
+                    // SAFETY: the caller still holds the link lock.
+                    self.rejected = ticket == SPAN * 31
+                        && self.endpoint == 0
+                        && unsafe { WfSimPoll(state.as_ptr(), self.epoch, now) } == 0;
+                    return Err(PhyError::NotReady);
+                }
                 4 => return Err(PhyError::NotReady),
                 _ => return Err(PhyError::InvalidFrame(frame.len())),
             }

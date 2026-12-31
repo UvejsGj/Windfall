@@ -9,7 +9,7 @@ using Windfall.Protocol.Tls;
 // code over two isolated radios. Only the simulator accepts these faults.
 internal static class InterruptedUpload
 {
-    private enum Step { Withdraw, RejectRenewal, LoseReply, LoseConfirmation, Decline, Deliver }
+    private enum Step { Withdraw, RejectRenewal, SendToLimit, LoseReply, LoseConfirmation, Decline, Deliver }
     private const AirDropReceiverFlags Flags =
         AirDropReceiverFlags.SupportsDvZip | AirDropReceiverFlags.SupportsMixedTypes;
 
@@ -24,10 +24,11 @@ internal static class InterruptedUpload
                 .ToArray();
             await File.WriteAllBytesAsync(files[0].LocalPath, RandomNumberGenerator.GetBytes(65537), ct);
             bool rejectRenewal = mode == "--reject-renewal";
+            bool sendToLimit = mode == "--mapped-limit";
             // Cross the real sequence boundary with synthetic payloads.
             // Never move a live queue pointer just to trigger the fault.
-            int sizeMiB = rejectRenewal ? 160 : 4;
-            if (rejectRenewal && new DriveInfo(folder.FullName).AvailableFreeSpace < 6L * sizeMiB * 1024 * 1024)
+            int sizeMiB = sendToLimit ? 384 : rejectRenewal ? 160 : 4;
+            if ((rejectRenewal || sendToLimit) && new DriveInfo(folder.FullName).AvailableFreeSpace < 6L * sizeMiB * 1024 * 1024)
                 throw new IOException("Insufficient temporary space for the queue renewal check.");
             await using (var content = File.Create(files[1].LocalPath))
             {
@@ -61,16 +62,31 @@ internal static class InterruptedUpload
             }
             await using var session = new Ax211Simulation(helper, ad);
             int attempts = 0;
+            int completed = 0;
             bool verifiedInterruption = false;
             string? original = null;
             Task<Ax211Simulation.Outcome> OfferAsync(Ax211Simulation owner, Step step) =>
                 owner.RunAsync((radio, peer, token) =>
                 {
                     attempts++;
+                    if (step == Step.SendToLimit && attempts == 1) radio.WatchSimulatedSendLimit();
                     original ??= radio.InstanceId;
                     return TransferAsync(radio, peer, files, inbox, step, () => verifiedInterruption = true, token);
                 }, ct);
 
+            async Task CheckFilesAsync()
+            {
+                if (inbox.EnumerateFileSystemInfos().Count() != files.Length)
+                    throw new IOException("Unexpected delivery count.");
+                foreach (var file in files)
+                {
+                    await using var src = File.OpenRead(file.LocalPath);
+                    await using var dst = File.OpenRead(Path.Combine(inbox.FullName, file.FileName));
+                    if (src.Length != dst.Length ||
+                        !(await SHA256.HashDataAsync(src, ct)).SequenceEqual(await SHA256.HashDataAsync(dst, ct)))
+                        throw new IOException("Delivery changed bytes.");
+                }
+            }
             bool afterCommit = mode == "--lose-confirmation";
             if (mode == "--lose-reply" || afterCommit)
             {
@@ -94,7 +110,22 @@ internal static class InterruptedUpload
                 await using var revoked = new Ax211Simulation(helper, ad);
                 try
                 {
-                    await OfferAsync(revoked, rejectRenewal ? Step.RejectRenewal : Step.Withdraw);
+                    if (sendToLimit)
+                    {
+                        // Twelve 384 MiB uploads exceed even the maximum payload
+                        // of 31 * 65536 frames. Reach the limit with actual sends.
+                        while (completed < 12)
+                        {
+                            if (await OfferAsync(revoked, Step.SendToLimit) != Ax211Simulation.Outcome.Completed ||
+                                attempts != completed + 1 || original is null || revoked.InstanceId != original)
+                                throw new IOException("Unexpected restart before the mapped limit.");
+                            await CheckFilesAsync();
+                            foreach (var file in files) File.Delete(Path.Combine(inbox.FullName, file.FileName));
+                            Console.WriteLine($"PASS: Mapped delivery {++completed}. Both files matched on the original link.");
+                            await File.WriteAllBytesAsync(files[0].LocalPath, RandomNumberGenerator.GetBytes(65537), ct);
+                        }
+                    }
+                    else await OfferAsync(revoked, rejectRenewal ? Step.RejectRenewal : Step.Withdraw);
                     throw new InvalidOperationException("The retired session was treated as recoverable.");
                 }
                 catch (Exception ex) when (verifiedInterruption && ex is IOException or AirDropHttpException) { }
@@ -103,27 +134,24 @@ internal static class InterruptedUpload
                     await OfferAsync(revoked, Step.Deliver);
                     throw new IOException("A revoked session opened another link.");
                 }
-                catch (InvalidOperationException) when (attempts == 1) { }
-                if (attempts != 1 || revoked.InstanceId is not null || inbox.EnumerateFileSystemInfos().Any())
+                catch (InvalidOperationException) when (attempts == completed + 1) { }
+                if (attempts != completed + 1 || (sendToLimit && completed == 0) ||
+                    revoked.InstanceId is not null || inbox.EnumerateFileSystemInfos().Any())
                     throw new IOException("Unexpected files or automatic restart after retirement.");
-                Console.WriteLine(rejectRenewal
+                Console.WriteLine(sendToLimit
+                    ? "PASS: Mapped send limit interrupted upload. Clean inbox, no rediscovery and no replay."
+                    : rejectRenewal
                     ? "PASS: Queue renewal rejected during upload. Clean inbox, no rediscovery and no replay."
                     : "PASS: Confirmed channel withdrawal during upload. No files retained.");
-                if (rejectRenewal && (await OfferAsync(session, Step.Decline) != Ax211Simulation.Outcome.Completed ||
-                    session.InstanceId is null || session.InstanceId == original || attempts != 2 || inbox.EnumerateFileSystemInfos().Any()))
+                if ((rejectRenewal || sendToLimit) && (await OfferAsync(session, Step.Decline) != Ax211Simulation.Outcome.Completed ||
+                    session.InstanceId is null || session.InstanceId == original || attempts != completed + 2 || inbox.EnumerateFileSystemInfos().Any()))
                     throw new IOException("Fresh queue reused consent after a rejected handoff.");
+                if (sendToLimit) Console.WriteLine("PASS: Fresh mapped session declined the first offer. No files retained.");
             }
             if (!afterCommit && (await OfferAsync(session, Step.Deliver) != Ax211Simulation.Outcome.Completed ||
-                attempts != (mode == "--lose-reply" || rejectRenewal ? 3 : 2))) throw new IOException("Fresh transfer did not finish.");
-            if (inbox.EnumerateFileSystemInfos().Count() != files.Length)
-                throw new IOException("Unexpected retry output.");
-            foreach (var file in files)
-            {
-                await using var src = File.OpenRead(file.LocalPath);
-                await using var dst = File.OpenRead(Path.Combine(inbox.FullName, file.FileName));
-                if (!(await SHA256.HashDataAsync(src, ct)).SequenceEqual(await SHA256.HashDataAsync(dst, ct)))
-                    throw new IOException("Recovered transfer changed bytes.");
-            }
+                attempts != completed + (mode == "--lose-reply" || rejectRenewal || sendToLimit ? 3 : 2)))
+                throw new IOException("Fresh transfer did not finish.");
+            await CheckFilesAsync();
             Console.WriteLine(afterCommit
                 ? "PASS: New offer declined. Exactly one copy of each committed file, both hashes matched."
                 : "PASS: Fresh discovery and consent. Both original names and hashes matched.");
@@ -134,7 +162,7 @@ internal static class InterruptedUpload
     private static async Task TransferAsync(T2uTransport radio, AirDropPeer peer, AirDropOutgoingFile[] files,
         DirectoryInfo inbox, Step step, Action verifiedInterruption, CancellationToken ct)
     {
-        bool interrupt = step is Step.LoseReply or Step.Withdraw or Step.RejectRenewal;
+        bool interrupt = step is Step.LoseReply or Step.Withdraw or Step.RejectRenewal or Step.SendToLimit;
         if (radio.CanReachAppleDevices) throw new InvalidOperationException("Expected isolation.");
         using var client = AirDropCertificate.CreateSelfSigned("Test-Sender");
         using var server = AirDropCertificate.CreateSelfSigned("Test-Receiver");
@@ -198,7 +226,8 @@ internal static class InterruptedUpload
             }
             if (step == Step.LoseReply) await radio.LoseSimulatedReplyAsync(ct);
             else if (step == Step.RejectRenewal) await radio.RejectSimulatedRenewalAsync(ct);
-            else await radio.RevokeSimulatedChannelAsync(ct);
+            else if (step == Step.Withdraw) await radio.RevokeSimulatedChannelAsync(ct);
+            // SendToLimit only observes staging. It never injects a fault.
             confirmed = true;
         }
         // A receiver can wait for another offer after a decline. Release
@@ -218,7 +247,9 @@ internal static class InterruptedUpload
         try
         {
             await SendAsync();
-            if (interrupt || step == Step.LoseConfirmation)
+            if (step == Step.SendToLimit && (!confirmed || prepared.BodyBytesWritten != prepared.Length))
+                throw new InvalidOperationException("Incomplete upload before reaching the send limit.");
+            if ((interrupt && step != Step.SendToLimit) || step == Step.LoseConfirmation)
                 throw new InvalidOperationException("Interrupted transfer reported success.");
         }
         catch (Exception ex) when (step == Step.LoseConfirmation && ex is IOException or AirDropHttpException)
@@ -237,7 +268,8 @@ internal static class InterruptedUpload
                 throw new InvalidOperationException("Expected a partially written upload.", ex);
             if (await receiving.WaitAsync(ct) is not null || asks != 1 || inbox.EnumerateFileSystemInfos().Any())
                 throw new InvalidOperationException("Receiver kept an interrupted transfer.");
-            if (step == Step.RejectRenewal && (await radio.ConfirmReplyExpiryAsync(ct) || !radio.SimulatedRenewalFailed))
+            if ((step is Step.RejectRenewal or Step.SendToLimit) &&
+                (await radio.ConfirmReplyExpiryAsync(ct) || !radio.SimulatedRenewalFailed))
                 throw new InvalidOperationException("Missing queue rejection or unexpected TX timeout.", ex);
             verifiedInterruption();
             throw;
