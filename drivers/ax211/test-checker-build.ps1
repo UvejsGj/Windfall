@@ -12,7 +12,7 @@ $build = "$PSScriptRoot/build.ps1"
 $target = [IO.Path]::GetFullPath($Output, $PWD.Path)
 if (Test-Path -LiteralPath $target) { throw 'Choose a fresh checker test directory.' }
 $settings = @{Output=$target; SdkRoot=$SdkRoot; VisualStudioRoot=$VisualStudioRoot}
-$conflicts = 'ProbeCallbacksOnly','MappedHostOnly','IntelRadioOnly','BuildReceiveDriver',
+$conflicts = 'ProbeCallbacksOnly','MappedHostOnly','IntelRadioOnly','IntelObserveOnly','BuildReceiveDriver',
     'BuildStartupLibrary','BuildControllerLibrary','BuildPhysicalLibrary','BuildLifecycleLibrary',
     'PrepareProbeSubmission','ProbeLinkRoot','FirmwareFixture','PnvmFixture','SanitizeHostTests'
 foreach ($flag in $conflicts) {

@@ -7,6 +7,13 @@ or [Safari over home Wi-Fi](https://github.com/UvejsGj/Windfall/tree/phone-page)
 
 ## Driver progress
 
+An [observation-only tool](../../docs/ax211.md#observe-the-ax211-without-a-scan)
+checks Intel radio state, supported Wi-Fi types, the current mode and
+Windows interface counters. It uses C++ Build Tools and the Windows SDK and
+has no scan or configuration command. This checks the Windows interface
+while Intel remains in control. AirDrop on the AX211 still needs hardware
+validation.
+
 We [ran one Wi-Fi scan on a real AX211](../../docs/ax211.md#one-windows-scan-with-intels-driver)
 with Intel's driver in control. Windows reported completion in 1.14 seconds.
 Ethernet stayed connected. This confirms that Windows can request a scan.

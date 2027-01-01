@@ -18,11 +18,12 @@ param(
     [string] $FirmwareFixture,
     [string] $PnvmFixture,
     [string] $VisualStudioRoot,
-    [switch] $CheckerOnly
+    [switch] $CheckerOnly,
+    [switch] $IntelObserveOnly
 )
 $ErrorActionPreference = 'Stop'
 $hostModes = [int]$ProbeCallbacksOnly.IsPresent + [int]$MappedHostOnly.IsPresent + [int]$IntelRadioOnly.IsPresent +
-    [int]$CheckerOnly.IsPresent
+    [int]$CheckerOnly.IsPresent + [int]$IntelObserveOnly.IsPresent
 if ($hostModes -and ($hostModes -gt 1 -or
     $BuildReceiveDriver -or $BuildStartupLibrary -or
     $BuildControllerLibrary -or $BuildPhysicalLibrary -or $BuildLifecycleLibrary -or
@@ -30,11 +31,11 @@ if ($hostModes -and ($hostModes -gt 1 -or
     throw 'Choose one host test target without driver, library, package or fixture options.'
 }
 if ($PnvmFixture -and !$FirmwareFixture) { throw 'Provide the pinned firmware with its calibration fixture.' }
-if ($CheckerOnly) {
-    if ($SanitizeHostTests) { throw 'Checker-only builds do not run tests.' }
-    if (Test-Path -LiteralPath $Output) { throw 'Choose a fresh checker output directory.' }
+if ($CheckerOnly -or $IntelObserveOnly) {
+    if ($CheckerOnly -and $SanitizeHostTests) { throw 'Checker-only builds do not run tests.' }
+    if (Test-Path -LiteralPath $Output) { throw 'Choose a fresh output directory for this SDK-only build.' }
 } else {
-    if (!$WdkRoot) { throw 'Provide -WdkRoot or select -CheckerOnly.' }
+    if (!$WdkRoot) { throw 'Provide -WdkRoot, or choose -CheckerOnly or -IntelObserveOnly.' }
     $wdk = (Resolve-Path -LiteralPath $WdkRoot).Path
 }
 if ($VisualStudioRoot) {
@@ -54,7 +55,7 @@ $wdf = "$wdk\Lib\wdf\kmdf\x64\1.33"
 $common = @('/nologo','/std:c17','/W4','/WX','/O2','/GS','/guard:cf','/external:W0',
     "/external:I$vc\include","/external:I$SdkRoot\Include\$SdkVersion\shared",
     "/external:I$SdkRoot\Include\$SdkVersion\ucrt")
-if (!$CheckerOnly) { $common += "/external:I$wdk\Include\$SdkVersion\shared" }
+if (!$CheckerOnly -and !$IntelObserveOnly) { $common += "/external:I$wdk\Include\$SdkVersion\shared" }
 $wdkHeaders = @('/D_AMD64_','/DAMD64','/D_WIN64','/D_WIN32_WINNT=0x0A00',
     '/DNTDDI_VERSION=0x0A00000B','/DKMDF_VERSION_MAJOR=1','/DKMDF_VERSION_MINOR=33',
     "/external:I$wdk\Include\$SdkVersion\km","/external:I$wdk\Include\wdf\kmdf\1.33")
@@ -73,31 +74,38 @@ if ($CheckerOnly) {
     return
 }
 
-if ($IntelRadioOnly) {
+if ($IntelRadioOnly -or $IntelObserveOnly) {
     # Never launch the live diagnostic from a build. The offline fixture
     # has no WLAN import and exercises only the evidence rules.
     $windows = @('/MT',"/external:I$SdkRoot\Include\$SdkVersion\um")
-    foreach ($name in @('intel-scan-tests','WindfallIntelRadio')) {
-        $unit = if ($name -eq 'WindfallIntelRadio') { 'intel-radio' } else { $name }
-        $libs = if ($name -eq 'WindfallIntelRadio') {
+    $diagnostic, $source, $test = if ($IntelObserveOnly) {
+        'WindfallIntelObserve','intel-observe','intel-observe-tests'
+    } else {
+        'WindfallIntelRadio','intel-radio','intel-scan-tests'
+    }
+    foreach ($name in @($test,$diagnostic)) {
+        $unit = if ($name -eq $diagnostic) { $source } else { $name }
+        $libs = if ($name -eq $diagnostic) {
             @('wlanapi.lib','cfgmgr32.lib','advapi32.lib','iphlpapi.lib','ole32.lib')
         } else { @() }
         & "$tools\cl.exe" @common @windows "$PSScriptRoot\$unit.c" "/Fo$bin\$name.obj" "/Fe$bin\$name.exe" /link /WX /guard:cf /Brepro @userPaths @libs
         if ($LASTEXITCODE) { throw "$name compilation failed." }
     }
-    $imports = & "$tools\dumpbin.exe" /nologo /imports "$bin\WindfallIntelRadio.exe"
+    $imports = & "$tools\dumpbin.exe" /nologo /imports "$bin\$diagnostic.exe"
     if ($LASTEXITCODE) { throw 'Cannot check Native Wi-Fi imports.' }
     $wlanCalls = foreach ($line in $imports) {
         if ($line -match '^\s+[0-9A-Fa-f]+\s+(Wlan\w+)\s*$') { $Matches[1] }
     }
-    $expected = 'WlanOpenHandle','WlanCloseHandle','WlanQueryInterface','WlanFreeMemory','WlanRegisterNotification','WlanScan'
+    $expected = 'WlanOpenHandle','WlanCloseHandle','WlanQueryInterface','WlanFreeMemory'
+    if ($IntelObserveOnly) { $expected += 'WlanGetInterfaceCapability' }
+    else { $expected += 'WlanRegisterNotification','WlanScan' }
     if (!$wlanCalls -or (Compare-Object $expected $wlanCalls -CaseSensitive)) { throw 'Unexpected Native Wi-Fi imports.' }
-    $deps = & "$tools\dumpbin.exe" /nologo /dependents "$bin\intel-scan-tests.exe"
+    $deps = & "$tools\dumpbin.exe" /nologo /dependents "$bin\$test.exe"
     if ($LASTEXITCODE -or ($deps -match 'wlanapi\.dll')) { throw 'Offline tests cannot depend on WLAN.' }
-    & "$bin\intel-scan-tests.exe"
+    & "$bin\$test.exe"
     if ($LASTEXITCODE) { throw 'Intel radio policy tests failed.' }
     if ($SanitizeHostTests) {
-        & "$tools\cl.exe" @common @windows /fsanitize=address /Z7 "$PSScriptRoot\intel-scan-tests.c" "/Fo$bin\intel-asan.obj" "/Fe$bin\intel-asan.exe" /link /WX /debug /incremental:no @userPaths
+        & "$tools\cl.exe" @common @windows /fsanitize=address /Z7 "$PSScriptRoot\$test.c" "/Fo$bin\intel-asan.obj" "/Fe$bin\intel-asan.exe" /link /WX /debug /incremental:no @userPaths
         if ($LASTEXITCODE) { throw 'Intel radio AddressSanitizer build failed.' }
         $previous = $env:PATH
         try {
